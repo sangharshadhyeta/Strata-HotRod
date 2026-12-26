@@ -1087,7 +1087,7 @@ struct Options {
     bool state_gate = false;
     int state_gate_stride = std::numeric_limits<int>::min(), state_gate_window = std::numeric_limits<int>::min();
     double state_gate_level = std::numeric_limits<double>::quiet_NaN();
-    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    /// Looped qwen4exp recurrent core adapter, Qwen3.8-Flash-Next or Qwen4-35B-A3B (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given); the cap when loop_auto is set
     bool loop_auto = false;                ///< --loop-auto (or --loop-passes auto): each window picks its pass count, 1 up to the cap (verify.cpp seg_*; the cap is --loop-passes N or, for auto, measured from the free memory)
@@ -1260,7 +1260,7 @@ void usage() {
                  "  --state-gate-stride N  a sample every N committed decode rows (default 8; env STRATA_STATE_GATE_STRIDE)\n"
                  "  --state-gate-window N  the samples averaged (default 16; env STRATA_STATE_GATE_WINDOW)\n"
                  "  --state-gate-level X   the rule fires above this mean (default 0.966; env STRATA_STATE_GATE_LEVEL)\n"
-                 "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json); 'own' = no file (zero-start low-rank entry/mixer and scalars; rank and chunk sized from the free VRAM, overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
+                 "  --loop-adapter FILE|own  Looped Qwen3.8-Flash-Next or Qwen4-35B-A3B recurrent adapter (.safetensors + optional sibling .json); 'own' = no file, the trained Qwen4 loop's shape (every core step's mixer, attn/mlp LoRAs, coda LoRAs; identity start, the entry gate 1 on Qwen4); must fit a share of the free VRAM (refused with the sizes otherwise), overrides STRATA_LOOP_OWN_RANK / STRATA_LOOP_OWN_CHUNK; needs 32-thread warps). The loop adapter is CUDA-only (no HIP or SYCL build)\n"
                  "  --loop-passes N|auto recurrent core passes T when --loop-adapter is set (default 2; 1 = a single pass, the loop is off; supports 1..8); auto = the per-window pick (--loop-auto) with the cap measured from the free memory\n"
                  "  --loop-auto          each window picks its own pass count k, from 1 up to the cap: --loop-passes N sets the cap, 'auto' measures it (half of the free VRAM plus RAM against the extra passes' K/V and GDN state, at most 8, for a file adapter at most its trained T_max). Two independent buttons: STRATA_LOOP_SKIP=on (stop after one pass when the window is confident: every draft row at or above the re-check gate's P_HI) and STRATA_LOOP_MORE=on (a pass beyond the second only while the window is not confident after the pass before it; a cut is armed only when shadow windows showed that a confident window's real stop path (coda and head included) emits what the full window emits, held-out checked at STRATA_LOOP_SKIP_RISK); --loop-auto turns both on unless the variable is set. The first windows with a drafter confidence are shadows (they run the stop path for real at each cut, then every pass) while the rule is validated; a window with no drafter confidence (one token, suffix or chain draft) runs every pass\n"
                  "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
@@ -3281,6 +3281,8 @@ static bool resolve_state_gate(Options& o) {
         const char* r = std::getenv("STRATA_FRAGILE_RECHECK");
         if (r != nullptr && std::strcmp(r, "detector") == 0) o.state_gate = true;
     }
+    // STRATA_LOOP_SKIP=detector: the rule chooses which windows loop (the no-file loop was named before the load, above)
+    if (strata::core::Verifier::loop_detector_mode()) o.state_gate = true;
     if (!o.state_gate) {
         const char* e = std::getenv("STRATA_STATE_GATE");
         o.state_gate = e != nullptr && std::atoi(e) != 0;
@@ -4881,6 +4883,19 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                // Loop Detection (STRATA_STEER_LOOP=1, the About page's button, or STRATA_LOOP_SKIP=detector).  Decided HERE: the
+                // shape check below and the adapter's load both read o.loop_adapter, so the no-file loop is named before them.
+                {
+                    const char* sw = std::getenv("STRATA_STEER_LOOP");
+                    if (sw != nullptr && std::strcmp(sw, "1") == 0) {
+#ifdef _WIN32
+                        (void) _putenv_s("STRATA_LOOP_SKIP", "detector");
+#else
+                        (void) setenv("STRATA_LOOP_SKIP", "detector", 1);
+#endif
+                    }
+                    if (strata::core::Verifier::loop_detector_mode() && o.loop_adapter.empty()) o.loop_adapter = "own";
+                }
                 // The start-up shape check: no model-name or arch-name test.  The kernels this run reaches decide by the
                 // shape (kernel_shape_refusal); a refusal names the kernel.  The switches that fall back to the generic
                 // path for another shape are noted here, once, before the run starts.
@@ -5402,6 +5417,7 @@ int main(int argc, char** argv) {
     int64_t sg_steer_from = -1;        // the position of the first steered window (-1: none this reply)
     std::string sg_off_why;            // why the rule does not run for the rest of this reply ("" = it runs)
     bool sg_fired_said = false;
+    int64_t lp_det_windows = 0, lp_det_cuts = 0;   // STRATA_LOOP_SKIP=detector: this reply's looped windows, and those cut to loop
     int64_t sg_row = 0, sg_skipped = 0;   // committed decode rows of this reply that the gate has read; windows it could not read
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -6129,7 +6145,7 @@ int main(int argc, char** argv) {
     // The loop's checkpoint alias (prefill.cpp checkpoint_alias_on): on only where every prompt of this run is read layer-major - one
     // GPU, no layer split (stages), no peer tier and no helper caches, which refuse the layer-major read and keep the separate buffers.
     // Set here, before any Prefill sizing, so bytes_needed and carve agree for the whole run.
-    strata::prefill::Prefill::set_checkpoint_alias(strata::kernels::loop_adapter().loaded() && !multi_gpu && !split_auto &&
+    strata::prefill::Prefill::set_checkpoint_alias(strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() && !multi_gpu && !split_auto &&
                                                    split_at.empty() && o.peer_device < 0 && o.expert_cache_remote[0] == 0 &&
                                                    o.expert_cache_remote[1] == 0 && o.expert_cache_remote[2] == 0);
     const int64_t split_pf_mib =
@@ -7923,6 +7939,12 @@ int main(int argc, char** argv) {
             const int64_t reserve = vr::reserve_mib(rt, g_vram_safe_mib);
             g_vram_base_mib = vr::seed_base_mib(rt, g_vram_safe_mib);   // what a new key seeds from: the base without the window graphs held
             o.vram_reserve_mib = (int) reserve;
+            // Loop Detection needs more than the other modes: what an earlier start of it found, kept apart from their learned value
+            if (strata::core::Verifier::loop_detector_mode())
+                if (const auto it = vram_file.find(key + " detect"); it != vram_file.end() && it->second > o.vram_reserve_mib) {
+                    o.vram_reserve_mib = (int) it->second;
+                    std::fprintf(stderr, "strata generate: VRAM reserve raised to %d MiB, what Loop Detection needed before\n", o.vram_reserve_mib);
+                }
             if (closed)
                 std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = max(floor %lld, used %lld - lowest free %lld + safe line %lld) "
                                      "+ %lld extra window graph(s) x %.1f MiB (%s)\n", o.vram_reserve_mib, (long long) rt.default_mib,
@@ -11369,7 +11391,8 @@ int main(int argc, char** argv) {
         // with a control vector loaded the rule switches it on; without one it switches on the re-check's cuts
         bool sg_want = o.state_gate && n_stages == 1 && !multi_gpu;
         const char* sg_rc = std::getenv("STRATA_FRAGILE_RECHECK");   // "detector": the cuts even with a vector loaded
-        if (sg_want && (!strata::kernels::cvec().loaded() || (sg_rc != nullptr && std::strcmp(sg_rc, "detector") == 0)))
+        const bool sg_loop = strata::core::Verifier::loop_detector_mode();
+        if (sg_want && ((!strata::kernels::cvec().loaded() && !sg_loop) || (sg_rc != nullptr && std::strcmp(sg_rc, "detector") == 0)))
             sg_want = strata::core::Verifier::set_route_cuts_only();
         if (o.state_gate && !sg_want)
             std::fprintf(stderr, "strata serve: --state-gate: off (one card only; without a control vector it needs the re-check off "
@@ -11388,9 +11411,11 @@ int main(int argc, char** argv) {
             sg_cfg.stride = o.state_gate_stride;
             sg_cfg.window = o.state_gate_window;
             sg_cfg.level = o.state_gate_level;
-            std::fprintf(stderr, "strata serve: --state-gate: on (stride %d, window %d, level %g): the vector is off at the start of every reply "
-                                 "and on for the rest of it once the rule fires; a request with cvec=0 is never steered\n",
-                         sg_cfg.stride, sg_cfg.window, sg_cfg.level);
+            std::fprintf(stderr, "strata serve: --state-gate: on (stride %d, window %d, level %g): %s\n", sg_cfg.stride, sg_cfg.window,
+                         sg_cfg.level,
+                         strata::core::Verifier::loop_detector_mode() ? "one pass per window, every pass while the signal is up"
+                         : strata::core::Verifier::route_cuts_only() ? "the re-check cuts once the rule fires"
+                         : "the vector is off at the start of every reply and on for the rest of it once the rule fires (cvec=0: never)");
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
 #if defined(STRATA_HAVE_DFLASH2)
@@ -14084,6 +14109,31 @@ int main(int argc, char** argv) {
             std::fflush(stderr);
         };
         {
+            // Loop Detection's graphs are large (a chain per window size) and were built on the first request, after the expert cache had
+            // taken the card: a 12 GB card then ran out reading the next prompt.  Built here, and a start they leave below the safe line
+            // restarts with that much more reserved (kept in vram-reserve.json for the next start).
+            if (strata::core::Verifier::loop_detector_mode() && !o.loop_adapter.empty()) {
+                std::string perr;
+                const bool built = ver.prebuild_windows(perr);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) (void) cudaGetLastError();
+                const int64_t have = (int64_t) (fb >> 20);
+                const std::string file = vram_reserve_path(o);
+                if (!built || have < g_vram_safe_mib) {
+                    const int64_t want = o.vram_reserve_mib + (built ? g_vram_safe_mib - have : g_vram_safe_mib);
+                    if (!file.empty()) {
+                        auto m = vram_reserve_read(file);
+                        m[vram_reserve_key(o) + " detect"] = want;
+                        vram_reserve_write(file, m);
+                    }
+                    (void) start_fallback_restart("Loop Detection's graphs left " + std::to_string((long long) have) + " MiB of VRAM free" +
+                                                      (built ? std::string() : " (" + perr + ")"), want, false, 0);
+                    std::fprintf(stderr, "strata serve: WARNING: Loop Detection's graphs do not fit with the safe line kept free; "
+                                         "set a larger --vram-reserve-mib or turn Loop Detection off\n");
+                } else {
+                    std::fprintf(stderr, "strata serve: Loop Detection's graphs are built: %lld MiB of VRAM free\n", (long long) have);
+                }
+            }
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
             size_t free_b = 0, total_b = 0;
@@ -19457,7 +19507,11 @@ int main(int argc, char** argv) {
                 sg_row = 0;
                 sg_skipped = 0;
                 sg_off_why.clear();
+                sg_cfg.latch = !strata::core::Verifier::loop_detector_mode();
                 sg_gate = std::make_unique<strata::core::StateGate>(sg_cfg, (int) g.n_layers);
+                ver.set_pass_loop(false);
+                lp_det_windows = 0;
+                lp_det_cuts = 0;
                 if (pl_ran) sg_off_why = "--pipeline-windows decodes this reply";
                 else if (rb_on) sg_off_why = "STRATA_ROLLBACK rewinds this reply";
                 if (!sg_off_why.empty())
@@ -19679,7 +19733,7 @@ int main(int argc, char** argv) {
                         sg_steering = false;
                     }
                     if (sg_off_why.empty() && !sg_steering && sg_gate->fired() && want_cvec && strata::kernels::cvec().loaded() &&
-                        !strata::core::Verifier::route_cuts_only()) {
+                        !strata::core::Verifier::route_cuts_only() && !strata::core::Verifier::loop_detector_mode()) {
                         strata::kernels::cvec_set_enabled(true);
                         sg_steering = true;
                         sg_steer_from = p;
@@ -19825,6 +19879,25 @@ int main(int argc, char** argv) {
                     a = std::max(0, strata::core::serve_stop_bound(a + 1, max_new - produced_n, outv.data(), [&](int32_t y) {
                         return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     }) - 1);
+                // STRATA_LOOP_SKIP=detector: a window that ran one pass is cut at the row where the signal goes up, and the rows from
+                // there are computed again with every pass; the windows after it loop while the signal stays up.
+                if (strata::core::Verifier::loop_detector_mode() && sg_gate != nullptr && !merged) {
+                    if (ver.pass_loop()) ++lp_det_windows;
+                    bool hot = sg_gate->hot();
+                    if (!sg_rt.empty() && req_cvec != 0) {
+                        strata::core::StateGate ahead = *sg_gate;   // a copy: the cut row must not be counted twice
+                        for (int i = 0; i <= a; ++i) {
+                            const bool sampled = ahead.offer(sg_row + i, sg_rt.data() + (size_t) i * (size_t) g.n_layers);
+                            if (sampled) hot = ahead.hot();
+                            if (sampled && hot && !ver.pass_loop() && i >= 1) {
+                                a = i - 1;
+                                ++lp_det_cuts;
+                                break;
+                            }
+                        }
+                    }
+                    ver.set_pass_loop(hot && req_cvec != 0 && sg_off_why.empty());
+                }
 #if defined(STRATA_HAVE_DFLASH2)
                 if (use_df2 && !merged) df2.debug_accept(p, a, T - 1);   // STRATA_DF2_DEBUG: the first rounds' accepted drafts
 #endif
@@ -20128,6 +20201,11 @@ int main(int argc, char** argv) {
                     if (tail_ckpt_len > from) tail_ckpt_len = -1;
                     std::fprintf(stderr, "strata state gate: the reply was steered from position %lld: the live session and the "
                                          "checkpoints past it are dropped\n", (long long) from);
+                }
+                if (strata::core::Verifier::loop_detector_mode()) {
+                    std::fprintf(stderr, "strata loop detector: %lld windows looped, %lld cut to loop\n",
+                                 (long long) lp_det_windows, (long long) lp_det_cuts);
+                    ver.set_pass_loop(false);
                 }
                 const auto rep_s = sg_gate->samples();
                 std::fprintf(stderr, "strata state gate: reply: %lld sample%s, peak mean %.4f, fired %s, steered %s, %lld window%s not read%s%s\n",

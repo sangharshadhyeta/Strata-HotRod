@@ -227,6 +227,12 @@ public:
     /// drafter probability over its draft rows (the dprob the decode loop already holds before it launches the window; the value the re-check by
     /// draft confidence buckets).  NaN (the default, and what run() leaves behind) = no drafter signal: the window runs every pass.  Cleared by run().
     void set_pass_confidence(double c) { seg_conf_in_ = c; }
+    /// STRATA_LOOP_SKIP=detector: a window runs one pass unless the serve loop asks for every pass (set_pass_loop, for the
+    /// next run(); it stays until changed).  The drafter's confidence plays no part.
+    static bool loop_detector_mode();
+    void set_pass_loop(bool on) { seg_det_loop_ = on; }
+    bool pass_loop() const { return seg_det_loop_; }
+    bool seg_det_loop_ = false;
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
@@ -667,6 +673,10 @@ public:
     /// window), as one line; empty when off.
     std::string profile_report();
 
+    /// Loop Detection at startup: every window size's graphs and its pass chain are built now, so the card memory they take is seen
+    /// before the first request.  False: one could not be built (err says which).
+    bool prebuild_windows(std::string& err);
+
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
@@ -953,6 +963,12 @@ private:
     int cyc_visit_ = 0;       ///< the visit being recorded / run
     int cyc_hop_ = 0;         ///< its place in the itinerary (set by the hop before it)
     std::vector<strata::kernels::LoopStep> sched_;   ///< this stage's step order (build_loop_schedule), built once in init
+    // Loop Detection, detector on the side: a window the detector has not fired on runs the model's own layer order (sched_'s pass 0)
+    // with the loop code off, as one graph, and fills the later passes' state (seg_fill) so that a later window can still be looped
+    std::vector<strata::kernels::LoopStep> plain_sched_;
+    cudaGraphExec_t plain_[2][9] = {};               ///< [ar_off_][T]
+    bool plain_rec_ = false;                         ///< record_window is capturing such a graph
+    int64_t full_pos_ = -1;                          ///< the last full window's position (-1: the last window was plain)
     bool cyc_entered_ = false;   ///< run() was entered from the previous hop (not from the caller)
     void cyc_select(int visit);
     std::vector<strata::kernels::LoopStep> cyc_owner_steps() const;   ///< every step this stage runs in a window

@@ -1,8 +1,9 @@
-// src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4_exp) safetensors loader & CUDA kernels.
+// src/kernels/cuda/loop_adapter.cu - Looped qwen4exp models (Qwen3.8-Flash-Next, Qwen4-35B-A3B) safetensors loader & CUDA kernels.
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/artifact/safetensors.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -32,15 +33,16 @@ constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 8;
 constexpr float kRmsEps = 1e-6f;
-// Own mode (no file) per extra pass: 5 scalars, then the low-rank blocks D_e [rank, n_embd], U_e [n_embd, rank], D_m, U_m (see own_stride)
-constexpr int kOwnScalars = 5;   // [0] entry gate, [1] dk and [2] mp at the first core step, [3] dk and [4] mp at the last core step
-// Own mode sizing from the free VRAM measured at load (loop_adapter_load): the own parameters and the chunk scratch may take kOwnVramFrac
-// of it.  The chunk is capped at kChunkTok (the file path's constant, the old own value) and floored at kOwnChunkMin rows.
-constexpr double kOwnVramFrac = 0.01;
+// Own mode (no file) has the shape of the trained dual-coda loop (strata_dual_coda_loop_v1): see own_pass_stride and own_shared_size.
+// Its parameters and the chunk scratch may take kOwnVramShare of the free VRAM measured at load; more is refused with the sizes.  The chunk
+// is capped at kChunkTok (the file path's constant) and floored at kOwnChunkMin rows.  The rank is the trained shape's (kOwnDefaultRank).
+constexpr double kOwnVramShare = 0.25;
 constexpr int kOwnChunkMin = 8;
 constexpr int kOwnChunkEnvMax = 4096;                           // STRATA_LOOP_OWN_CHUNK ceiling (an override, not the sizing cap)
-constexpr int kOwnRankSteps[] = {128, 64, 32, 16, 8, 4, 2, 1};  // candidates, largest first (the own rank is the first that fits)
-constexpr int kOwnDefaultRank = 128;                            // used only when the free VRAM could not be measured
+constexpr int kOwnDefaultRank = 128;                            // the trained shape's rank (mixer, entry and LoRA); STRATA_LOOP_OWN_RANK overrides
+// Qwen4-35B-A3B's trained loop: core layers [12, 28), coda [28, 40) (the file's core_layers 12..27, coda_layers 28..39)
+constexpr int kQwen4LoopCoreLo = 12;
+constexpr int kQwen4LoopCoreHi = 28;
 // Own-mode reductions: one shared slot per warp of the block.  32 slots cover the largest CUDA block (1024 threads, 32 lanes per warp).
 // The own kernels read warpSize, and the host refuses own mode unless the device warp is 32 lanes (see loop_adapter_load).
 constexpr int kOwnMaxGroups = 32;
@@ -96,12 +98,15 @@ struct LoopAdapterStore {
     float* d_ws_na = nullptr;        // [kChunkTok, hc_dim]
     float* d_ws_rms = nullptr;       // [kChunkTok, hc]
 
-    // Own mode (no file): [T-1][own_stride] FP32 (see kOwnScalars and loop_own_set), plus the chunk scratch of the low-rank delta
+    // Own mode (no file): the parameters of the trained shape, FP32 (see own_pass_stride and own_shared_size), plus the chunk scratch
     float* own_params = nullptr;
     float* own_h = nullptr;       // [own_chunk, hc, rank]
     float* own_d = nullptr;       // [own_chunk, hc_dim]
     float* own_scale = nullptr;   // [own_chunk]
     float* own_step_dev = nullptr;   // one float: the own step max the RMS-match kernel reads (loop_own_step_update writes it between windows)
+    float* own_ns = nullptr;         // [own_chunk, hc_dim]: the mixer's normalised (m_prev - x)
+    float* own_na = nullptr;         // [own_chunk, hc_dim]: the mixer's delta U silu(D ns)
+    float* own_tmp = nullptr;        // [own_chunk, rank]: the mixer's and the LoRAs' rank-space intermediate
     // Own learner measurements (loop_own_acc_alloc): own_acc_n doubles, zeroed before each decode window; null: nothing is measured.
     double* own_acc = nullptr;
     int own_acc_n = 0;
@@ -162,6 +167,9 @@ struct LoopAdapterStore {
         own_d = nullptr;
         own_scale = nullptr;
         own_step_dev = nullptr;
+        own_ns = nullptr;
+        own_na = nullptr;
+        own_tmp = nullptr;
         own_acc = nullptr;
         own_acc_n = 0;
         own_row = nullptr;
@@ -447,6 +455,67 @@ __global__ void mixer_combine_delta_kernel(const float* __restrict__ x, const fl
     R_out[idx] = xv + dk_eff[j] * xv + g_eff[j] * delta[idx];
 }
 
+// Own mixer (the trained dual-coda formula), step 1: dn[t, j] = (m[t, j] - x[t, j]) * rsqrt(mean_j (m - x)^2 + eps) * (1 + norm[j]).
+// Launch: grid(n_tok), block(256)
+__global__ void own_mix_norm_kernel(const float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ norm,
+                                    float* __restrict__ dn, int hc_dim, float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t base = (size_t) t * (size_t) hc_dim;
+    float sum = 0.0f;
+    for (int k = tid; k < hc_dim; k += blockDim.x) {
+        const float d = m[base + k] - x[base + k];
+        sum += d * d;
+    }
+    __shared__ float smem[kOwnMaxGroups];
+    const int lane = tid & 31, warp = tid >> 5;
+    sum = warp_sum_f(sum);
+    if (lane == 0) smem[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (tid < (int) (blockDim.x >> 5)) ? smem[tid] : 0.0f;
+        tot = warp_sum_f(tot);
+        if (tid == 0) smem[0] = rsqrtf(tot / (float) hc_dim + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+    for (int k = tid; k < hc_dim; k += blockDim.x) dn[base + k] = (m[base + k] - x[base + k]) * inv * (1.0f + norm[k]);
+}
+
+// Own mixer, step 2: v = silu(v) in place.  Launch: grid((n + 255) / 256), block(256)
+__global__ void own_silu_kernel(float* __restrict__ v, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = v[i];
+    v[i] = a / (1.0f + expf(-a));
+}
+
+// Own mixer, step 3: R[t, j] = x[t, j] + sigmoid(graw[j] + *off) * delta[t, j]; off is the learner's gate offset of this step (device).
+// (x and R_out may be the same buffer: each thread reads its element before it writes it.)  Launch: grid((hc_dim + 255) / 256, n_tok), block(256)
+__global__ void own_mix_out_kernel(const float* __restrict__ x, const float* __restrict__ delta, const float* __restrict__ graw,
+                                   const float* __restrict__ off, float* __restrict__ R_out, int hc_dim) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (j >= hc_dim) return;
+    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
+    const float g = 1.0f / (1.0f + expf(-(graw[j] + *off)));
+    R_out[idx] = x[idx] + g * delta[idx];
+}
+
+// Own mixer, learner measurement: acc[0] += sum delta^2, acc[1] += sum x^2, acc[2] += rows.  Launch: grid(n_tok), block(256)
+__global__ void own_mix_meas_kernel(const float* __restrict__ delta, const float* __restrict__ x, int hc_dim, double* __restrict__ acc) {
+    const size_t base = (size_t) blockIdx.x * (size_t) hc_dim;
+    double sd = 0.0, sx = 0.0;
+    for (int j = threadIdx.x; j < hc_dim; j += blockDim.x) {
+        const double d = (double) delta[base + j], v = (double) x[base + j];
+        sd += d * d;
+        sx += v * v;
+    }
+    atomicAdd(acc, sd);
+    atomicAdd(acc + 1, sx);
+    if (threadIdx.x == 0) atomicAdd(acc + 2, 1.0);
+}
+
 // Own mode (no file): scalars are read on the device (p = own_params of one pass; no __restrict__, the outputs may alias).
 // Entry:  R_out[t, j] = m_prev + g * (anchor - m_prev), p[0] = g
 // Mixer:  R_out[t, j] = x + dk * x + mp * (m_prev - x), p[0] = dk, p[1] = mp
@@ -458,15 +527,6 @@ __global__ void own_entry_kernel(const float* anchor, const float* m_prev, float
     const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
     const float mp = m_prev[idx];
     R_out[idx] = mp + p[0] * (anchor[idx] - mp);
-}
-
-__global__ void own_mixer_kernel(const float* x, const float* m_prev, float* R_out, const float* p, int hc_dim) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    const int t = blockIdx.y;
-    if (j >= hc_dim) return;
-    const size_t idx = (size_t) t * (size_t) hc_dim + (size_t) j;
-    const float xv = x[idx];
-    R_out[idx] = xv + p[0] * xv + p[1] * (m_prev[idx] - xv);
 }
 
 // Own mode low-rank delta, down: H[t, s, r] = sum_k D[r, k] * src[t, s * n_embd + k] (the same D for every stream s).
@@ -843,7 +903,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         const int rem_idx = num_passes - 1 - p;
         for (int i = 0; i < core_len; ++i) {
             const std::string lpfx = "core_steps." + std::to_string(i) + ".layer.";
-            for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+            for (int t = 0; t < (int) LoopTarget::kAttn; ++t) {   // the file's targets (kAttn and kMlp are the trained shape's, not in this file)
                 LoopLoraPair& dst =
                     st.core_loras[((size_t) p_idx * (size_t) core_len + (size_t) i) * n_tgt + (size_t) t];
                 if (!upload_folded_lora(st, tensors, lpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, p_idx,
@@ -865,7 +925,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     st.coda_loras.resize((size_t) cfg.coda_lora_layers * n_tgt);
     for (int j = 0; j < cfg.coda_lora_layers; ++j) {
         const std::string cpfx = "coda." + std::to_string(j) + ".";
-        for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
+        for (int t = 0; t < (int) LoopTarget::kAttn; ++t) {
             LoopLoraPair& dst = st.coda_loras[(size_t) j * n_tgt + (size_t) t];
             if (!upload_folded_lora(st, tensors, cpfx + target_suffix((LoopTarget) t), cfg.lora_alpha, -1, -1, false,
                                     max_slot, dst, err)) {
@@ -915,41 +975,61 @@ void own_lr_apply(LoopAdapterStore& st, float* R, int nt, int hc_dim, cudaStream
     own_add_scaled_kernel<<<dim3((unsigned) ((hc_dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(R, st.own_d, st.own_scale, hc_dim);
 }
 
-// Own mode layout, FP32 per extra pass: kOwnScalars, then D_e [rank, n_embd] (the entry's down-projection, shared by the 4 streams),
-// U_e [n_embd, rank] (up), D_m and U_m (the mixer's pair, applied at the first and the last core step).
-int64_t own_stride(int64_t n_embd, int rank) { return kOwnScalars + 4 * (int64_t) rank * n_embd; }
-
-// Own mode scratch and parameter bytes (the layout of own_stride; the scratch is own_h, own_d and own_scale for one chunk row).
-int64_t own_param_bytes(int64_t n_embd, int passes, int rank) {
-    return (int64_t) (passes - 1) * own_stride(n_embd, rank) * (int64_t) sizeof(float);
+// Own mode layout (FP32, one allocation; the host copy g_own_host has the same order).  For a model with core layers 0..C-1 (LoopAdapter's
+// core range), coda layers 0..K-1, rank r, hidden n (= n_embd), streams hc (hc_dim = hc n):
+//   per extra pass p (p = 0 .. T-2), own_pass_stride floats:
+//     [0] the entry gate; [1 + s] the mixer's gate offset at core step s (added to the raw gate before the sigmoid)
+//     D_e [r, n], U_e [n, r]: the entry's low-rank delta (its down- and up-projection)
+//     per core step s, per kind (attn, mlp): A [r, n], B [n, r] (the LoRA's up-projection with its scale folded in)
+//   shared by all passes (the trained mixers and the coda), own_shared_size floats:
+//     per core step s: norm [hc_dim] (the mixer's 1 + norm), graw [hc_dim] (raw gate), D [r, hc_dim], U [hc_dim, r]
+//     per coda layer j, per kind: A [r, n], B [n, r]
+// Start values (own_init_host): identity (U and B zero, gate offsets 0, norm 0); the entry gate is 1 on Qwen4 (see own_init_host).
+int own_scalars(const LoopAdapter& c) { return 1 + c.core_len(); }
+int64_t own_pass_stride(const LoopAdapter& c) {
+    const int64_t rn = (int64_t) c.entry_rank * c.n_embd;
+    return own_scalars(c) + 2 * rn + (int64_t) c.core_len() * 4 * rn;
 }
+int64_t own_mix_stride(const LoopAdapter& c) {
+    const int64_t r = c.entry_rank;
+    return 2 * c.hc_dim + 2 * r * c.hc_dim;
+}
+int64_t own_shared_size(const LoopAdapter& c) {
+    const int64_t rn = (int64_t) c.entry_rank * c.n_embd;
+    return (int64_t) c.core_len() * own_mix_stride(c) + (int64_t) c.coda_lora_layers * 4 * rn;
+}
+int64_t own_param_count(const LoopAdapter& c) {
+    return (int64_t) (c.num_passes - 1) * own_pass_stride(c) + own_shared_size(c);
+}
+// Own mode scratch: the chunk rows of own_h, own_d, own_scale, own_ns, own_na and own_tmp (see upload_own_store).
 int64_t own_row_bytes(int64_t hc, int64_t hc_dim, int rank) {
-    return ((hc * (int64_t) rank) + hc_dim + 1) * (int64_t) sizeof(float);
+    return ((hc * (int64_t) rank) + 3 * hc_dim + (int64_t) rank + 1) * (int64_t) sizeof(float);
 }
 
-// Own mode sizing (called by loop_adapter_load with the free VRAM of the loading device): the rank is the largest of kOwnRankSteps whose
-// parameters fit in kOwnVramFrac of that free VRAM (1 if none does).  The chunk is the largest number of rows, up to kChunkTok, whose
-// scratch fits in what the parameters leave of the same fraction, and never below kOwnChunkMin.  With no measurement (free_bytes 0) the
-// old values are used, so a failed cudaMemGetInfo changes nothing.
-void own_size_from_vram(const LoopAdapter& cfg, int64_t free_bytes, int& rank, int& chunk) {
-    if (free_bytes <= 0) {
-        rank = kOwnDefaultRank;
-        chunk = kChunkTok;
-        return;
+// Own mode sizing (loop_adapter_load, with the free VRAM of the loading device): the parameters must fit in kOwnVramShare of it, and the
+// chunk is the largest number of rows (up to kChunkTok, at least kOwnChunkMin) whose scratch fits in what the parameters leave.  Returns false
+// with the sizes when the parameters do not fit at all.  With no measurement (free_bytes 0) the defaults are used and nothing is refused.
+bool own_size_from_vram(const LoopAdapter& cfg, int64_t free_bytes, int& chunk, std::string& why) {
+    const double params = (double) own_param_count(cfg) * sizeof(float);
+    chunk = kChunkTok;
+    if (free_bytes <= 0) return true;
+    const double budget = kOwnVramShare * (double) free_bytes;
+    if (params > budget) {
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "own mode needs %.0f MiB of parameters (rank %d, core %d layers, coda %d) but the share of free VRAM it may take is "
+                      "%.0f MiB (%.0f%% of %.0f MiB free): refused",
+                      params / 1048576.0, cfg.entry_rank, cfg.core_len(), cfg.coda_lora_layers, budget / 1048576.0, 100.0 * kOwnVramShare,
+                      (double) free_bytes / 1048576.0);
+        why = buf;
+        return false;
     }
-    const double budget = kOwnVramFrac * (double) free_bytes;
-    rank = 1;
-    for (int cand : kOwnRankSteps) {
-        if ((double) own_param_bytes(cfg.n_embd, cfg.num_passes, cand) <= budget) {
-            rank = cand;
-            break;
-        }
-    }
-    const double left = budget - (double) own_param_bytes(cfg.n_embd, cfg.num_passes, rank);
-    const double rows = left / (double) own_row_bytes(cfg.hc, cfg.hc_dim, rank);
+    const double left = budget - params;
+    const double rows = left / (double) own_row_bytes(cfg.hc, cfg.hc_dim, cfg.entry_rank);
     if (rows >= (double) kChunkTok) chunk = kChunkTok;
     else if (rows < (double) kOwnChunkMin) chunk = kOwnChunkMin;
     else chunk = (int) rows;
+    return true;
 }
 
 // STRATA_LOOP_OWN_RANK (read once at each own load; 1..128): overrides the rank sized from the free VRAM.  env_set says whether it was given.
@@ -985,9 +1065,6 @@ bool own_chunk_env(int sized_chunk, int& chunk, bool& env_set, std::string& err)
     env_set = true;
     return true;
 }
-
-// The model's core range default: the middle third of the layers (n_layers / kCoreThirds from each end).  Qwen3.8's 48 layers give 16 and 32.
-constexpr int64_t kCoreThirds = 3;
 
 // The own core range: the adapter's own fields (LoopAdapter's core_start / core_end, as a sidecar would set them), or STRATA_LOOP_OWN_CORE="lo-hi"
 // (checked against n_layers).  The engine holds no other loop geometry for a model without a file.
@@ -1043,30 +1120,42 @@ float own_step_max() {
 }
 
 // Own mode: no file, no LoRAs, no mixers or workspace weights.  The scalars start at zero and the up-projections too, so the delta is
-// exactly zero and the pass is the identity (entry keeps m_prev, mixer keeps x).  The down-projections get a fixed deterministic
+// exactly zero and the pass is the identity (entry keeps m_prev, mixer keeps x).  Qwen4 is the one start that is not: its entry gate is 1
+// (own_init_host).  The down-projections get a fixed deterministic
 // start (uniform, scale 1/sqrt(n_embd)) so that a later learner has a gradient to move; they do not change the output while U is zero.
 // The learned values are kept across restarts by loop_own_save / loop_own_load (below): the file holds g_own_host, the start values are only
 // the first load's.
-int64_t own_param_count(const LoopAdapter& cfg) { return (int64_t) (cfg.num_passes - 1) * own_stride(cfg.n_embd, cfg.entry_rank); }
-
-// Own mode start values into g_own_host (see upload_own_store): zero everywhere except the down-projections D_e and D_m.
+int64_t own_param_count(const LoopAdapter& cfg);
 void own_init_host(const LoopAdapter& cfg) {
-    const int extra_p = cfg.num_passes - 1;
-    const int rank = cfg.entry_rank;
-    const int64_t n_embd = cfg.n_embd;
-    const int64_t stride = own_stride(n_embd, rank);
+    const int64_t n = cfg.n_embd, r = cfg.entry_rank, hc_dim = cfg.hc_dim, rn = r * n;
+    const int64_t ps = own_pass_stride(cfg), ms = own_mix_stride(cfg), sh = (int64_t) (cfg.num_passes - 1) * ps;
+    const int core_len = cfg.core_len();
     g_own_host.assign((size_t) own_param_count(cfg), 0.0f);
+    // Qwen4-35B-A3B (kQwen4Geometry): an extra pass starts from the core's INPUT, as the trained loop does (entry gate 1: R = anchor).  On
+    // Qwen3.8 the gate is 0 (R = m_prev).  The learner moves the gate from here.
+    const bool qwen4 = cfg.n_layers == strata::core::kQwen4Geometry.n_layers && n == strata::core::kQwen4Geometry.n_embd;
     uint32_t seed = 0x2545F491u;
-    const float dscale = 1.0f / std::sqrt((float) n_embd);
-    for (int p = 0; p < extra_p; ++p) {
-        for (int blk = 0; blk < 2; ++blk) {   // the entry's D_e, then the mixer's D_m
-            const int64_t off = (int64_t) p * stride + kOwnScalars + (int64_t) blk * 2 * (int64_t) rank * n_embd;
-            for (int64_t k = 0; k < (int64_t) rank * n_embd; ++k) {
-                seed = seed * 1664525u + 1013904223u;
-                g_own_host[(size_t) (off + k)] = dscale * ((float) (seed >> 8) * (2.0f / 16777216.0f) - 1.0f);
-            }
+    auto fill = [&](int64_t off, int64_t count, float scale) {   // uniform in [-scale, scale): the A and D blocks (the B and U blocks stay zero)
+        for (int64_t k = 0; k < count; ++k) {
+            seed = seed * 1664525u + 1013904223u;
+            g_own_host[(size_t) (off + k)] = scale * ((float) (seed >> 8) * (2.0f / 16777216.0f) - 1.0f);
         }
+    };
+    const float dn = 1.0f / std::sqrt((float) n), dh = 1.0f / std::sqrt((float) hc_dim);
+    for (int p = 0; p < cfg.num_passes - 1; ++p) {
+        const int64_t b = (int64_t) p * ps;
+        if (qwen4) g_own_host[(size_t) b] = 1.0f;
+        fill(b + own_scalars(cfg), rn, dn);   // D_e
+        for (int i = 0; i < core_len; ++i)
+            for (int k = 0; k < 2; ++k) fill(b + own_scalars(cfg) + 2 * rn + (int64_t) (i * 2 + k) * 2 * rn, rn, dn);   // A of attn, mlp
     }
+    for (int i = 0; i < core_len; ++i) {   // the shared mixers: norm 0 (1 + norm = 1), raw gate 0, D uniform, U zero
+        const int64_t m = sh + (int64_t) i * ms;
+        fill(m + 2 * hc_dim, r * hc_dim, dh);   // D (the raw gate and the norm stay 0)
+    }
+    const int64_t coda0 = sh + (int64_t) core_len * ms;
+    for (int j = 0; j < cfg.coda_lora_layers; ++j)
+        for (int k = 0; k < 2; ++k) fill(coda0 + (int64_t) (j * 2 + k) * 2 * rn, rn, dn);   // A of attn, mlp
 }
 
 // Uploads g_own_host (the current values: the start values on the primary load, the last loop_own_set values on a replica) to this
@@ -1074,7 +1163,8 @@ void own_init_host(const LoopAdapter& cfg) {
 bool upload_own_store(LoopAdapterStore& st, int dev, LoopAdapter& cfg, std::string& err) {
     st.reset();
     st.device = dev;
-    const int rank = cfg.entry_rank;
+    const int64_t rank = cfg.entry_rank, n = cfg.n_embd, hc_dim = cfg.hc_dim;
+    const int core_len = cfg.core_len();
     if ((int64_t) g_own_host.size() != own_param_count(cfg)) {
         err = "loop_adapter: own parameters are not initialised (host copy size mismatch)";
         st.reset();
@@ -1085,16 +1175,25 @@ bool upload_own_store(LoopAdapterStore& st, int dev, LoopAdapter& cfg, std::stri
         st.reset();
         return false;
     }
-    const int64_t hc_dim = cfg.hc_dim;
     const size_t chunk = (size_t) cfg.own_chunk;
     st.own_h = static_cast<float*>(st.alloc_dev(chunk * (size_t) cfg.hc * (size_t) rank * sizeof(float), err));
     st.own_d = static_cast<float*>(st.alloc_dev(chunk * (size_t) hc_dim * sizeof(float), err));
     st.own_scale = static_cast<float*>(st.alloc_dev(chunk * sizeof(float), err));
+    st.own_ns = static_cast<float*>(st.alloc_dev(chunk * (size_t) hc_dim * sizeof(float), err));
+    st.own_na = static_cast<float*>(st.alloc_dev(chunk * (size_t) hc_dim * sizeof(float), err));
+    st.own_tmp = static_cast<float*>(st.alloc_dev(chunk * (size_t) rank * sizeof(float), err));
     st.own_step_dev = static_cast<float*>(st.alloc_dev(sizeof(float), err));
-    if (!st.own_h || !st.own_d || !st.own_scale || !st.own_step_dev) {
+    if (!st.own_h || !st.own_d || !st.own_scale || !st.own_ns || !st.own_na || !st.own_tmp || !st.own_step_dev) {
         st.reset();
         return false;
     }
+    // the LoRA apply's rank-space scratch (lora_apply_f32) and the cuBLAS handle for its batched rows (the same as finish_store)
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
+    if (!st.d_lora_tmp) {
+        st.reset();
+        return false;
+    }
+    if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) st.blas = nullptr;   // graceful fallback to the custom kernels
     {   // the step cell starts at the value in force (the env's, or the start value; a measured update moves it later)
         const float v = own_step_max();
         if (cudaMemcpy(st.own_step_dev, &v, sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -1102,8 +1201,30 @@ bool upload_own_store(LoopAdapterStore& st, int dev, LoopAdapter& cfg, std::stri
             return false;
         }
     }
-    cfg.coda_lora_layers = 0;
-    cfg.total_lora_hooks = 0;
+    // The trained shape's LoRA views into the parameters: core [pass][core step][kind] and coda [coda layer][kind], each a pair (A, B).
+    // B is stored with its scale folded in, so the apply is the file path's lora_apply with no extra factor.
+    const int64_t ps = own_pass_stride(cfg), ms = own_mix_stride(cfg), sh = (int64_t) (cfg.num_passes - 1) * ps;
+    const int64_t rn = rank * n;
+    const size_t n_tgt = (size_t) LoopTarget::kCount;
+    const LoopTarget tg[2] = {LoopTarget::kAttn, LoopTarget::kMlp};
+    auto view = [&](int64_t a_off, LoopLoraPair& dst) {
+        dst.a = st.own_params + a_off;
+        dst.b_eff = st.own_params + a_off + rn;
+        dst.in_dim = (int) n;
+        dst.out_dim = (int) n;
+        dst.rank = (int) rank;
+    };
+    st.core_loras.assign((size_t) (cfg.num_passes - 1) * (size_t) core_len * n_tgt, LoopLoraPair{});
+    for (int p = 0; p < cfg.num_passes - 1; ++p)
+        for (int i = 0; i < core_len; ++i)
+            for (int k = 0; k < 2; ++k)
+                view((int64_t) p * ps + own_scalars(cfg) + 2 * rn + (int64_t) (i * 2 + k) * 2 * rn,
+                     st.core_loras[((size_t) p * (size_t) core_len + (size_t) i) * n_tgt + (size_t) tg[k]]);
+    const int64_t coda0 = sh + (int64_t) core_len * ms;
+    st.coda_loras.assign((size_t) cfg.coda_lora_layers * n_tgt, LoopLoraPair{});
+    for (int j = 0; j < cfg.coda_lora_layers; ++j)
+        for (int k = 0; k < 2; ++k) view(coda0 + (int64_t) (j * 2 + k) * 2 * rn, st.coda_loras[(size_t) j * n_tgt + (size_t) tg[k]]);
+    cfg.total_lora_hooks = 2 * (cfg.num_passes - 1) * core_len + 2 * cfg.coda_lora_layers;
     st.ready = true;
     return true;
 }
@@ -1173,16 +1294,20 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
         err = "loop_adapter: the loop has no record layout for top-" + std::to_string(k) + " routing (the route kernels: 8 and 10)";
         return false;
     }
-    // The default core range: the middle third of this model's layers (kCoreThirds), from n_layers alone.  Qwen3.8's 48 layers give [16, 32),
-    // the range this code always had; a sidecar (.json) or STRATA_LOOP_OWN_CORE still overrides it.
-    cfg.core_start = (int) (n_layers / kCoreThirds);
-    cfg.core_end = (int) (n_layers - n_layers / kCoreThirds);
+    // The default core range: the middle third of this model's layers, from n_layers alone (loop_default_core_range: Qwen3.8's 48 layers give
+    // [16, 32), Qwen4's 40 give [13, 27)).  A sidecar (.json) or STRATA_LOOP_OWN_CORE still overrides it.
+    loop_default_core_range(n_layers, cfg.core_start, cfg.core_end);
     bool per_pass_cond = true;
     const bool own = safetensors_path == "own";
     int64_t own_free_bytes = 0;     // own mode: the free VRAM of the loading device at load (0 = not measured)
     bool own_rank_from_env = false, own_chunk_from_env = false;
     if (own) {
         cfg.coda_lora_layers = 0;
+        // Qwen4-35B-A3B: the core is the trained loop's (strata_dual_coda_loop_v1, engine commit 781d9ab62: core_layers 12..27), not the middle third
+        if (n_layers == strata::core::kQwen4Geometry.n_layers && n_embd == strata::core::kQwen4Geometry.n_embd) {
+            cfg.core_start = kQwen4LoopCoreLo;
+            cfg.core_end = kQwen4LoopCoreHi;
+        }
         // Own mode is CUDA-only, and its warp reductions are written for 32-lane warps: refuse another warp size rather than sum wrongly.
 #if defined(__HIP_PLATFORM_AMD__) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
         // A HIP build compiles this file through the compat headers (which do not map cudaDevAttrWarpSize), and its wave size is not 32 on every
@@ -1198,14 +1323,23 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
             return false;
         }
 #endif
-        // The free VRAM of the loading device, measured before any own allocation: the rank and the chunk are sized from it (loop_own sizing).
+        if (!own_core_env(cfg, err)) return false;   // the core range: the adapter's own fields unless STRATA_LOOP_OWN_CORE
+        // the coda: the layers after the core (Qwen4-35B-A3B: 28..39, the trained loop's coda); other models have none
+        if (n_layers == strata::core::kQwen4Geometry.n_layers && n_embd == strata::core::kQwen4Geometry.n_embd)
+            cfg.coda_lora_layers = (int) (n_layers - cfg.core_end);
+        // the rank is the trained shape's (kOwnDefaultRank) unless STRATA_LOOP_OWN_RANK sets it; the free VRAM measured before any own
+        // allocation decides whether the parameters fit (refused with the sizes when they do not) and the chunk
+        if (!own_rank_env(kOwnDefaultRank, cfg.entry_rank, own_rank_from_env, err)) return false;
+        cfg.mixer_rank = cfg.entry_rank;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) own_free_bytes = (int64_t) free_b;
-        int sized_rank = kOwnDefaultRank, sized_chunk = kChunkTok;
-        own_size_from_vram(cfg, own_free_bytes, sized_rank, sized_chunk);
-        if (!own_rank_env(sized_rank, cfg.entry_rank, own_rank_from_env, err)) return false;
+        int sized_chunk = kChunkTok;
+        std::string why;
+        if (!own_size_from_vram(cfg, own_free_bytes, sized_chunk, why)) {
+            err = "loop_adapter: " + why;
+            return false;
+        }
         if (!own_chunk_env(sized_chunk, cfg.own_chunk, own_chunk_from_env, err)) return false;
-        if (!own_core_env(cfg, err)) return false;   // the core range: the adapter's own fields unless STRATA_LOOP_OWN_CORE
     }
 
     // Try sidecar JSON (<stem>.json) for core_start, core_end, coda_lora_layers, lora_alpha, t_max, mode.
@@ -1282,17 +1416,17 @@ bool loop_adapter_load(const std::string& safetensors_path, int num_passes, floa
     summary = buf;
     if (own) {   // the real device bytes, in the same log line: the FP32 parameters plus the chunk scratch of the low-rank delta
         const int64_t n_params = own_param_count(cfg);
-        const int64_t n_scratch = (int64_t) cfg.own_chunk * ((int64_t) cfg.hc * cfg.entry_rank + cfg.hc_dim + 1);
-        const int64_t bytes = (n_params + n_scratch) * (int64_t) sizeof(float);
+        const int64_t bytes = n_params * (int64_t) sizeof(float) + (int64_t) cfg.own_chunk * own_row_bytes(cfg.hc, cfg.hc_dim, cfg.entry_rank);
         // where the rank and the chunk came from: an override, the free VRAM just measured, or the old constant when it was not measured
         const bool measured = own_free_bytes > 0;
         char own_buf[512];
         std::snprintf(own_buf, sizeof own_buf,
-                      " rank=%d (%s) chunk=%d (%s) free VRAM %.0f MiB on CUDA%d (sizing budget %.0f%%)"
+                      " rank=%d (%s) core=%d coda=%d chunk=%d (%s) free VRAM %.0f MiB on CUDA%d (own share %.0f%%)"
                       " step_max=%.3g params=%lld floats, device bytes %lld (%.2f MiB)",
-                      cfg.entry_rank, own_rank_from_env ? "STRATA_LOOP_OWN_RANK" : (measured ? "1% of free VRAM" : "default, not measured"),
-                      cfg.own_chunk, own_chunk_from_env ? "STRATA_LOOP_OWN_CHUNK" : (measured ? "1% of free VRAM" : "default, not measured"),
-                      (double) own_free_bytes / 1048576.0, current_dev(), 100.0 * kOwnVramFrac, (double) own_step_max(),
+                      cfg.entry_rank, own_rank_from_env ? "STRATA_LOOP_OWN_RANK" : "trained shape",
+                      cfg.core_len(), cfg.coda_lora_layers,
+                      cfg.own_chunk, own_chunk_from_env ? "STRATA_LOOP_OWN_CHUNK" : (measured ? "fits the free VRAM" : "default, not measured"),
+                      (double) own_free_bytes / 1048576.0, current_dev(), 100.0 * kOwnVramShare, (double) own_step_max(),
                       (long long) n_params, (long long) bytes, (double) bytes / 1048576.0);
         summary += own_buf;
     }
@@ -1317,8 +1451,8 @@ bool loop_own() { return g_own && g_pub.loaded(); }
 // window or a prompt would be read half old, half new.  Nothing in this file enforces that; the caller must.
 bool loop_own_set(int pass_idx, int slot, float v) {
     if (!loop_own()) return false;
-    const int64_t stride = own_stride(g_pub.n_embd, g_pub.entry_rank);
-    if (pass_idx < 0 || pass_idx >= g_pub.extra_passes() || slot < 0 || slot >= stride) return false;
+    const int64_t stride = own_pass_stride(g_pub);
+    if (pass_idx < 0 || pass_idx >= g_pub.extra_passes() || slot < 0 || slot >= own_scalars(g_pub)) return false;
     const size_t off = (size_t) pass_idx * (size_t) stride + (size_t) slot;
     if (off >= g_own_host.size()) return false;
     g_own_host[off] = v;
@@ -1349,8 +1483,8 @@ bool loop_own_set_entry_column(int pass_idx, int r, double s) {
     const int64_t n = g_pub.n_embd;
     const int rank = g_pub.entry_rank;
     if (pass_idx < 0 || pass_idx >= g_pub.extra_passes() || r < 0 || r >= rank) return false;
-    const int64_t stride = own_stride(n, rank);
-    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) kOwnScalars + (size_t) rank * (size_t) n;   // U_e [n_embd, rank]
+    const int64_t stride = own_pass_stride(g_pub);
+    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) own_scalars(g_pub) + (size_t) rank * (size_t) n;   // U_e [n_embd, rank]
     if (u0 + (size_t) n * (size_t) rank > g_own_host.size()) return false;
     for (int64_t i = 0; i < n; ++i)
         g_own_host[u0 + (size_t) i * (size_t) rank + (size_t) r] = (float) (s * entry_dir_value(n, r, i));
@@ -1379,8 +1513,8 @@ bool loop_own_entry_coeff(int pass_idx, double* out) {
     if (pass_idx < 0 || pass_idx >= g_pub.extra_passes()) return false;
     LoopAdapterStore& st = current_store();
     if (st.own_params == nullptr) return false;
-    const int64_t stride = own_stride(n, rank);
-    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) kOwnScalars + (size_t) rank * (size_t) n;
+    const int64_t stride = own_pass_stride(g_pub);
+    const size_t u0 = (size_t) pass_idx * (size_t) stride + (size_t) own_scalars(g_pub) + (size_t) rank * (size_t) n;
     std::vector<float> u((size_t) n * (size_t) rank);
     if (cudaMemcpy(u.data(), st.own_params + u0, u.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
     for (int r = 0; r < rank; ++r) {
@@ -1397,9 +1531,11 @@ float* loop_own_params(int* n_floats) {
     if (!loop_own()) return nullptr;
     LoopAdapterStore& st = current_store();
     if (n_floats != nullptr)
-        *n_floats = (int) (g_pub.extra_passes() * own_stride(g_pub.n_embd, g_pub.entry_rank));
+        *n_floats = (int) own_param_count(g_pub);
     return st.own_params;
 }
+
+int64_t loop_own_pass_stride() { return own_pass_stride(g_pub); }
 
 // --- own-mode learner measurements (loop_adapter.hpp: loop_own_acc_*) ---
 // The sums live on the current device's store.  They are launched only by the own entry and mixer below, and only while allocated, so a
@@ -1481,7 +1617,7 @@ void loop_own_row_capture(bool on, int row0) {
 namespace {
 
 constexpr char kOwnMagic[4] = {'S', 'O', 'W', 'N'};
-constexpr uint32_t kOwnFileVersion = 1;
+constexpr uint32_t kOwnFileVersion = 2;   // 2: the trained shape (per-core-step mixers, LoRAs, coda; the shared block)
 
 struct OwnFileHeader {
     char magic[4];
@@ -1597,15 +1733,12 @@ bool loop_own_load(const std::string& path, std::string& msg) {
         return false;
     }
     const LoopAdapter& cfg = g_pub;
-    // Each extra pass owns one independent block of own_stride floats (own_param_count), so a file written for another pass count is
-    // usable block by block: the passes it holds are taken, passes it lacks keep the start values already in g_own_host (the learner's
-    // default), and passes the engine does not run are dropped.  Every other dimension must match, and the file's float count must be
-    // exactly its own pass count's.  A loop-auto run with a cap above 2 reads a file saved by a fixed 2-pass run this way.
-    const int64_t stride_f = own_stride(cfg.n_embd, cfg.entry_rank);
+    // The shared block (the mixers and the coda) follows the passes, so a file is usable only whole: the same pass count and every other
+    // dimension, and a float count of exactly own_param_count.
     const bool same_dims = h.n_embd == (int64_t) cfg.n_embd && h.core_start == (int64_t) cfg.core_start &&
-                           h.core_end == (int64_t) cfg.core_end && h.entry_rank == (int64_t) cfg.entry_rank && h.hc == (int64_t) cfg.hc;
-    if (!same_dims || h.num_passes < 2 || h.n_floats != (h.num_passes - 1) * stride_f ||
-        (int64_t) g_own_host.size() != (int64_t) (cfg.num_passes - 1) * stride_f) {
+                           h.core_end == (int64_t) cfg.core_end && h.entry_rank == (int64_t) cfg.entry_rank && h.hc == (int64_t) cfg.hc &&
+                           h.num_passes == (int64_t) cfg.num_passes;
+    if (!same_dims || h.n_floats != own_param_count(cfg) || (int64_t) g_own_host.size() != own_param_count(cfg)) {
         msg = "saved for another loop shape (ignored)";
         return false;
     }
@@ -1624,9 +1757,7 @@ bool loop_own_load(const std::string& path, std::string& msg) {
         msg = "read failed (ignored)";
         return false;
     }
-    std::vector<float> vals = g_own_host;   // the start values of every pass; the file's passes replace their blocks
-    const size_t take = std::min(vals.size(), file_vals.size());
-    std::copy(file_vals.begin(), file_vals.begin() + (std::ptrdiff_t) take, vals.begin());
+    std::vector<float> vals = std::move(file_vals);
     // commit: the host copy and every device, or the previous values back on both
     const std::vector<float> old = g_own_host;
     g_own_host = std::move(vals);
@@ -1661,6 +1792,11 @@ int64_t extra_row(LoopStateKind kind, int64_t I, int64_t hi, int pass, int64_t h
 
 }  // namespace
 
+bool loop_detector_shared() {
+    const char* e = std::getenv("STRATA_LOOP_SKIP");
+    return e != nullptr && std::strcmp(e, "detector") == 0;
+}
+
 int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
     const LoopAdapter& la = g_pub;
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
@@ -1668,10 +1804,10 @@ int64_t loop_visit_count(LoopStateKind kind, int64_t qsa_interval, int64_t layer
     // pass 0: every layer of the kind in the range; the extra passes revisit only the core layers of the kind
     const int64_t base = kind_in(kind, I, lo, hi);
     const int64_t core = kind_in(kind, I, std::max<int64_t>(lo, la.core_start), std::min<int64_t>(hi, la.core_end));
-    return base + (int64_t) la.extra_passes() * core;
+    return base + (kind == LoopStateKind::kQsa && loop_detector_shared() ? 0 : (int64_t) la.extra_passes() * core);
 }
 
-std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi) {
+std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval, int64_t layer_lo, int64_t layer_hi, bool plain) {
     const int64_t I = std::max<int64_t>(qsa_interval, 1);
     if (layer_hi < 0 || layer_hi > n_layers) layer_hi = n_layers;
     if (layer_lo < 0) layer_lo = 0;
@@ -1686,7 +1822,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
 
     const LoopAdapter& la = g_pub;
     std::vector<LoopStep> out;
-    if (!la.loaded()) {
+    if (!la.loaded() || plain) {
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s;
@@ -1727,7 +1863,7 @@ std::vector<LoopStep> build_loop_schedule(int64_t n_layers, int64_t qsa_interval
                 const int64_t h = kind_in(kind, I, la.core_start, la.core_end);
                 const int64_t rank = kind_in(kind, I, la.core_start, l);
                 const int64_t row = extra_row(kind, I, layer_hi, p, h, rank);
-                if (kind == LoopStateKind::kQsa) s.qsa_slot = row;
+                if (kind == LoopStateKind::kQsa) s.qsa_slot = loop_detector_shared() ? base_qsa[(size_t) l] : row;
                 else s.gdn_slot = row;
                 s.run_workspace_entry = (i == 0);
                 s.run_cross_pass_mixer = true;
@@ -1898,20 +2034,22 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
         const int n_embd = (int) la.n_embd;
         const int rank = la.entry_rank;
         if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes()) return;
-        const float* p = st.own_params + (size_t) pass_idx * (size_t) own_stride(la.n_embd, rank);
+        const float* p = st.own_params + (size_t) pass_idx * (size_t) own_pass_stride(la);
+        const int core_len = la.core_len();
         for (int t0 = 0; t0 < n_tok; t0 += la.own_chunk) {
             const int nt = std::min(la.own_chunk, n_tok - t0);
             const size_t off = (size_t) t0 * (size_t) dim;
-            own_lr_delta(st, anchor + off, p + kOwnScalars, p + kOwnScalars + (size_t) rank * (size_t) n_embd, nt, hc, n_embd, dim,
+            own_lr_delta(st, anchor + off, p + own_scalars(la), p + own_scalars(la) + (size_t) rank * (size_t) n_embd, nt, hc, n_embd, dim,
                          rank, cs);
             // the learner's measurement of this pass's entry (own_acc): m_prev against the anchor, read before the entry writes R_out
             if (st.own_acc != nullptr)
                 loop_skip_measure(m_prev + off, anchor + off, (int64_t) nt * dim, nt,
-                                  st.own_acc + loop_own_acc_entry(pass_idx), cs);
+                                  st.own_acc + loop_own_acc_entry(core_len, pass_idx), cs);
             // C2: this chunk's energy per entry direction, from the H that own_lr_delta just wrote (only with the entry learner's buffer)
-            if (st.own_acc != nullptr && g_own_entry_rank > 0 && st.own_acc_n >= 9 * la.extra_passes() + la.extra_passes() * g_own_entry_rank)
-                own_rank_energy_kernel<<<(unsigned) rank, 256, 0, cs>>>(st.own_h, (int64_t) nt * hc, rank,
-                                                                        st.own_acc + loop_own_acc_rank(la.extra_passes(), rank, pass_idx, 0));
+            if (st.own_acc != nullptr && g_own_entry_rank > 0 && st.own_acc_n >= loop_own_acc_total(la.extra_passes(), core_len, g_own_entry_rank))
+                own_rank_energy_kernel<<<(unsigned) rank, 256, 0, cs>>>(
+                    st.own_h, (int64_t) nt * hc, rank,
+                    st.own_acc + loop_own_acc_rank(la.extra_passes(), core_len, rank, pass_idx, 0));
             own_entry_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(anchor + off, m_prev + off,
                                                                                                   R_out + off, p, dim);
             // STRATA_LOOP_SKIP=measure (captured with the window only): this row's own delta against the entry's output, before the add
@@ -1995,45 +2133,47 @@ void loop_cross_pass_mixer_fused(const float* x_pre, const float* bo, const floa
         return;
     }
     LoopAdapterStore& st = current_store();
-    if (g_own) {   // own mode: the mixer runs at the first and the last core step only; the others are the identity.
-        // Shared with the prompt read (prefill.cpp, ~line 3832): the parameters change only between requests (see loop_own_set).
+    if (g_own) {   // own mode, the trained shape: every core step runs R = x + sigmoid(graw + off) * U silu(D norm(m_prev - x)) (own_shared_size)
+        // Shared with the prompt read (prefill.cpp): the parameters change only between requests (see loop_own_set), never inside a window.
         const int dim = (int) la.hc_dim;
+        const int hc = (int) la.hc;
+        const int n_embd = (int) la.n_embd;
         const int rank = la.entry_rank;
-        // own mode's low-rank delta reads all of x before the mix, so a fold is written into R_out first (same values)
+        const int core_len = la.core_len();
+        // own mode's delta reads all of x before the mix, so a fold is written into R_out first (same values)
         const float* x = x_pre;
         if (bo) {
             launch_gr_write(x_pre, bo, inj, R_out, n_tok, hc, n_embd, cs);
             x = R_out;
         }
-        if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes() || core_step < 0 ||
-            core_step >= la.core_len())
+        if (st.own_params == nullptr || pass_idx < 0 || pass_idx >= la.extra_passes() || core_step < 0 || core_step >= core_len)
             return;
-        const int bnd = core_step == 0 ? 0 : (core_step == la.core_len() - 1 ? 1 : -1);
-        if (bnd < 0) {   // (the callers pass R_out == x: nothing to do; a copy only when they differ)
-            if (R_out != x)
-                cudaMemcpyAsync(R_out, x, (size_t) n_tok * (size_t) dim * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            return;
-        }
-        const int64_t stride = own_stride(la.n_embd, rank);
-        const float* p = st.own_params + (size_t) pass_idx * (size_t) stride;   // p[1 + 2 * bnd] = dk, p[2 + 2 * bnd] = mp
+        const int64_t ps = own_pass_stride(la), ms = own_mix_stride(la), sh = (int64_t) la.extra_passes() * ps;
+        const float* gate_off = st.own_params + (size_t) pass_idx * (size_t) ps + 1 + (size_t) core_step;   // the learner's offset (device)
+        const float* norm = st.own_params + sh + (size_t) core_step * (size_t) ms;
+        const float* graw = norm + dim;
+        const float* D = graw + dim;                            // [rank, dim]
+        const float* U = D + (size_t) rank * (size_t) dim;      // [dim, rank]
+        const int bnd = core_step == 0 ? 0 : (core_step == core_len - 1 ? 1 : -1);   // the boundary steps' row measurement (kinds 1, 2)
         for (int t0 = 0; t0 < n_tok; t0 += la.own_chunk) {
             const int nt = std::min(la.own_chunk, n_tok - t0);
             const size_t off = (size_t) t0 * (size_t) dim;
-            // the delta reads x before the scalar mix writes R_out (the two may be the same buffer)
-            own_lr_delta(st, x + off, p + kOwnScalars + 2 * (size_t) rank * (size_t) n_embd, p + kOwnScalars + 3 * (size_t) rank * (size_t) n_embd,
-                         nt, hc, n_embd, dim, rank, cs);
-            // the learner's measurement at a boundary step (own_acc): this step's input x against m_prev, before the mix writes R_out
+            own_mix_norm_kernel<<<(unsigned) nt, 256, 0, cs>>>(x + off, m_prev + off, norm, st.own_ns, dim, kRmsEps);
+            lora_proj_a_f32_kernel<<<dim3((unsigned) rank, (unsigned) nt), 256, 0, cs>>>(st.own_ns, dim, D, st.own_tmp, dim, rank);
+            own_silu_kernel<<<(unsigned) ((nt * rank + 255) / 256), 256, 0, cs>>>(st.own_tmp, nt * rank);
+            cudaMemsetAsync(st.own_na, 0, (size_t) nt * (size_t) dim * sizeof(float), cs);
+            lora_proj_b_add_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(st.own_tmp, U, st.own_na, dim, dim,
+                                                                                                        rank);
+            // the learner's measurement of this step (own_acc): the delta against the input, before the mix writes R_out
             if (st.own_acc != nullptr)
-                loop_skip_measure(x + off, m_prev + off, (int64_t) nt * dim, nt,
-                                  st.own_acc + loop_own_acc_mix(la.extra_passes(), pass_idx, bnd), cs);
-            own_mixer_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(x + off, m_prev + off, R_out + off,
-                                                                                                    p + 1 + 2 * bnd, dim);
-            // STRATA_LOOP_SKIP=measure (captured with the window only): this row's own delta (own_d, written above) against R_out, the
-            // residual the delta is added to, which is the mixer's output here (after the mix, before the add)
-            if (st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
-                loop_own_row_ratio(st.own_d, R_out + off, dim, nt,
+                own_mix_meas_kernel<<<(unsigned) nt, 256, 0, cs>>>(st.own_na, x + off, dim,
+                                                                   st.own_acc + loop_own_acc_mix(core_len, pass_idx, core_step));
+            own_mix_out_kernel<<<dim3((unsigned) ((dim + 255) / 256), (unsigned) nt), 256, 0, cs>>>(x + off, st.own_na, graw, gate_off,
+                                                                                                    R_out + off, dim);
+            // STRATA_LOOP_SKIP=measure (captured with the window only): the boundary steps' delta against R_out, after the mix
+            if (bnd >= 0 && st.own_row != nullptr && g_row_on && g_row0 + t0 + nt <= st.own_row_rows)
+                loop_own_row_ratio(st.own_na, R_out + off, dim, nt,
                                    st.own_row + loop_own_row_index(1 + bnd, st.own_row_passes, st.own_row_rows, pass_idx, g_row0 + t0), cs);
-            own_lr_apply(st, R_out + off, nt, dim, cs);
         }
         return;
     }

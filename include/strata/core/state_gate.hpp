@@ -19,6 +19,7 @@ struct StateGateConfig {
     int stride = 8;          ///< a sample every `stride` committed decode rows (rows 0, stride, 2 stride, ...)
     int window = 16;         ///< the shares averaged (one share per sample after the first)
     double level = 0.966;    ///< the rule fires when the window's mean is above this
+    bool latch = true;       ///< true: nothing more is read once fired.  false: it keeps reading, and hot() follows the signal
 
     /// The settings the rule can take; a bad value is refused by the caller with a message.
     bool valid() const { return stride >= 1 && window >= 1 && level > 0.0 && level <= 1.0; }
@@ -31,7 +32,7 @@ public:
     /// Offers committed decode row `row` (counted from 0 across the reply) with its router top-1 expert for every layer
     /// (`top1[l]`, l < n_layers).  Returns true when this row was a sample.  Once the rule has fired, nothing more is read.
     bool offer(int64_t row, const int32_t* top1) {
-        if (fired_ || row < 0 || row % cfg_.stride != 0) return false;
+        if ((fired_ && cfg_.latch) || row < 0 || row % cfg_.stride != 0) return false;
         ++sampled_;
         if (have_prev_) {
             int64_t changed = 0;
@@ -45,7 +46,7 @@ public:
                 for (double s : shares_) sum += s;
                 last_mean_ = sum / (double) cfg_.window;
                 if (last_mean_ > peak_) peak_ = last_mean_;
-                if (last_mean_ > cfg_.level) {
+                if (last_mean_ > cfg_.level && !fired_) {
                     fired_ = true;
                     fired_row_ = row;
                     fired_share_ = shares_taken_;   // the sample index the rule fired at (the shares taken so far)
@@ -58,6 +59,7 @@ public:
     }
 
     bool fired() const { return fired_; }
+    bool hot() const { return last_mean_ > cfg_.level; }   ///< the signal at the latest full window
     int64_t fired_sample() const { return fired_share_; }   ///< the number of shares taken when it fired
     int64_t fired_row() const { return fired_row_; }        ///< the committed decode row of that sample
     int64_t samples() const { return sampled_; }            ///< samples taken (each one row)

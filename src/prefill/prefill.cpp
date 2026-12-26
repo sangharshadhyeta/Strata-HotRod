@@ -1122,7 +1122,7 @@ static uint64_t loop_rec_elems(int64_t core_len, int64_t n_embd, int64_t rows) {
 static int64_t loop_rec_slots(int64_t core_len) { return checkpoint_alias_on() ? 1 : core_len; }
 // the record is a slice of the prompt's loan when the loaded type keeps it (loop types 4, 6, 7)
 static bool loop_rec_loaned() {
-    return strata::kernels::loop_adapter().loaded() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type());
+    return strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() && strata::kernels::loop_keeps(strata::kernels::prefill_loop_type());
 }
 // The pass-1 record's small parts of `rows` tokens, in bytes: orig [core][rows][k] int32 (4k B a row and core layer), sub [core][rows] u16
 // (2 B) and, for the keeping types, reuse [core][rows][k] int32 (4k B).  k = the model's top-k (LoopAdapter::k).  They are taken from the chunk loan like the real outputs
@@ -1142,7 +1142,7 @@ struct LoopRecLoan {
 // The loop's takes from the chunk loan, one list for carve (out set) and bytes_needed_impl (out null, counting): the small parts in one take,
 // then the real outputs (the keeping types).  Without a loop nothing is taken, so the loan of a no-loop run is the same as before.
 static void take_loop_rec(Alloc& o, bool& ok, int64_t rows, int64_t n_embd, LoopRecLoan* out) {
-    if (!strata::kernels::loop_adapter().loaded()) return;
+    if (!strata::kernels::loop_adapter().loaded() || strata::kernels::loop_detector_shared()) return;
     const int64_t core = strata::kernels::loop_adapter().core_len();
     const bool keeps = loop_rec_loaned();
     uint8_t* const small = o.take<uint8_t>((size_t) loop_rec_small_bytes(core, rows, keeps), ok);
@@ -1290,12 +1290,18 @@ static bool pf_more_env() {   // STRATA_LOOP_MORE (read here once: decode's read
     }();
     return on;
 }
+// STRATA_LOOP_SKIP=detector: the prompt is always read with one pass (the detector reads decode windows only), with no
+// threshold, no shadow units and nothing learned
+static bool pf_always_one() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_LOOP_SKIP"); return v != nullptr && std::strcmp(v, "detector") == 0; }();
+    return on;
+}
 static PfSkip pf_skip_env() {   // STRATA_LOOP_SKIP: off, measure, on; token (a per-row decode rule) reads as measure on the prompt, and the read says so
     static const PfSkip m = [] {
         const char* v = std::getenv("STRATA_LOOP_SKIP");
         // STRATA_LOOP_MORE does not switch the prompt's measurement on: more passes on the prompt are not built (see pf_more_env's note)
         if (v == nullptr || std::strcmp(v, "off") == 0) return PfSkip::kOff;
-        if (std::strcmp(v, "on") == 0) return PfSkip::kOn;
+        if (std::strcmp(v, "on") == 0 || std::strcmp(v, "detector") == 0) return PfSkip::kOn;   // detector: see pf_always_one
         if (std::strcmp(v, "measure") == 0 || std::strcmp(v, "token") == 0) return PfSkip::kMeasure;
         return PfSkip::kOff;   // (an unknown value: verify.cpp's reader has already said so)
     }();
@@ -1366,17 +1372,18 @@ struct PfLearn {
         bound.assign((size_t) N, (double) NAN);
         k_hist.assign((size_t) N + 1, 0);
     }
-    bool armed_skip() const { return skip_on && theta0 == theta0; }
+    bool armed_skip() const { return skip_on && (pf_always_one() || theta0 == theta0); }
     bool armed_more() const {
         if (!more_on) return false;
         for (int p = 1; p < N - 1; ++p) if (bound[(size_t) p] == bound[(size_t) p]) return true;
         return false;
     }
-    bool shadow_next() const { return skip_on && every > 0 && (units % every) == every - 1; }
+    bool shadow_next() const { return !pf_always_one() && skip_on && every > 0 && (units % every) == every - 1; }
     // The cut before pass p (0-based, p >= 1) of a unit whose rows' summary of the previous pass's change is `sm`: stop (the passes p.. do not run)?
     // p == 1 is the skip button (the entry change below the threshold; never on a shadow unit), p >= 2 the more button (the pass before it settled).
     bool stop_at(int p, double sm, bool shadow) const {
         if (!(sm == sm)) return false;
+        if (p == 1 && pf_always_one()) return skip_on;
         if (p == 1) return skip_on && !shadow && theta0 == theta0 && sm < theta0;
         return more_on && p - 1 < N - 1 && bound[(size_t) (p - 1)] == bound[(size_t) (p - 1)] && sm <= bound[(size_t) (p - 1)];
     }
@@ -1384,7 +1391,7 @@ struct PfLearn {
     // s[p] / has[p]: pass p's change summary.  shadow: the unit was a shadow.
     void end_unit(int krun, bool shadow, bool has1, double s1, const std::vector<double>& s, const std::vector<char>& has) {
         namespace ol = strata::core::own_learn;
-        if (!skip_on && !more_on) return;
+        if ((!skip_on && !more_on) || pf_always_one()) return;
         krun = std::max(1, std::min(krun, N));
         ++units;
         k_hist[(size_t) krun] += 1;
@@ -2870,7 +2877,7 @@ uint64_t Prefill::layer_major_state_bytes(const core::ModelGeometry& g, int64_t 
     if (n_tokens <= 0) return 0;
     const int64_t D = dims_of(g).D;
     // R, and with a loop R_anchor and R_mprev: the count the device-side sizing has always used (3 a token with a loop, cd or not)
-    const uint64_t per = strata::kernels::loop_adapter().loaded() ? 3 : 1;
+    const uint64_t per = strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() ? 3 : 1;
     return (uint64_t) n_tokens * (uint64_t) D * 4 * per;
 }
 static std::atomic<uint64_t> g_lm_host_floor{2560ull << 20};
@@ -4091,8 +4098,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // the layer schedule of this chunk: the stock layers [LB, LE) (pass 0, the same state ordinals), or under a loop
         // adapter the core's extra passes and the coda (build_loop_schedule); a cyclic visit runs its own steps
         const auto loop_plan = cyc_vis_ != nullptr ? cyc_vis_->steps
-                                                   : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
-        const bool loop_on = strata::kernels::loop_adapter().loaded();
+                                                   : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, strata::kernels::loop_detector_shared());
+        const bool loop_on = strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared();
         const bool lora_on = strata::kernels::proj_lora_active();   // user adapters (--lora); not the loop's
         // the loop tables (the pass-1 record, LoopPick orig / sub, the loop rows of the combine) are laid out k experts a token (k = the route's)
         if (loop_on && !strata::kernels::loop_records_k_supported(K)) {
@@ -6495,6 +6502,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                 }
+                // the trained loop's block LoRA (own mode, or a file with it): the block's HC-mixed input in, added to the block output
+                if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.bo, (int) N, pass, l,
+                                                            half == 0 ? strata::kernels::LoopTarget::kAttn : strata::kernels::LoopTarget::kMlp,
+                                                            (int) T, m.cs);
                 ph(PT_OTHER);
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
                 // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
@@ -6789,7 +6800,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_PREFILL_TAPS)   // not ported to this lineage yet (opt-in, does not build)
             // this stage's DFlash2 prompt taps: the landing waits for every tapping stage's rows (a looped adapter only:
             // the stock split keeps its 0.2.23 behaviour)
-            if (tap_rows > 0 && on_taps && strata::kernels::loop_adapter().loaded()) {
+            if (tap_rows > 0 && on_taps && strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared()) {
                 if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError()); return false; }
                 if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
             }
@@ -6962,9 +6973,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // ---- THE PASS CHOICE of this read (PfRun; docs/OWN_MODE_LEARNER.md 9.14): which conditions refuse it (ONE log line per cause per read; the read
     // then runs every pass, as it always did), the core's state slots, and whether the last run pass's K/V rows are to be kept.
     uint64_t pf_ret_bytes = 0;
-    if (strata::kernels::loop_adapter().loaded() && pf_more_env() && pf_skip_env() == PfSkip::kOff)
+    if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() && pf_more_env() && pf_skip_env() == PfSkip::kOff)
         std::fprintf(stderr, "prefill: more passes need a confidence signal that prompt segments do not have (STRATA_LOOP_MORE applies to decode; the prompt read keeps its fixed pass count)\n");
-    if (strata::kernels::loop_adapter().loaded() && pf_skip_env() != PfSkip::kOff) {
+    if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_detector_shared() && pf_skip_env() != PfSkip::kOff) {
         const auto& la = strata::kernels::loop_adapter();
         if (pf_more_env() && pf_skip_env() == PfSkip::kOn)
             std::fprintf(stderr, "prefill: more passes need a confidence signal that prompt segments do not have (the prompt read takes the skip button only)\n");
@@ -6980,7 +6991,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         else if (kv_prefetch) why = "STRATA_KV_PREFETCH (a staged prefetch of a later pass's layer would be left pending)";
         const int NP = la.num_passes;
         if (why == nullptr) {
-            const auto plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+            const auto plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, strata::kernels::loop_detector_shared());
             for (int64_t l = la.core_start; l < la.core_end && why == nullptr; ++l) {
                 const bool isq = core::is_qsa_layer(g, l);
                 std::vector<int64_t> sl((size_t) NP, -1);
@@ -7303,7 +7314,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         lm_on = true;
         // the plan's steps: one per layer, or under a loop adapter the core's extra passes and the coda (the same plan run_chunk builds)
-        const auto lm_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE);
+        const auto lm_plan = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, strata::kernels::loop_detector_shared());
         const int64_t lm_nsteps = (int64_t) lm_plan.size();
         bool pf_lm_stopped = false;
         for (int64_t l = 0; l < lm_nsteps; ++l) {

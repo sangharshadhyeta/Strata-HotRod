@@ -222,9 +222,9 @@ ROWS = [
     # quality
     ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "words", "0",
      "Compute an uncertain word again exactly. Off (default): never. Always: in every reply, with the re-check's own tuning of the "
-     "stand-ins; slower. On detector: only in a reply where the give-up detector has fired (the model keeps changing its top expert), "
+     "stand-ins; slower. Loop Detection: only in a reply where the give-up detector has fired (the model keeps changing its top expert), "
      "with the stand-in settings left as they are.",
-     {**words("0", "1", "detector"), "labels": {"1": "Always", "detector": "On detector"}}),
+     {**words("0", "1", "detector"), "labels": {"1": "Always", "detector": "Loop Detection"}}),
     ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off()),
     ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 128.0,
      "Every this many steps one is measured without help.", num(1, True)),
@@ -262,8 +262,14 @@ ROWS = [
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
-    ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
+    ("STRATA_STEER_LOOP", "Loop Detection", "toggle", False,
+     "EXPERIMENTAL, off by default. On: a reply runs one pass per window, except where the give-up detector's signal is up (the model "
+     "keeps changing its top expert); the window it rises in is cut at that row and computed again with the extra passes. It loads the "
+     "no-file loop by itself when no loop adapter is configured; drafter confidence plays no part, and the prompt is read with one "
+     "pass. Takes the place of the Extra layer passes setting. Looped windows can read worse than plain ones: this is not proven yet.",
+     env_on_off()),
+    ("STRATA_LOOP_SKIP", "Extra layer passes", "words", "off",
+     "Skips extra passes by drafter confidence. EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
      "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
      "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
      "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
@@ -320,7 +326,7 @@ ROWS = [
      "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
      "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_OWN_MIXER", "Own mixer learner", "toggle", False,
-     "Learns the own loop's mixer scalars at the first and last core step for each extra pass, under the same held-out check. "
+     "Learns the own loop's mixer gate offset at each core step for each extra pass, under the same held-out check. "
      "Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_OWN_ENTRY", "Own low-rank entry learner", "toggle", False,
      "Learns the own loop's low-rank entry for each extra pass from the live decode windows: one coefficient per rank direction, moved "
