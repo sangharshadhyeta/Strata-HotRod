@@ -57,9 +57,7 @@ ROWS = [
      "Decode attention uses the Daily build's chunk kernel (two cells a step, a merge that skips empty chunks) on CUDA; its "
      "partials are bit for bit the default kernel's. On sm_86 it is on; 0 turns it off.", env_on_off()),
     ("STRATA_MMQ_KQ", "K-quant prompt kernels", "toggle", True,
-     "The prompt's products of K-quant experts (Q4_K, Q5_K, Q5_1, Q6_K) run through the MMQ kernels in libstrata_kq next to the "
-     "engine. Measured on Qwen4: prompt read +18% at 3k tokens, +11% at 11k; answers read clean. Off: the FP16 prompt path, as "
-     "before. Applies only to models with K-quant experts; without the library the FP16 path is used.",
+     "Faster prompt kernels for K-quant models (Q4_K to Q6_K): +11 to 18% prompt speed on Qwen4. Off: the FP16 prompt path.",
      env_on_off()),
     ("STRATA_PF_FUSED_Q4", "Fused K-quant prompt experts (Qwen4)", "toggle", False,
      "Qwen4's prompt experts (Q4_K, Q5_K, Q6_K, Q5_1, Q8_0 in the fused native kernels, CUDA) run the fused kernels instead of "
@@ -91,11 +89,7 @@ ROWS = [
      "Decode windows of 3+ tokens read the hyper-connection streams with the up75 kernel (bit for bit the default kernel's "
      "result; faster on Turing, neutral on Ampere). Off: the default kernel.", env_on_off()),
     ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
-     "The prompt's DeltaNet (GDN) recurrence as a chunked scan, for prompts of 128 tokens and more, on any model whose value "
-     "heads are a multiple of its key heads (at most 3 per key head), e.g. Qwen3.8-Flash-Next and Qwen4-35B-A3B. 1: the scan "
-     "in FP32, the same math as the generic kernels in another order of the sums (last bits differ). 2: the same scan with "
-     "its matrix products on FP16 tensor cores (FP32 accumulate; FP16 operands, other bits). 0 (default): the generic kernels. "
-     "A model outside the rule, or a card the scan does not fit, takes the generic kernels.",
+     "Reads the DeltaNet part of the prompt in chunks. 0: off. 1: same math, last bits differ. 2: FP16 matrix products.",
      words("0", "1", "2")),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
@@ -104,9 +98,7 @@ ROWS = [
     ("STRATA_ROUTE_RESIDENT_EDGE", "Stand-in edge", "number", -1.0,
      "Only swap near the cut-off of the chosen experts; -1 turns this limit off.", num(-1.0)),
     ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", None,
-     "Replace a pick only when its router weight is below this; 0 = no weight limit (the rank rule alone). Unset: 0.099 for "
-     "every model (Qwen4: no wrong answers in 26 on a 16 GB / 8 GB PC, 5 of 26 with no limit; Qwen3.8: without it a question "
-     "looped in its thinking in two runs of two, with it the answer is right; it costs Qwen3.8 some decode speed).", num()),
+     "A stand-in replaces a pick only if its router weight is below this. 0: no limit. Unset: 0.099, which avoided wrong answers in tests.", num()),
     ("STRATA_PREFILL_STREAM_MIN", "Stream-all chunk size", "number", 1000000.0,
      "From this prompt chunk size on, all experts of a chunk are streamed.", num(0, True)),
     ("STRATA_PREFILL_CHUNK_LEARN", "Learn prompt chunk", "toggle", None,
@@ -241,17 +233,12 @@ ROWS = [
      "loop adapter is configured.",
      flags("--loop-auto")),
     ("STRATA_LOOP_CAP_AUTO", "Loop pass cap is the engine's own", "toggle", False,
-     "Set by the engine itself when it restarts with a smaller pass cap (--loop-passes auto found the card too full): it marks the "
-     "number after --loop-passes as the engine's choice, which it may lower again, and not as a count you asked for. Leave it off; "
-     "a --loop-passes N you set is never changed. Applies only with --loop-auto and a loop adapter.", env_on_off()),
+     "Set by the engine when it lowers the loop pass count to fit the card. Leave it off.", env_on_off()),
     ("STRATA_LOOP_P2_STANDIN_RANKS", "Pass 2 stand-in ranks", "text", "",
      "Which of the router's ranks pass 2 may serve with a stand-in, as low-high. Ranks below low are computed exact; empty keeps "
      "the loop type's own rule. Applies only when a loop adapter is loaded.", {"ranks": True}),
     ("STRATA_LOOP_P2_NEW", "Pass 2 new picks", "words", "normal",
-     "A pick pass 1 did not make: normal follows the stand-in rules set above (it can cost exact work); standin always takes a "
-     "stand-in, so pass 2 does no exact work for it; none makes pass 2 take exactly pass 1's experts, with no new pick and no "
-     "stand-in decision for one. Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, "
-     "overrides these rows.", words("standin", "none")),
+     "Experts pass 2 picks that pass 1 did not. normal: stand-in rules apply. standin: always a stand-in. none: only pass 1's experts.", words("standin", "none")),
     ("STRATA_LOOP_P2_RECOMPUTE", "Pass 1 picks in pass 2", "words", "standin",
      "standin reuses pass 1's exact results as is and computes only its stand-ins again; all computes the exact ones again too. "
      "Applies only when a loop adapter is loaded. STRATA_LOOP_TYPE, if set, overrides these rows.",
@@ -263,65 +250,18 @@ ROWS = [
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
     ("STRATA_STEER_LOOP", "Loop Detection", "toggle", False,
-     "EXPERIMENTAL, off by default. On: a reply runs one pass per window, except where the give-up detector's signal is up (the model "
-     "keeps changing its top expert); the window it rises in is cut at that row and computed again with the extra passes. It loads the "
-     "no-file loop by itself when no loop adapter is configured; drafter confidence plays no part, and the prompt is read with one "
-     "pass. Takes the place of the Extra layer passes setting. Looped windows can read worse than plain ones: this is not proven yet.",
+     "Experimental. Computes a window again with extra layer passes when the model looks stuck (it keeps changing its top expert). Not proven to improve answers. Replaces Extra layer passes.",
      env_on_off()),
     ("STRATA_LOOP_SKIP", "Extra layer passes", "words", "off",
-     "Skips extra passes by drafter confidence. EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
-     "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
-     "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
-     "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
-     "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
-     "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
-     "when the re-check gate is off, moved live by the gate's rule 5 when it is on; STRATA_RECHECK_P_HI sets the start). The rule is armed from "
-     "the start by that threshold, but it stops nothing until shadow windows validate it: until then every confident window is a shadow, which runs the stop path "
-     "for real (the same window stopped after pass 1, coda and head included), keeps the tokens that window emitted, rewinds the probe's indexer state, then runs "
-     "every pass, and every other window runs every pass. A cut validates when its held-out confident shadow samples show that the stop's ROW 0 is the full "
-     "window's ROW 0 in at least 1 - the risk of the cases (the same one-sided 90% bound as the other learners); a validated cut is withdrawn (every window runs "
-     "every pass, one log line) when that stops holding, and validated again when it recovers. A window with no drafter probability (one "
-     "token, a suffix or chain draft, the first window) and the re-check's own windows (control, exact successor, audit, held rows) always run "
-     "every pass. Until every cut is validated each confident window is a shadow; afterwards one window in 1 / risk or fewer when the probes are dear, the exit "
-     "report prints the probe cost against the saving, and the best learned threshold for comparison; neither decides anything. It is "
-     "used with the single stage only (not with a layer split, a batch, LoopCD, the PCIe balance or the later-pass "
-     "device plan: one log line names the blocker and every window then runs every pass). It works with the look-ahead learner: a "
-     "window that stops early trains the learner nothing (its later visits did not run), and the learner's report counts those "
-     "windows apart. The log reports the fire rate. "
-     "token only learns and logs the same rule per row: a row cannot skip a pass inside a window because the GDN recurrence of the later "
-     "rows reads it (docs/OWN_MODE_LEARNER.md 9.13). It applies to the prompt read as well as to decode: measure prints, per prompt read, the "
-     "per-row change deciles of each pass (labelled prefill); on makes one decision per segment of a layer-major read (per chunk of a "
-     "chunk-major one) from the (1 - risk) quantile of the segment's row changes, against a threshold learned from the prompt reads' own "
-     "samples (never decode's), with the same held-out check, 16 units before it arms and shadow segments that run pass 2 anyway. A segment "
-     "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
-     "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
-     "when a loop adapter is loaded.",
+     "Experimental. Skips the later passes when the drafter is confident. on: skip, after checks show the output is unchanged. measure or token: only record. Needs a loop adapter.",
      words("measure", "on", "token")),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
-     "EXPERIMENTAL, off by default (the same findings as the skip button; with it on, some runs ended an answer early). The MORE button of the "
-     "per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
-     "is still unconfident after the pass before it, up to the pass count the loop was loaded with (--loop-passes N, or the measured cap with "
-     "--loop-passes auto). Confident is the re-check gate's word: every draft row's drafter probability is at or above its P_HI "
-     "(0.9 at the start, static when the gate is off, live when it is on). A cut stops windows only after it is validated: until shadow windows show, on "
-     "the held-out confident samples, that a confident window's real stop path after that pass (coda and head included) emits the full window's ROW 0 in at "
-     "least 1 - the risk of the cases, every confident window is a shadow and runs every pass. A validated cut is withdrawn when that stops holding. A pass whose cut is not validated always runs; windows with no drafter confidence and the re-check's "
-     "own windows run every pass. Off: every window runs every loaded pass. --loop-auto does not turn it on. Same single-stage conditions as the "
-     "skip. Applies only when a loop adapter of more than two passes is loaded. Decode only: the prompt read keeps its fixed pass count "
-     "(one log line per read: prompt segments have no confidence signal to decide extra passes from).", env_on_off()),
+     "Experimental. Runs a third or later pass only while the drafter is still unsure. Needs a loop adapter with more than two passes. Some runs ended an answer early.", env_on_off()),
     ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,
-     "The share of windows a pass-choice stop may get wrong: a cut stops windows only when the held-out ROW 0 of the confident windows' stops "
-     "(drafter probability at or above the confidence threshold) agrees with the full window's row 0 in at least 1 - risk of the shadow windows "
-     "(mean miss plus 1.28 standard errors, the one-sided 90% normal quantile, must stay at or below the risk; the validation also needs at least 22 held-out samples at risk 0.1, derived from the risk), and is withdrawn when that stops holding. A fraction from 0 to 1; it also sets the bound in the measure and token reports, and how often a shadow window "
-     "calibrates the rule once every cut is validated (one window in 1 / risk, fewer when the probes cost more than risk times the best saving; until then every confident window is a shadow). Applies only with "
-     "the pass 2 skip set to measure, on or token, or with the more button on.",
+     "Share of windows allowed to differ when passes are skipped or cut short (0 to 1). Lower is safer.",
      num(0.0)),
     ("STRATA_RECHECK_P_HI", "Confidence threshold (re-check gate and pass choice)", "number", 0.9,
-     "The drafter probability at or above which a draft row counts as confident (clamped to 0.6-0.95). One threshold, two users: the re-check "
-     "gate (a confident row is not held for an exact re-run) and the SKIP / MORE pass choice (a decode window whose every draft row is "
-     "confident stops after the pass the rule allows). It applies with or without the re-check: with the re-check gate off it is the fixed "
-     "value you set; with the gate on its rule 5 may move it from measured flip rates (the saved gate state then wins over this start value). "
-     "The pass choice never learns its own threshold: shadow windows only measure whether the confident windows' real stop path agrees with the "
-     "full window, and withdraw a cut when that is proven worse than the pass 2 skip risk allows.", num(0.6)),
+     "Drafter probability counted as confident (0.6 to 0.95), used by the re-check and by the pass skip.", num(0.6)),
     ("STRATA_LOOP_OWN_GATE", "Own entry learner", "toggle", False,
      "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
      "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),
@@ -371,9 +311,7 @@ ROWS = [
      "(STRATA_VERIFY_HOST_SYNC=1). 2: it only counts, per staging place, how often the window stream was still busy (printed "
      "every 100 windows). Off (default): neither.", env_on_off()),
     ("STRATA_ALWAYS_PUBLISH", "Debug: always publish expert input", "toggle", False,
-     "Debug only. On: every layer of a verify window hands its input rows to the host expert workers whatever the device's "
-     "residency table says (STRATA_ALWAYS_PUBLISH=1), so a row the host computes can never read a stale input. Off (default): "
-     "the rows are handed over only when the device sees a missing expert.", env_on_off()),
+     "Debug only. Always hands expert inputs to the CPU workers, not only when an expert is missing from the card.", env_on_off()),
     ("STRATA_ACCEPT_CAP", "Debug: cap accepted drafts per window", "number", None,
      "Debug only. STRATA_ACCEPT_CAP=N: a decode window still verifies all its draft rows but keeps at most N of the drafts it "
      "could accept, so tokens never arrive in bursts; the rows after are decided again by the next window. Unset (default): all "
