@@ -10,6 +10,8 @@ A segment file is one header and then records, appended whole:
 meta["arrays"] is a list of [name, dtype, count]; dtype is "i4" (int32 token ids), "f4" (float32) or "f2" (float16 raw bytes).
 All numbers are little-endian.  A record whose length or crc does not check ends its segment (a torn tail after a crash).
 """
+from __future__ import annotations
+
 import array
 import json
 import struct

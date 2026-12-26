@@ -7,6 +7,8 @@
 A segment whose header is not ours (or another format version) raises ValueError, unless it is skipped with skip_bad=True.
 A segment ends at its last whole record: a torn tail (a crash mid-write) is simply not read.  Read-only: nothing is changed.
 """
+from __future__ import annotations
+
 import os
 
 try:
@@ -83,4 +85,21 @@ def activation_summaries(directory: str, fingerprint: str | None = None, skip_ba
                     "reply": meta.get("reply"),
                     "every": meta.get("every", 0), "hidden": hidden, "layers": layers, "sums": per, "counts": cnt,
                     "segment": rec["segment"]})
+    return out
+
+
+def donor_selections(directory: str, fingerprint: str | None = None, skip_bad: bool = False) -> list[dict]:
+    """D2 records (QDH baby step 17/18): the donor's router picks on the same sampled rows as the D records, oldest first.
+    Each is {"req", "t", "ord", "layer" (the donor's), "reply", "donor", "raw_ids", "raw_logits" (the donor's top-k in
+    the donor's space), "mapped_ids", "mapped_logits" (the donor's selection in the host's expert space, tools/qdh/
+    d2_map.py; None on records written before it), "mapped" (the mapping's meta, or None), "segment"}.  Join a record's
+    reply's D records on (reply, ord) for the host's picks beside it (the engage signal's comparison, baby step 19)."""
+    out = []
+    for rec in iter_records(directory, kinds={"D2"}, fingerprint=fingerprint, skip_bad=skip_bad):
+        meta, arrays = rec["meta"], rec["arrays"]
+        out.append({"req": meta.get("req"), "t": meta.get("t"), "ord": meta.get("ord"), "layer": meta.get("layer"),
+                    "reply": meta.get("reply"), "donor": meta.get("donor"),
+                    "raw_ids": arrays.get("ids"), "raw_logits": arrays.get("logits"),
+                    "mapped_ids": arrays.get("ids_map"), "mapped_logits": arrays.get("logits_map"),
+                    "mapped": meta.get("mapped"), "segment": rec["segment"]})
     return out
