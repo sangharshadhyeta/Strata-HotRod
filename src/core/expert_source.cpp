@@ -1,4 +1,5 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -8061,7 +8062,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // STRATA_HOST_ZERO_HITS=1 (debug): the host zeroes the GPU's rows itself as with STRATA_DEC_BATCH=0, so a row the host and the
     // device disagree on (host: resident, device: missed) reads zeros instead of a stale row
     static const bool host_zero_hits = [] { const char* v = std::getenv("STRATA_HOST_ZERO_HITS"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !host_zero_hits);
+    // With the loop adapter loaded the host zeroes them too: skipping it left rows unzeroed there, and every reply was garbage
+    // (26 Dec, Qwen4-35B, --kv int8; correct with STRATA_DEC_BATCH=0 or STRATA_HOST_ZERO_HITS=1).  Which row the device misses is not known.
+    const bool loop_loaded = strata::kernels::loop_adapter().loaded();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !host_zero_hits && !loop_loaded);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
