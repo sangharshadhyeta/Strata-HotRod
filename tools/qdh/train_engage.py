@@ -78,8 +78,11 @@ def row_match(maps_dir: str, donor_layer: int, host_layer: int, donor_shards: st
     return (Rn.T @ Vn.T).argmax(axis=1)                      # [NE_d]
 
 
-def build_rows(capture: str, cache: str, maps_dir: str, donor_shards: str, host_gguf: str) -> dict:
-    """Join the D2 records with the host's D records on (reply, ord, host layer); cache the joined features."""
+def build_rows(capture: str, cache: str, maps_dir: str, donor_shards: str, host_gguf: str, labels: str | None = None) -> dict:
+    """Join the D2 records with the host's D records on (reply, ord, host layer); cache the joined features.
+    With --labels (baby step 23): a labels.npz (dL, reply, ord per row - the per-token loss with the donor row on
+    minus off, ds_value.py labels) replaces the overlap/margin target: engage = 1 where the donor row lowers the
+    loss at the row's token (dL < 0).  The features stay the host's state + the mapped donor selection."""
     if os.path.exists(cache):
         z = np.load(cache)
         return {k: z[k] for k in z.files} | {"feat_names": FEATS}
@@ -96,7 +99,12 @@ def build_rows(capture: str, cache: str, maps_dir: str, donor_shards: str, host_
                  "one group per run until the engine writes them)")
     host_layer, donor_layer = groups[0]
     match = row_match(maps_dir, donor_layer, host_layer, donor_shards, host_gguf)
+    lab = None
+    if labels:
+        z = np.load(labels)
+        lab = {(int(r), int(o)): float(d) for r, o, d in zip(z["reply"], z["ord"], z["dL"])}
     rows = []
+    n_no_label = 0
     for r in d2s:
         m = r["mapped"]
         if not m:
@@ -127,6 +135,16 @@ def build_rows(capture: str, cache: str, maps_dir: str, donor_shards: str, host_
                      "engage_plan": float(ov8 <= 2 or d_lg[0] > h_lg[0]),
                      # the decision: differ (no mapped pick in the host's tail-32) or beat (by more than the offset)
                      "engage": float(ov32 == 0 or d_lg[0] - h_lg[0] > BEAT_NATS)})
+        if lab is not None:
+            d = lab.get((int(r["reply"]), int(r["ord"])))
+            if d is None:
+                n_no_label += 1
+                rows.pop()
+                continue
+            rows[-1]["engage"] = float(d < 0.0)
+            rows[-1]["dL"] = d
+    if lab is not None and n_no_label:
+        print(f"train_engage: {n_no_label} of {len(d2s)} D2 rows have no label (not in the labels file), dropped")
     if not rows:
         sys.exit("train_engage: no joined (D, mapped D2) rows")
     out = {"feats": np.array([[r[f] for f in FEATS] for r in rows], dtype=np.float64),
@@ -135,6 +153,8 @@ def build_rows(capture: str, cache: str, maps_dir: str, donor_shards: str, host_
            "reply": np.array([r["reply"] for r in rows], dtype=np.int64),
            "layer": np.array([r["host_layer"] for r in rows], dtype=np.int32),
            "donor_layer": np.array([r["donor_layer"] for r in rows], dtype=np.int32)}
+    if lab is not None:
+        out["dL"] = np.array([r["dL"] for r in rows], dtype=np.float64)
     np.savez(cache, **out)
     return out | {"feat_names": FEATS}
 
@@ -208,13 +228,20 @@ def main() -> None:
     ap.add_argument("--donor-shards", default="/mnt/nvme/models/deepseek41-flash-1214/IQ2_XXS-Engram-Q3_K")
     ap.add_argument("--host-gguf", default=DEFAULT_HOST_GGUF, help="the host's GGUF glob")
     ap.add_argument("--out", default=None, help="write the report as JSON here too")
+    ap.add_argument("--labels", default=None,
+                    help="baby step 23: a labels.npz (ds_value.py labels: dL, reply, ord per row); the target becomes "
+                         "engage = 1 where the donor row lowers the loss at the row's token (dL < 0)")
     args = ap.parse_args()
     cache = args.cache or os.path.join(args.capture, "engage_cache.npz")
 
-    rows = build_rows(args.capture, cache, args.maps_dir, args.donor_shards, args.host_gguf)
+    rows = build_rows(args.capture, cache, args.maps_dir, args.donor_shards, args.host_gguf, args.labels)
     X, y, reply = rows["feats"], rows["y"], rows["reply"]
     report = {"capture": args.capture, "n_rows": int(len(y)), "replies": sorted(set(reply.tolist())),
               "feat_names": FEATS, "host_top_k": HOST_TOP_K, "donor_top_n": DONOR_TOP_N, "beat_nats": BEAT_NATS,
+              "target": ("the loss label: engage = 1 where the donor row lowers the loss at the row's token (dL < 0); "
+                         "ds_value.py labels, joined on (reply, ord)") if args.labels else
+                        ("the plan's rule: differ (overlap6_32 == 0) or beat (mapped top-1 above the host's top-1 by "
+                         "more than 0.5 nats)"),
               "plan_literal_rule": {"definition": "engage = overlap6_8 <= 2/6 or mapped top-1 logit > host top-1",
                                     "engage_rate": float(rows["y_plan"].mean()),
                                     "note": "constant on this capture (the noise-level maps make the mapped "
@@ -230,6 +257,8 @@ def main() -> None:
     report["null_shuffled_labels"] = null_lab
     report["null_shuffled_picks"] = null_pick
     print(f"{real['n']} rows, replies {report['replies']}, engage rate {real['pos_rate']:.3f}")
+    if args.labels and "dL" in rows:
+        print(f"  label (loss on - off): mean {rows['dL'].mean():.4f}, share below 0 {float((rows['dL'] < 0).mean()):.3f}")
     print(f"  real:                acc {real['acc']:.3f}  auc {real['auc']:.3f}")
     print(f"  null shuffled labels: acc {null_lab['acc']:.3f}  auc {null_lab['auc']:.3f}")
     print(f"  null shuffled picks:  acc {null_pick['acc']:.3f}  auc {null_pick['auc']:.3f}")
