@@ -87,6 +87,9 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 .st-collapse>summary .st-chev{margin-left:auto;transition:transform var(--st-dur) var(--st-ease)}
 .st-collapse[open]>summary .st-chev{transform:rotate(180deg)}
 .st-collapse__body{padding:0 14px 14px;font-size:var(--st-fs-sm);color:var(--st-ink-muted);line-height:1.6}
+/* the thinking box's closed state: its last line, so closing it never hides the thread */
+.think-last{padding:0 14px 10px;font-size:var(--st-fs-sm);color:var(--st-ink-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:.85}
+.st-collapse[open] .think-last{display:none}
 
 /* code */
 .st-code{border-radius:var(--st-r-md);background:var(--st-code-bg);color:var(--st-code-ink);overflow:hidden}

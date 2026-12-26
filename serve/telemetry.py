@@ -1,6 +1,7 @@
 """serve/telemetry.py - hardware readings for the web app's Monitor tab (idea from PR #22 by code-martin).
 
-A background thread samples once a second and keeps the last 60 readings of each series for the sparklines:
+A background thread samples once a second and keeps the last readings of each series: a minute of hardware for the
+sparklines, and an hour of the token rates for the Monitor's throughput chart (its 1/5/10/30/60 minute ranges):
 - GPU: NVIDIA's own NVML library (nvml.dll / libnvidia-ml.so.1, installed with every driver) through ctypes, so no
   pip package is needed: load, VRAM, temperature, power, PCIe link and throughput.  With the AMD backend (#301): the
   amdgpu driver's Linux sysfs files - load, VRAM, temperature and power.  On macOS (Metal backend): IOKit's
@@ -23,6 +24,10 @@ import threading
 import time
 
 HISTORY = 60
+# The token rates keep an hour: the throughput chart's minute ranges. The hardware series stay a minute (the
+# sparklines only draw that much, and /metrics?hist=short trims them for a poll from another tab).
+TOKEN_HISTORY = 3600
+TOKEN_SERIES = frozenset(("tok_s", "tok_s_mean", "prefill_tok_s_mean", "prefill_tok_s_now", "rb"))
 
 
 # ------------------------------------------------------------------------------------------------ NVML
@@ -487,6 +492,15 @@ class _CpuRamFallback:
 
 
 # ------------------------------------------------------------------------------------------------ the sampler
+class _Series(collections.defaultdict):
+    """One deque per series, with the length the series keeps: an hour of token
+    rates, a minute of hardware (a deque's maxlen is fixed at creation)."""
+    def __missing__(self, key):
+        dq = collections.deque(maxlen=TOKEN_HISTORY if key in TOKEN_SERIES else HISTORY)
+        self[key] = dq
+        return dq
+
+
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
@@ -497,7 +511,7 @@ class Telemetry:
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
-        self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
+        self.hist = _Series()
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
         self.gpus = [(i, gpu_reader(i, amd)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
@@ -603,7 +617,7 @@ class Telemetry:
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean", "prefill_tok_s_now", "rb"):
+                          "disk_read_mb", "tok_s", "tok_s_mean", "prefill_tok_s_mean", "prefill_tok_s_now", "rb"):
                     v = s.get(k)
                     self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
             self._stop.wait(1.0)

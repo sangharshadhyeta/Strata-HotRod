@@ -70,6 +70,7 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
+        self.efforts = self._detect_efforts()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -79,8 +80,32 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        level = kwargs.get("reasoning_effort")
+        if level is not None and self.efforts and level not in self.efforts:
+            # The template does not take this level (a model card may ship xhigh/high/low/off with no medium):
+            # render with the closest level it does take, rather than failing the request.
+            kwargs["reasoning_effort"] = self._nearest_effort(level)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    def _detect_efforts(self) -> set[str]:
+        """The reasoning-effort levels this template renders without raising, probed at load like the caps."""
+        user = {"role": "user", "content": "strata_effort_probe"}
+        accepted = set()
+        for level in EFFORT_ORDER:
+            try:
+                self.template.render(messages=[user], tools=None, add_generation_prompt=True, reasoning_effort=level)
+            except Exception:                # noqa: BLE001 - a hint only: a template may reject any level
+                continue
+            accepted.add(level)
+        return accepted
+
+    def _nearest_effort(self, level: str) -> str:
+        """The accepted level closest to the requested one; a tie goes to the higher (medium wants more thinking
+        than low, so on a template without medium it becomes high)."""
+        want = EFFORT_ORDER.index(level) if level in EFFORT_ORDER else len(EFFORT_ORDER) - 1
+        ranked = sorted(self.efforts, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
+        return ranked[0] if ranked else level
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -150,6 +175,10 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+# The levels in ascending order of thinking.  Templates disagree on which they take (Strata's own take
+# xhigh/medium/low; some model cards ship xhigh/high/low/off with no medium), so ChatTemplate probes the
+# template at load and a level it does not take falls back to the closest one it does (_nearest_effort).
+EFFORT_ORDER = ("off", "low", "medium", "high", "xhigh")
 
 
 def effort_kwargs(value) -> dict:

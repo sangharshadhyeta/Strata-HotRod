@@ -8,6 +8,8 @@ const icon = (name, cls = "st-icon") => `<svg class="${cls}" aria-hidden="true">
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
 const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
+// a rate readout: one shape for every speed, so the input and the output numbers read as a pair
+const ratefmt = (n) => (n == null ? "–" : n >= 1000 ? kfmt(n) : fmt(n, n < 100 ? 1 : 0));
 // a context size: 32768 -> "32K" (powers of two), else like kfmt
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
@@ -69,12 +71,13 @@ setTheme(document.documentElement.dataset.theme || "light", false);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
   let saved = null;
   try { saved = localStorage.getItem("strata.theme"); } catch (err) { /* ignore */ }
-  if (!saved) setTheme(e.matches ? "dark" : "light", false);
+  if (!saved && document.documentElement.dataset.ui !== "modern") setTheme(e.matches ? "dark" : "light", false);
 });
 
 let tab = "chat";
 function showTab(name) {
   tab = ["chat", "images", "monitor", "about"].includes(name) ? name : "chat";
+  document.documentElement.dataset.tab = tab;   // the modern skin lifts the Monitor and Settings above the header band
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   for (const v of ["chat", "images", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "images") $("img-prompt").focus();
@@ -118,6 +121,7 @@ function renderEmptyChat() {
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    document.dispatchEvent(new Event("strata:health"));
     renderEmptyChat();
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
@@ -170,7 +174,8 @@ $("metrics").innerHTML = METRICS.map((m) => `
 
 function spark(id, values, max) {
   const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
+  if (window.StrataSpark) return StrataSpark(svg, values, max);
+  const v = (values || []).slice(-60).map((x) => (x == null ? 0 : x));
   if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
   const top = Math.max(max || 0, ...v, 1);
   const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
@@ -179,13 +184,19 @@ function spark(id, values, max) {
   svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
 }
 function setMetric(key, value, unit, sub) {
-  $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
-  $(`ms-${key}`).textContent = sub || "";
+  const number = $(`mv-${key}`);
+  const html = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
+  if (number._formatted !== html) { number.innerHTML = html; number._formatted = html; }
+  const caption = $(`ms-${key}`);
+  if (caption.textContent !== (sub || "")) caption.textContent = sub || "";
 }
 
 // the poll: the requests table's span, and the timeline rows since the page's newest (tl_after) of this run (tl_base)
 function metricsUrl() {
-  const q = [reqShowAll ? "requests=all" : "", tl.after != null && tl.base != null ? `tl_after=${tl.after}&tl_base=${tl.base}` : ""];
+  // The hour of token history is only for the Monitor's throughput chart; another tab
+  // asks for the minute and saves the payload.
+  const q = [reqShowAll ? "requests=all" : "", tl.after != null && tl.base != null ? `tl_after=${tl.after}&tl_base=${tl.base}` : "",
+             tab === "monitor" ? "" : "hist=short"];
   const s = q.filter(Boolean).join("&");
   return s ? `metrics?${s}` : "metrics";
 }
@@ -264,6 +275,7 @@ function turnBlocksUnload(live) {
 }
 function setModelButton(text, title, disabled) {
   const btn = $("unload-btn");
+  if (btn.textContent === text && btn.title === title && btn.disabled === disabled) return;
   btn.textContent = text; btn.title = title; btn.disabled = disabled;
   fitHeader();
 }
@@ -442,7 +454,13 @@ function renderResidency(r) {
   const bcols = Math.min(L, 8), brows = Math.ceil(L / bcols);
   const cw = bcols * bw + (bcols - 1), ch = brows * bh + (brows - 1);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-  const css = getComputedStyle(document.documentElement);
+  const total = r.layers * r.experts;
+  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}`;
+  const root = document.documentElement;
+  const signature = [root.dataset.theme, root.dataset.palette, n, ...rows].join("|");
+  if (canvas._signature === signature) return;
+  canvas._signature = signature;
+  const css = getComputedStyle(root);
   const tone = (name, fallback) => {                // "#rrggbb" of a token, drawn into an ImageData
     const v = css.getPropertyValue(name).trim();
     const m = /^#([0-9a-f]{6})$/i.exec(v) || /^#([0-9a-f]{6})$/i.exec(fallback);
@@ -474,8 +492,6 @@ function renderResidency(r) {
     }
   });
   ctx.putImageData(img, 0, 0);
-  const total = r.layers * r.experts;
-  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}`;
 }
 
 // the decode timeline: a scrolling view of the engine's host times, one buffer a second from /metrics (layers: [window, layer, tokens,
@@ -824,14 +840,18 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   $("state-label").textContent = label;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
+  prog.toggleAttribute("data-empty", !pct);
 
   // the eight cards
   const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
-  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
+  setMetric("speed", speed == null ? null : ratefmt(speed), "t/s",
             live.state === "generating" ? tr("ui.decode_now", "Decode now") : last ? tr("ui.decode_last_request", "Decode last request") : tr("ui.decode", "Decode"));
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
+  // while reading, the instant read speed (the same samples the Monitor's chart draws);
+  // while generating, the request's mean; when idle, the last request's rate
+  const prefill = live.state === "reading" ? (hw.prefill_tok_s_now || live.prefill_tok_s_mean)
+                : live.state !== "idle" ? live.prefill_tok_s_mean
                 : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
-  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
+  setMetric("prefill", prefill == null ? null : ratefmt(prefill), "t/s",
             live.state === "reading" ? tr("ui.prefill_now", "Prefill now") : live.state === "generating" ? tr("ui.prefill_this_request", "Prefill this request") : last ? tr("ui.prefill_last_request", "Prefill last request") : tr("ui.prefill", "Prefill"));
   spark("sp-speed", h.tok_s);
   spark("sp-prefill", h.prefill_tok_s_mean);
@@ -921,6 +941,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 
   // recent requests
   const body = $("req-body");
+  const signature = JSON.stringify([StrataI18n.lang, reqShowAll, kept, totals, requests]);
+  if (signature === body._signature) return;
+  body._signature = signature;
   if (!requests.length) {
     body.innerHTML = `<tr><td colspan="9" class="muted">${esc(tr("ui.no_requests_yet", "No requests yet"))}</td></tr>`;
   } else {
@@ -951,8 +974,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
 }
 
 function facts(el, rows) {
-  el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
+  const html = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
+  if (el._facts !== html) { el.innerHTML = html; el._facts = html; }
 }
 // INFO cvec=project:4-44[:singleL] | add:A-B | 0
 function projectionText(c) {
@@ -1048,16 +1072,22 @@ function renderBrowserMcp() {
   $("browser-mcp-enabled").disabled = !!busy;
   $("browser-mcp-form").querySelectorAll("input, button").forEach(el => { el.disabled = !!busy; });
   list.replaceChildren();
+  if (!StrataBrowserMcp.servers.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted small mcp-empty";
+    empty.textContent = tr("bm.empty", "No servers yet. Add one below.");
+    list.append(empty);
+  }
   for (const s of StrataBrowserMcp.servers) {
-    const row = document.createElement("div"); row.className = "mcp-server";
+    const row = document.createElement("div"); row.className = "mcp-server"; row.dataset.status = s.status;
+    const head = document.createElement("div"); head.className = "mcp-server__head";
+    const dot = document.createElement("span"); dot.className = "mcp-dot"; dot.dataset.s = s.status;
     const title = document.createElement("strong"); title.textContent = s.name;
-    const status = document.createElement("span"); status.className = "muted small"; status.textContent = ` · ${mcpStateLabel((MCP_STATE[s.status] || ["",s.status])[1])} · ${s.tools.length}`;
     title.dir = "auto";
-    const url = document.createElement("div"); url.className = "muted small"; url.dir = "ltr"; url.style.overflowWrap = "anywhere"; url.textContent = s.url;
-    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small";
-    error.textContent = s.error || (s.skipped ? tr("bm.skipped", "{n} tools left out: their schema is over 8 KB", {n: s.skipped}) : "");
-    const controls = document.createElement("div"); controls.className = "browser-mcp-actions";
-    const button = document.createElement("button"); button.type="button"; button.className="st-btn st-btn--secondary";
+    const status = document.createElement("span"); status.className = "muted small";
+    status.textContent = `${mcpStateLabel((MCP_STATE[s.status] || ["", s.status])[1])} · ${tr("ui.n_tools", "{n} tools", {n: s.tools.length})}`;
+    const controls = document.createElement("span"); controls.className = "browser-mcp-actions";
+    const button = document.createElement("button"); button.type="button"; button.className="st-btn st-btn--secondary st-btn--sm";
     button.textContent = s.status === "ready" ? tr("bm.disconnect", "Disconnect") : tr("bm.connect", "Connect");
     button.disabled = !!busy || s.status === "starting";
     button.onclick = async () => {
@@ -1079,9 +1109,25 @@ function renderBrowserMcp() {
       const p = StrataBrowserMcp.connect(s, extra); loadMcp(); await p; loadMcp();
     };
     controls.append(button);
-    if (!s.builtin) { const remove=document.createElement("button"); remove.type="button"; remove.className="st-btn st-btn--secondary"; remove.textContent=tr("bm.remove", "Remove"); remove.disabled=!!busy || s.status==="starting"; remove.onclick=()=>{if(!busy){StrataBrowserMcp.remove(s);loadMcp();}}; controls.append(remove); }
-    const tools = document.createElement("div"); tools.className="muted small"; tools.dir="ltr"; tools.textContent=s.tools.map(t=>t.remote).join(", ");
-    row.append(title,status,url,error,tools,controls); list.append(row);
+    if (!s.builtin) { const remove=document.createElement("button"); remove.type="button"; remove.className="st-btn st-btn--secondary st-btn--sm"; remove.textContent=tr("bm.remove", "Remove"); remove.disabled=!!busy || s.status==="starting"; remove.onclick=()=>{if(!busy){StrataBrowserMcp.remove(s);loadMcp();}}; controls.append(remove); }
+    const url = document.createElement("div"); url.className = "muted small mcp-server__url"; url.dir = "ltr"; url.textContent = s.url;
+    const error = document.createElement("div"); error.dir = "auto"; error.className = "muted small mcp-server__error";
+    error.textContent = s.error || (s.skipped ? tr("bm.skipped", "{n} tools left out: their schema is over 8 KB", {n: s.skipped}) : "");
+    head.append(dot, title, status, controls);
+    row.append(head, url, error);
+    if (s.tools.length) {
+      const tools = document.createElement("details"); tools.className = "mcp-tools"; tools.dir = "ltr";
+      const summary = document.createElement("summary");
+      summary.textContent = tr("ui.n_tools", "{n} tools", {n: s.tools.length});
+      const box = document.createElement("div"); box.className = "mcp-server__tools";
+      for (const t of s.tools) {
+        const chip = document.createElement("span"); chip.className = "chip"; chip.title = t.description || ""; chip.textContent = t.remote;
+        box.append(chip);
+      }
+      tools.append(summary, box);
+      row.append(tools);
+    }
+    list.append(row);
   }
 }
 $("browser-mcp-form").onsubmit = ev => {
@@ -1130,12 +1176,13 @@ function renderMcp() {
   $("mcp-row-sub").textContent = mcpInfo.tools ? tr("ui.n_tools_from_servers_the_model_calls_them_when_it_decides_to", "{n} tools from {servers}; the model calls them when it decides to", {n: fmt(mcpInfo.tools), servers: ready.map((s) => s.name).join(", ")})
                                                : tr("bm.noConnected", "No server connected yet. Open MCP in the chat.");
   $("mcp-list").innerHTML = servers.map((s) => {
-    const [cls, text] = MCP_STATE[s.status] || ["", s.status];
+    const [, text] = MCP_STATE[s.status] || ["", s.status];
     const info = s.info && s.info.name ? ` · ${s.info.name}${s.info.version ? ` ${s.info.version}` : ""}` : "";
-    return `<div class="mcp-server"><div class="mcp-server__head"><span class="st-badge ${cls}">${esc(mcpStateLabel(text))}</span>` +
-      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(s.transport)} · ${esc(tr("ui.n_tools", "{n} tools", {n: fmt(s.tools.length)}))}${esc(info)}</span></div>` +
+    return `<div class="mcp-server" data-status="${esc(s.status)}"><div class="mcp-server__head"><span class="mcp-dot" data-s="${esc(s.status)}"></span>` +
+      `<strong>${esc(s.name)}</strong><span class="muted small">${esc(mcpStateLabel(text))} · ${esc(tr("ui.n_tools", "{n} tools", {n: fmt(s.tools.length)}))}${esc(info)}</span></div>` +
       (s.error ? `<div class="msg-error">${esc(s.error)}</div>` : "") +
-      (s.tools.length ? `<div class="mcp-server__tools">${s.tools.map((t) => `<span class="chip" title="${esc(t.description || "")}">${esc(t.tool)}</span>`).join("")}</div>` : "") +
+      (s.tools.length ? `<details class="mcp-tools" dir="ltr"><summary>${esc(tr("ui.n_tools", "{n} tools", {n: fmt(s.tools.length)}))}</summary>` +
+        `<div class="mcp-server__tools">${s.tools.map((t) => `<span class="chip" title="${esc(t.description || "")}">${esc(t.tool)}</span>`).join("")}</div></details>` : "") +
       `</div>`;
   }).join("");
 }
@@ -1145,6 +1192,7 @@ function renderMcp() {
 // server lists them, checks every value and keeps every other key of the file as it is.
 let cfgKeys = [];
 async function loadConfig() {
+  if (window.StrataSettings) return StrataSettings.load();
   let r;
   try { r = await fetch("config", {headers: headers()}); } catch (e) { return; }
   if (!r.ok) { $("cfg-card").hidden = true; $("eng-card").hidden = true; return; }   // no run config, an older server, or no key yet
@@ -1565,7 +1613,7 @@ function setReloadNeeded(needed) {
 function syncReloadKey(live) {
   const btn = $("eng-reload");
   if (!btn) return;
-  const blocked = !reloading && (pageBusy() || turnBlocksUnload(live || (lastMetrics && lastMetrics.live) || {}));
+  const blocked = !reloading && (window.StrataSettings?.pending() || pageBusy() || turnBlocksUnload(live || (lastMetrics && lastMetrics.live) || {}));
   const state = reloading ? "working" : reloadNeeded ? "needed" : reloadDone ? "done" : "idle";
   btn.dataset.state = state;
   btn.setAttribute("aria-disabled", state === "idle" || state === "done" || (state === "needed" && blocked) ? "true" : "false");
@@ -1629,6 +1677,19 @@ $("cfg-save").addEventListener("click", async () => {
 });
 
 // ------------------------------------------------------------------ Markdown (escaped first, then formatted)
+// A bare address in prose becomes a link too, opened in a new tab like the Markdown
+// form above. A match right after href=" or > is already inside a link or an
+// attribute, so it is left alone; trailing sentence punctuation stays outside.
+function autolink(s) {
+  return s.replace(/(^|[^"'>=\w])(https?:\/\/[^\s<>"']+)/g, (_, pre, url) => {
+    let end = url.length;
+    while (end > 1 && /[.,;:!?]$/.test(url.slice(0, end))) end--;
+    while (end > 1 && url[end - 1] === ")" &&
+           (url.slice(0, end).match(/\(/g) || []).length < (url.slice(0, end).match(/\)/g) || []).length) end--;
+    const link = url.slice(0, end);
+    return `${pre}<a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a>${url.slice(end)}`;
+  });
+}
 function inline(s) {
   const codes = [];
   s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
@@ -1636,6 +1697,7 @@ function inline(s) {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?![*\w])/g, "$1<em>$2</em>")
     .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  s = autolink(s);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline" dir="ltr">${esc(codes[+i])}</code>`);
 }
 // An ```svg or ```html block that is complete gets a Preview button (serve/web/preview.js): the block's own code in a sandboxed
@@ -1738,7 +1800,7 @@ function markdown(text) {
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
-                  chatList: false, chatEdit: false, whileBusy: "wait"};
+                  chatList: false, chatEdit: false, chatAutoName: true, whileBusy: "wait"};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
   const t = +s.temperature;
@@ -1789,7 +1851,7 @@ function msgEl(m, i) {
     el.appendChild(meta);
   } else {
     el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
-      `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking" dir="auto"></div></details>` +
+      `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="think-last" dir="auto"></div><div class="st-collapse__body thinking" dir="auto"></div></details>` +
       `<div class="st-bubble"></div><div class="st-msg__meta"><span class="meta-text"></span>` +
       `<button class="st-btn st-btn--icon" data-msg-copy aria-label="${esc(tr("chat.copyAnswer", "Copy the answer"))}" title="${esc(tr("chat.copy", "Copy"))}">${icon("copy")}</button></div>`;
     updateAssistant(el, m, false);
@@ -1892,7 +1954,17 @@ function updateAssistant(el, m, streaming) {
     el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
       m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
     const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) { body.textContent = m.reasoning; body.dir = proseDirection(m.reasoning); }
+    // the last line stays visible while the box is closed, so closing it never loses the thread
+    const lines = m.reasoning.split("\n");
+    const lastLine = el.querySelector(".think-last");
+    const lastText = lines[lines.length - 1].trim() || lines[lines.length - 2]?.trim() || "";
+    if (lastText && lastLine.textContent !== lastText) lastLine.textContent = lastText;
+    if (det.open || thinkingNow) {
+      // follow the thinking while it streams, unless the reader scrolled up to re-read
+      const nearBottom = body.scrollTop + body.clientHeight >= body.scrollHeight - 30;
+      body.textContent = m.reasoning; body.dir = proseDirection(m.reasoning);
+      if (det.open && (thinkingNow || nearBottom)) body.scrollTop = body.scrollHeight;
+    }
     else body.dataset.pending = "1";
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
     if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
@@ -1927,6 +1999,9 @@ function updateAssistant(el, m, streaming) {
     }
     if (streaming) bubble.classList.add("cursor"); else bubble.classList.remove("cursor");
   }
+  // Code is coloured while it streams too: a finished block is marked and then
+  // skipped, so only the block still growing is re-tokenised per chunk.
+  if (window.StrataHighlight) StrataHighlight(bubble);
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? (m.liveMeta || "") : m.stopped ? tr("chat.stopped", "Stopped") : "");
   el.querySelector("[data-msg-copy]").hidden = streaming || !m.text;
 }
@@ -2049,7 +2124,11 @@ $("chat").addEventListener("toggle", (e) => {
   if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
   d.dataset.touched = "1";
   const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; body.dir = proseDirection(body.textContent); delete body.dataset.pending; }
+  if (d.open && body.dataset.pending) {
+    body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; body.dir = proseDirection(body.textContent);
+    delete body.dataset.pending;
+    body.scrollTop = body.scrollHeight;          // reopening shows where the thinking ended
+  }
 }, true);
 
 function apiMessages(draft) {       // draft: a user message not sent yet, read as the last one (the draft warm)
@@ -2214,6 +2293,10 @@ async function send(payload) {
     $("input").value = "";
     autosize();
   }
+  // ChatGPT-style naming: the first question of a chat asks the model for a short name. Posted before
+  // the answer, the server's FIFO runs it first, so the title is there within seconds. A chat that is
+  // already named (or whose naming failed this visit) is skipped inside nameChat.
+  nameChat(namingChat());
   return generateReply();
 }
 // The body the page posts for the conversation (draft: a user message not sent yet). One function, so a warm (POST
@@ -2488,13 +2571,16 @@ $("new-btn").onclick = () => {
   releasePending();
   if (!messages.length) return;
   const backup = messages;
+  const nameBackup = store.get("chatName", "");     // the single chat's name goes with the cleared chat
   clearToolMedia();
   messages = [];
+  store.set("chatName", "");
+  forgetSingleName();                               // a fresh chat may be named again, even if the last call failed
   saveChat();
   renderChat();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.clearedToast", "The last one was cleared."), 6000, {label: tr("undo", "Undo"), run: () => {
     if (busy || messages.length) return;                         // a new question since: the cleared chat is not put back over it
-    messages = backup; saveChat(); renderChat();
+    messages = backup; store.set("chatName", nameBackup); saveChat(); renderChat();
   }});
 };
 $("export-btn").onclick = () => {
@@ -2599,6 +2685,7 @@ function openDrawer(open) {
   $("drawer").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   if (open) { loadDrawer(); loadShared(); loadMcp(); }
+  document.dispatchEvent(new CustomEvent("strata:drawer", {detail: open}));
 }
 const checked = (id) => $(id).getAttribute("aria-checked") === "true";
 const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttribute("aria-checked") === "true"); return b ? b.dataset.v : null; };
@@ -2614,6 +2701,7 @@ function loadDrawer(s = settings) {
   $("s-share").setAttribute("aria-checked", String(sharedOn));
   $("s-list").setAttribute("aria-checked", String(!!s.chatList));
   $("s-edit").setAttribute("aria-checked", String(!!s.chatEdit));
+  $("s-autoname").setAttribute("aria-checked", String(s.chatAutoName !== false));
   for (const b of $("s-busy").children) b.setAttribute("aria-checked", String(b.dataset.v === (s.whileBusy || "wait")));
   outputs();
 }
@@ -2664,10 +2752,23 @@ function outputs() {
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
   for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
 }
-for (const b of $("s-thinking").children) b.onclick = () => { for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
+// Thinking applies on the click, the way the modern effort pill does: closing the drawer without Apply used to
+// drop the choice silently (the pill and the next request kept the old level), so the slider was the only
+// control that worked.  The warm prompt carries the level, so a change re-reads the draft.
+for (const b of $("s-thinking").children) b.onclick = () => {
+  for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
+  if (settings.thinking !== b.dataset.v) {
+    settings.thinking = b.dataset.v;
+    store.set("sampling", settings);
+    cancelWarm();
+    warmKey = null;
+    if ($("input").value.trim()) scheduleWarm(300);
+  }
+  outputs();
+};
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
-for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit"]) {
+for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit", "s-autoname"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
 $("s-reset").onclick = () => loadDrawer(DEFAULTS);
@@ -2679,6 +2780,7 @@ $("s-apply").onclick = async () => {
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
+              chatAutoName: checked("s-autoname"),
               whileBusy: segValue("s-busy") || "wait"};
   store.set("sampling", settings);
   renderBrowserMcp();
@@ -2726,6 +2828,7 @@ function showMetricLanguage() {
   }
 }
 function showLanguage() {
+  document.dispatchEvent(new Event("strata:language"));
   showMetricLanguage();
   renderMcp();
   $("lang").value = StrataI18n.lang;
@@ -2746,6 +2849,7 @@ $("lang").onchange = async () => {
 // ------------------------------------------------------------------ start
 async function start() {
   await StrataI18n.setLanguage(urlLang || store.get("lang", "en"));
+  document.dispatchEvent(new Event("strata:language"));
   showMetricLanguage();
   $("lang").value = StrataI18n.lang;
   renderEmptyChat();
@@ -2754,14 +2858,18 @@ async function start() {
   setBusy(false);
   renderChat();
   const startQuestion = new URLSearchParams(location.search).get("q");   // /?q=... starts a chat (a shortcut)
-  if (startQuestion) history.replaceState(null, "", location.pathname + location.hash);
+  if (startQuestion) {
+    const clean = new URL(location.href);
+    clean.searchParams.delete("q");
+    history.replaceState(null, "", clean);
+  }
   loadMcp();
   loadHealth().then(() => { if (startQuestion) { $("input").value = startQuestion; send(); } });
   showTab(location.hash.slice(1) || "chat");
   poll();
   requestAnimationFrame(fitHeader);
 }
-start();
+// start() runs from index.html once the selected interface is ready.
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)
 $("img-form").onsubmit = async (ev) => {

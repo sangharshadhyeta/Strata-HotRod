@@ -39,11 +39,60 @@ function setMessages(next) {
   messages = next;
   if (chat) chat.messages = next;
 }
+// auto-naming (Chat settings > Chats, on by default), ChatGPT-style: the moment a chat's first
+// question is sent, a small non-streaming call asks the model for a short name. It is posted before
+// the answer, so the server's FIFO runs it first and the title appears within seconds; until it
+// answers (or if it fails) the first line of the question is the name. Off, only a manual rename
+// names a chat.
+const autoName = () => settings.chatAutoName !== false;
+// A chat is named once: `named` on the record (kept with the chat) means the title is the model's
+// own or one the user typed, and auto-naming never replaces it again. The session Set is the second
+// guard: a chat whose naming call failed is not asked again for every message of this visit.
+const named = new Set();
+// The record auto-naming works on: the open chat with the list on, else the page's single chat —
+// whose name lives in localStorage ("chatName"), so the header can show it and it survives a reload.
+function namingChat() {
+  if (listOn) return chat;
+  const name = store.get("chatName", "");
+  return {id: "single", messages, title: name, named: !!name};
+}
+// a fresh single chat may be named again, even if the last one's naming call failed
+function forgetSingleName() { named.delete("single"); }
+function nameChat(chat) {
+  if (!autoName() || !chat || chat.named || named.has(chat.id)) return;
+  const first = (chat.messages.find((m) => m.role === "user") || {}).text || "";
+  if (!first) return;
+  named.add(chat.id);
+  fetch("v1/chat/completions", {method: "POST", headers: headers(true),
+    body: JSON.stringify({model: health.model, stream: false, reasoning_effort: "none", max_tokens: 32,
+                          messages: [{role: "system", content: "You name chats. Reply with only the name: at most six words, no quotes, no trailing punctuation, in the language of the conversation."},
+                                     {role: "user", content: first.slice(0, 1500)}]})})
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      const text = String((j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "")
+        .split("\n")[0].replace(/^[\s"'«»]+|[\s"'»]+$/g, "").trim();
+      if (!text) return;
+      const c = listOn ? (chats.find((x) => x.id === chat.id) || chat) : chat;
+      if (c.named) return;                                        // renamed by hand while the call was in flight
+      const title = text.length > H.TITLE_MAX ? `${text.slice(0, H.TITLE_MAX - 1)}…` : text;
+      if (listOn) {
+        c.title = title; c.named = true;
+        chatStore.put(H.cleanChat(c));
+        renderSidebar();
+      } else {
+        store.set("chatName", title);
+      }
+      document.dispatchEvent(new Event("strata:title"));          // the modern header reads the new name
+    })
+    .catch(() => { /* the first line stays the name */ });
+}
 function saveChat() {
   if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
   chat.time = Date.now();
+  if (autoName() && !chat.title) chat.title = H.autoTitle((messages.find((m) => m.role === "user") || {}).text);
   chatStore.put(H.cleanChat(chat));
   renderSidebar();
+  nameChat(chat);
 }
 function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing"), tr("busy.stopFirst", "Stop the answer first.")); }
 
@@ -54,10 +103,19 @@ function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing")
 async function openChats(fromScreen) {
   await chatStore.start();
   chats = await chatStore.all();
+  // Records saved before auto-naming kept no name flag: a title that is just the first line is still
+  // provisional (the next message may refine it into a model name), any other title is settled and stays.
+  for (const c of chats) {
+    if (c.named === undefined) {
+      const first = H.autoTitle((c.messages.find((m) => m.role === "user") || {}).text);
+      c.named = !!c.title && c.title !== first;
+    }
+  }
   if (!chats.length) {
     const old = fromScreen ? messages : store.get("chat", []);
     if (old.length) {
-      const c = {...H.newChat(), messages: old, time: old[old.length - 1].time || Date.now()};
+      const name = store.get("chatName", "");          // the single chat's name comes along
+      const c = {...H.newChat(), title: name, named: !!name, messages: old, time: old[old.length - 1].time || Date.now()};
       chats = [c];
       chatStore.put(H.cleanChat(c));                    // the migrated chat is a record like the others
     }
@@ -73,6 +131,7 @@ async function setChatList(on, fromScreen) {
   $("new-btn").hidden = on;                              // the list has its own New chat
   if (!on) {                                             // off writes the single chat, so a reload shows the chat you were in
     if (chat) messages = chat.messages;
+    store.set("chatName", chat && chat.title ? chat.title : "");   // the single chat keeps the name it had
     chat = null;
     store.set("chat", H.cleanMessages(messages));
     renderChat();
@@ -87,7 +146,7 @@ function groupName(key) {
           month: tr("group.month", "Previous 30 days"), older: tr("group.older", "Older")}[key];
 }
 function chatItem(c) {
-  const t = H.chatTitle(c, untitled());
+  const t = H.chatTitle(c, untitled(), autoName());
   const row = node("div", `chat-item${c.id === chatId ? " on" : ""}`);
   row.dataset.id = c.id;
   row.innerHTML = `<button class="chat-item__title" dir="auto" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
@@ -100,7 +159,7 @@ function chatItem(c) {
 function renderSidebar() {
   if (!listOn) return;
   // the search reads every chat's message text, so the whole store is in memory after the first load
-  const list = H.filterChats(chats, sidebarQuery, untitled());
+  const list = H.filterChats(chats, sidebarQuery, untitled(), autoName());
   const box = $("sidebar-list");
   box.innerHTML = "";
   if (!list.length) {
@@ -156,7 +215,7 @@ function deleteChat(c) {
     if (!chats.includes(next)) chats.push(next);
     showChat(next);
   } else renderSidebar();
-  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
+  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled(), autoName()), 6000, {label: tr("undo", "Undo"), run: () => {
     if (chats.includes(c)) return;                  // already put back
     chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
     if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
@@ -166,7 +225,7 @@ function deleteChat(c) {
 function renameChat(row, c) {
   const title = row.querySelector(".chat-item__title");
   const input = node("input", "st-input chat-item__input");
-  input.value = H.chatTitle(c, untitled());
+  input.value = H.chatTitle(c, untitled(), autoName());
   input.setAttribute("aria-label", tr("sidebar.nameFor", "Name for this chat"));
   title.replaceWith(input);
   input.focus(); input.select();
@@ -174,7 +233,12 @@ function renameChat(row, c) {
   const finish = (keep) => {
     if (done) return;
     done = true;
-    if (keep) { c.title = input.value.trim(); chatStore.put(H.cleanChat(c)); }
+    if (keep) {
+      const t = input.value.trim();
+      c.title = t;
+      c.named = !!t;                 // a typed name is final: auto-naming never replaces it again
+      chatStore.put(H.cleanChat(c));
+    }
     renderSidebar();
   };
   input.addEventListener("keydown", (e) => {
@@ -419,7 +483,7 @@ function branchHere(i) {
   if (!plan) return false;
   closePanel();
   const prev = chatId;
-  const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())}));
+  const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled(), autoName())}));
   chats.push(c);
   showChat(c);
   if (plan.draft) fillBox(plan.draft);
