@@ -7577,6 +7577,19 @@ bool Verifier::seg_probe_shadow(int T, const int32_t* tokens, int64_t pos0, Pool
     return true;
 }
 
+bool Verifier::prebuild_windows(std::string& err) {
+    refresh_ar();
+    for (int T = 1; T <= max_t_ && T <= 8; ++T) {
+        if (!capture(T, err)) return false;
+        std::string why;
+        if (seg_eligible(T, why) && !seg_state_[ar_off_ ? 1 : 0][T]) {   // capture() goes on without the chain: every window would loop
+            err = "the pass graphs of the " + std::to_string(T) + "-token window could not be built";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Verifier::seg_chain_wanted(int T) const {
     if (g_seg_off.load()) return false;   // a timed-out pass-choice window switched the pass choice off for the process: every window runs plain
     if (T < 1 || T > 8 || !seg_state_[ar_off_ ? 1 : 0][T] || seg_thr_h_ == nullptr || cyclic() || next_ != nullptr) return false;

@@ -3323,10 +3323,7 @@ static bool resolve_state_gate(Options& o) {
         if (r != nullptr && std::strcmp(r, "detector") == 0) o.state_gate = true;
     }
     // STRATA_LOOP_SKIP=detector: the rule chooses which windows loop; with no adapter given, the no-file loop
-    if (strata::core::Verifier::loop_detector_mode()) {
-        o.state_gate = true;
-        if (o.loop_adapter.empty()) o.loop_adapter = "own";
-    }
+    if (strata::core::Verifier::loop_detector_mode()) o.state_gate = true;   // (the no-file loop was named before the load)
     if (!o.state_gate) {
         const char* e = std::getenv("STRATA_STATE_GATE");
         o.state_gate = e != nullptr && std::atoi(e) != 0;
@@ -4943,6 +4940,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                // STRATA_LOOP_SKIP=detector with no adapter given: the no-file loop, named HERE because the shape check below and the
+                // adapter's load both read o.loop_adapter.
+                if (strata::core::Verifier::loop_detector_mode() && o.loop_adapter.empty()) o.loop_adapter = "own";
                 // The start-up shape check: no model-name or arch-name test.  The kernels this run reaches decide by the
                 // shape (kernel_shape_refusal); a refusal names the kernel.  The switches that fall back to the generic
                 // path for another shape are noted here, once, before the run starts.
@@ -8051,6 +8051,12 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             const int64_t reserve = vr::reserve_mib(rt, g_vram_safe_mib);
             g_vram_base_mib = vr::seed_base_mib(rt, g_vram_safe_mib);   // what a new key seeds from: the base without the window graphs held
             o.vram_reserve_mib = (int) reserve;
+            // Loop Detection needs more than the other modes: what an earlier start of it found, kept apart from their learned value
+            if (strata::core::Verifier::loop_detector_mode())
+                if (const auto it = vram_file.find(key + " detect"); it != vram_file.end() && it->second > o.vram_reserve_mib) {
+                    o.vram_reserve_mib = (int) it->second;
+                    std::fprintf(stderr, "strata generate: VRAM reserve raised to %d MiB, what Loop Detection needed before\n", o.vram_reserve_mib);
+                }
             if (closed)
                 std::fprintf(stderr, "strata generate: VRAM reserve %d MiB = max(floor %lld, used %lld - lowest free %lld + safe line %lld) "
                                      "+ %lld extra window graph(s) x %.1f MiB (%s)\n", o.vram_reserve_mib, (long long) rt.default_mib,
@@ -14356,6 +14362,31 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             std::fflush(stderr);
         };
         {
+            // Loop Detection's graphs are large (a chain per window size) and were built on the first request, after the expert cache had
+            // taken the card: a 12 GB card then ran out reading the next prompt.  Built here, and a start they leave below the safe line
+            // restarts with that much more reserved (kept in vram-reserve.json for the next start).
+            if (strata::core::Verifier::loop_detector_mode() && !o.loop_adapter.empty()) {
+                std::string perr;
+                const bool built = ver.prebuild_windows(perr);
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) (void) cudaGetLastError();
+                const int64_t have = (int64_t) (fb >> 20);
+                const std::string file = vram_reserve_path(o);
+                if (!built || have < g_vram_safe_mib) {
+                    const int64_t want = o.vram_reserve_mib + (built ? g_vram_safe_mib - have : g_vram_safe_mib);
+                    if (!file.empty()) {
+                        auto m = vram_reserve_read(file);
+                        m[vram_reserve_key(o) + " detect"] = want;
+                        vram_reserve_write(file, m);
+                    }
+                    (void) start_fallback_restart("Loop Detection's graphs left " + std::to_string((long long) have) + " MiB of VRAM free" +
+                                                      (built ? std::string() : " (" + perr + ")"), want, false, 0);
+                    std::fprintf(stderr, "strata serve: WARNING: Loop Detection's graphs do not fit with the safe line kept free; "
+                                         "set a larger --vram-reserve-mib or turn Loop Detection off\n");
+                } else {
+                    std::fprintf(stderr, "strata serve: Loop Detection's graphs are built: %lld MiB of VRAM free\n", (long long) have);
+                }
+            }
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
             size_t free_b = 0, total_b = 0;

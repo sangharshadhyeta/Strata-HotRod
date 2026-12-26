@@ -701,6 +701,10 @@ public:
     /// window), as one line; empty when off.
     std::string profile_report();
 
+    /// Loop Detection at startup: every window size's graphs and its pass chain are built now, so the card memory they take is seen
+    /// before the first request.  False: one could not be built (err says which).
+    bool prebuild_windows(std::string& err);
+
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
