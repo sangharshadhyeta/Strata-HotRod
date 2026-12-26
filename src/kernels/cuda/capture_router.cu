@@ -121,6 +121,105 @@ __global__ void capture_top32_k(SampleArgs a, const float* logits) {
 
 __global__ void capture_seen_add_k(unsigned long long* seen, int n_rows) { *seen += (unsigned long long) n_rows; }
 
+// The donor ring's sample (baby step 17): the host ring's selection, over the donor row's router logits (the donor's own
+// space: n_expert is the donor's expert count), into a DonorSlot.  The same rule: rows whose decode ordinal is a multiple
+// of `every`, top-`tail` by argmax rounds, one slot claimed and filled; a full ring drops the sample.
+struct DonorSampleArgs {
+    DonorSlot* ring;
+    const unsigned long long* seen;        // the host ring's ordinal counter (the same rows as the host's D samples)
+    unsigned int* widx;
+    const unsigned int* cons;
+    unsigned long long* drops;
+    int slots;
+    int every;
+    int tail;
+    int layer;
+    int n_expert;
+    int row_base;
+};
+
+__global__ void capture_donor_top_k(DonorSampleArgs a, const float* logits) {
+    const int r = blockIdx.x;
+    const unsigned long long ord = *a.seen + (unsigned long long) (a.row_base + r);
+    if (ord % (unsigned long long) a.every != 0) return;
+
+    __shared__ unsigned char taken[kCaptureMaxExperts];
+    __shared__ float rv[kSampleThreads];
+    __shared__ int ri[kSampleThreads];
+    __shared__ int sel_id[kCaptureTailMax];
+    __shared__ float sel_val[kCaptureTailMax];
+    __shared__ unsigned int claim;
+    __shared__ int claimed;
+
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t) r * (size_t) a.n_expert;
+    for (int i = tid; i < kCaptureMaxExperts; i += kSampleThreads) taken[i] = 0;
+    __syncthreads();
+
+    for (int k = 0; k < a.tail; ++k) {
+        float bv = __int_as_float((int) 0xff800000u);
+        int bi = 0x7fffffff;
+        for (int i = tid; i < a.n_expert; i += kSampleThreads) {
+            if (taken[i]) continue;
+            const float v = row[i];
+            if (better(v, i, bv, bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+        rv[tid] = bv;
+        ri[tid] = bi;
+        __syncthreads();
+        for (int st = kSampleThreads / 2; st > 0; st >>= 1) {
+            if (tid < st && better(rv[tid + st], ri[tid + st], rv[tid], ri[tid])) {
+                rv[tid] = rv[tid + st];
+                ri[tid] = ri[tid + st];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            sel_id[k] = ri[0];
+            sel_val[k] = rv[0];
+            taken[ri[0]] = 1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        unsigned int w = *(volatile unsigned int*) a.widx;
+        int ok = 0;
+        for (;;) {
+            const unsigned int cons = *(volatile const unsigned int*) a.cons;
+            if (w - cons >= (unsigned int) a.slots) break;
+            const unsigned int old = atomicCAS(a.widx, w, w + 1u);
+            if (old == w) {
+                ok = 1;
+                break;
+            }
+            w = old;
+        }
+        claim = w;
+        claimed = ok;
+        if (!ok) atomicAdd(a.drops, 1ull);
+    }
+    __syncthreads();
+    if (!claimed) return;
+
+    DonorSlot* s = a.ring + (claim & (unsigned int) (a.slots - 1));
+    if (tid < a.tail) {
+        s->ids[tid] = sel_id[tid];
+        s->logits[tid] = sel_val[tid];
+    }
+    if (tid == 0) {
+        s->layer = a.layer;
+        s->ord = (unsigned int) ord;
+        s->pad = 0;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) *(volatile unsigned int*) &s->seq = claim + 1u;
+}
+
 // The change-rate reduction (LOOP-SIGNAL-2 §3): one thread, one layer, one window.  Each sampled row's top-1 expert (the
 // sample kernel wrote it into top1_win) is compared with the previous sampled row's top-1 of this layer; (changes, totals)
 // accumulate into the mapped counters, and the layer's previous top-1 moves to this window's last sampled row.  Single
@@ -182,6 +281,25 @@ struct CaptureRing {
 };
 
 CaptureRing* g_cap = nullptr;
+
+// The donor's second D stream (baby step 17): a second ring of DonorSlots.  It reads the HOST ring's ordinal counter
+// (g_cap->seen_d), so its samples land on the same decode rows as the host's D samples; its own write index, consumer
+// and drop counter keep the two rings independent.
+struct DonorRing {
+    DonorSlot* ring_h = nullptr;
+    DonorSlot* ring_d = nullptr;
+    unsigned int* cons_h = nullptr;
+    unsigned int* cons_d = nullptr;
+    unsigned long long* drops_h = nullptr;
+    unsigned long long* drops_d = nullptr;
+    unsigned int* widx_d = nullptr;
+    int every = kCaptureRouterEveryDefault;
+    int tail = kCaptureTailDefault;
+    int n_expert = 0;
+    uint64_t next = 0;
+};
+
+DonorRing* g_dcap = nullptr;
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -337,6 +455,91 @@ void capture_router_change_stats(int layer, uint64_t* changes, uint64_t* totals)
     // the staging the host reads holds the kernel's stores; the reset zeroes the device counters and the staging
     *changes = __atomic_load_n(&g_cap->chg_h[layer], __ATOMIC_RELAXED);
     *totals = __atomic_load_n(&g_cap->chg_h[kCaptureMaxExperts + (size_t) layer], __ATOMIC_RELAXED);
+}
+
+// The donor's second D stream (baby step 17).  Allocated from qdh_decode_start (verify.cpp), once the row's donor width
+// is known; the host ring's ordinal counter is the donor ring's, so the two streams' samples land on the same rows.
+bool capture_router_donor_alloc(int n_expert, int every, int tail, std::string& msg) {
+    if (g_dcap != nullptr) return true;
+    if (g_cap == nullptr) {
+        msg = "capture: the donor ring needs the host ring (STRATA_CAPTURE=1 and the host ring allocated first)";
+        return false;
+    }
+    if (n_expert < 1 || n_expert > kCaptureMaxExperts) {
+        msg = "capture: the donor router has " + std::to_string(n_expert) + " experts; the donor ring covers 1 to " +
+              std::to_string(kCaptureMaxExperts);
+        return false;
+    }
+    if (every < 1) every = kCaptureRouterEveryDefault;
+    if (tail < 1 || tail > kCaptureTailMax) tail = kCaptureTailDefault;
+    auto* c = new DonorRing();
+    c->every = every;
+    c->tail = tail < n_expert ? tail : n_expert;
+    c->n_expert = n_expert;
+    try {
+        check(cudaHostAlloc((void**) &c->ring_h, sizeof(DonorSlot) * kCaptureRingSlots, cudaHostAllocMapped | cudaHostAllocPortable),
+              "capture donor ring (cudaHostAlloc)");
+        check(cudaHostGetDevicePointer((void**) &c->ring_d, c->ring_h, 0), "capture donor ring (device pointer)");
+        check(cudaHostAlloc((void**) &c->cons_h, sizeof(unsigned int), cudaHostAllocMapped | cudaHostAllocPortable), "capture donor consumer");
+        check(cudaHostGetDevicePointer((void**) &c->cons_d, c->cons_h, 0), "capture donor consumer (device pointer)");
+        check(cudaHostAlloc((void**) &c->drops_h, sizeof(unsigned long long), cudaHostAllocMapped | cudaHostAllocPortable), "capture donor drops");
+        check(cudaHostGetDevicePointer((void**) &c->drops_d, c->drops_h, 0), "capture donor drops (device pointer)");
+        check(cudaMalloc((void**) &c->widx_d, sizeof(unsigned int)), "capture donor index (cudaMalloc)");
+        std::memset(c->ring_h, 0, sizeof(DonorSlot) * kCaptureRingSlots);
+        *c->cons_h = 0;
+        *c->drops_h = 0;
+        check(cudaMemset(c->widx_d, 0, sizeof(unsigned int)), "capture donor index (memset)");
+    } catch (const std::exception& e) {
+        msg = e.what();
+        if (c->ring_h) cudaFreeHost(c->ring_h);
+        if (c->cons_h) cudaFreeHost(c->cons_h);
+        if (c->drops_h) cudaFreeHost(c->drops_h);
+        if (c->widx_d) cudaFree(c->widx_d);
+        delete c;
+        return false;
+    }
+    g_dcap = c;
+    return true;
+}
+
+bool capture_router_donor_active() { return g_dcap != nullptr; }
+
+void capture_router_donor_sample(int layer, const float* logits, int n_rows, int row_base, int n_expert, void* stream) {
+    if (g_dcap == nullptr || n_rows < 1 || logits == nullptr || n_expert != g_dcap->n_expert) return;
+    DonorSampleArgs a{};
+    a.ring = g_dcap->ring_d;
+    a.seen = g_cap->seen_d;
+    a.widx = g_dcap->widx_d;
+    a.cons = g_dcap->cons_d;
+    a.drops = g_dcap->drops_d;
+    a.slots = kCaptureRingSlots;
+    a.every = g_dcap->every;
+    a.tail = g_dcap->tail;
+    a.layer = layer;
+    a.n_expert = n_expert;
+    a.row_base = row_base;
+    capture_donor_top_k<<<n_rows, kSampleThreads, 0, static_cast<cudaStream_t>(stream)>>>(a, logits);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("capture donor sample: ") + cudaGetErrorString(e));
+}
+
+int capture_router_donor_drain(DonorTake take, void* user) {
+    if (g_dcap == nullptr || take == nullptr) return 0;
+    int taken = 0;
+    for (;;) {
+        const DonorSlot* s = g_dcap->ring_h + (g_dcap->next & (uint64_t) (kCaptureRingSlots - 1));
+        if (__atomic_load_n(&s->seq, __ATOMIC_ACQUIRE) != (uint32_t) (g_dcap->next + 1)) break;
+        take(*s, user);
+        g_dcap->next += 1;
+        taken += 1;
+        __atomic_store_n(g_dcap->cons_h, (uint32_t) g_dcap->next, __ATOMIC_RELEASE);
+    }
+    return taken;
+}
+
+uint64_t capture_router_donor_drops() {
+    if (g_dcap == nullptr) return 0;
+    return __atomic_load_n(g_dcap->drops_h, __ATOMIC_RELAXED);
 }
 
 }  // namespace strata::kernels

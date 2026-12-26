@@ -18,7 +18,8 @@ import zlib
 
 MAGIC = b"STRATACAP"
 VERSION = 1
-KINDS = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+KINDS = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5,
+         "D2": 6}   # D2 (QDH baby step 17): the donor's router top-k on the same sampled rows as D
 CODE_KIND = {v: k for k, v in KINDS.items()}
 DTYPE_SIZE = {"i4": 4, "f4": 4, "f2": 2}
 _TYPECODE = {"i4": "i", "f4": "f"}

@@ -391,8 +391,11 @@ def pair_recordings(recA: dict, recB: dict, min_requests: int = 4):
     seqA, seqB = request_seqs(recA), request_seqs(recB)
     m = align_requests(seqA, seqB)
     b2a = m["map"]
-    if len(set(b2a.values())) < len(b2a):
-        raise SystemExit("two donor requests matched one host request: the recordings are not the same prompts")
+    dup = len(b2a) - len(set(b2a.values()))
+    if dup:
+        # two donor requests (near-identical prompts) can vote for the same host request; their rows merge under that
+        # host request's key, which is fine for the row pairing, so keep both matches
+        print("note: %d donor request(s) share a host request (kept; rows merge under the host request)" % dup)
     if len(b2a) < min_requests:
         raise SystemExit("only %d requests matched between the two recordings (need %d); same prompts on both?" % (len(b2a), min_requests))
     idxA, idxB, common = paired_rows(recA, recB, b2a, m["pos"])

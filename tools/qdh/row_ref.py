@@ -252,12 +252,22 @@ def _router_array(t, name: str, NE: int, Q: int) -> np.ndarray:
 
 
 def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) -> list:
-    """The first M experts of `layer` in a learned profile (STRP, the engine's read_expert_profile layout: 'STRP', then uint32
-    version (1), n_layers, n_expert, slots, n_ranked; then n_ranked (uint16 layer, uint16 expert) pairs in rank order)."""
+    """The first M experts of `layer` in a learned profile, in either form the packs carry.  Strata's STRP (the engine's
+    read_expert_profile layout: 'STRP', then uint32 version (1), n_layers, n_expert, slots, n_ranked; then n_ranked
+    (uint16 layer, uint16 expert) pairs in rank order), or the DS engine's own raw count matrix (the ds1214 pack's
+    expert-profile.bin: uint32[n_layers][n_expert] pick counts, no header), which is ranked here most-picked first per
+    layer (ties by expert id) - the same order src/qdh/row.cpp's read_donor_profile gives it."""
     with open(path, "rb") as f:
         raw = f.read()
     if raw[:4] != b"STRP":
-        raise ValueError("%s does not start with STRP" % path)
+        if len(raw) != 4 * n_layers * NE:
+            raise ValueError("%s is neither an STRP list nor %d bytes of uint32 counts" % (path, 4 * n_layers * NE))
+        counts = np.frombuffer(raw, dtype="<u4").reshape(n_layers, NE)
+        order = np.argsort(-counts[layer], kind="stable")
+        out = [int(e) for e in order[:M]]
+        if len(out) != M:
+            raise ValueError("%s lists %d experts for layer %d; donor_resident asks for %d" % (path, NE, layer, M))
+        return out
     version, nl, ne, slots, n_ranked = struct.unpack_from("<5I", raw, 4)
     if version != 1 or nl != n_layers or ne != NE:
         raise ValueError("%s is a version %d %dx%d profile; the donor is %dx%d (version 1)" % (path, version, nl, ne, n_layers, NE))

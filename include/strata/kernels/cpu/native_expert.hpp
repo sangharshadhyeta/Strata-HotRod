@@ -13,10 +13,10 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292).
-inline constexpr size_t kNativeActBytes = 4096;
-/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292).
-inline constexpr size_t kNativeHBytes = 1024;
+/// Bytes of the largest quantized activation any native layer uses.  A Q8_K row is 292 bytes per 256 values (4 + 256 + 16 x 2); 6144 covers Q8_K up to n_embd 5376.  The QDH donor row (STRATA_QDH_ROW) runs a donor model's expert beside the host's, and the donor can be wider than the host (DeepSeek-V4.1-Flash: n_embd 5120 -> a 5840-byte activation).
+inline constexpr size_t kNativeActBytes = 6144;
+/// Bytes of the largest quantized down activation.  Q8_K up to n_ff 2688 (the donor's n_ff 2304 is 9 x 292 = 2628); the Q2_0 pack's intermediate (FF = 640) needs far less.
+inline constexpr size_t kNativeHBytes = 3072;
 
 /// Arithmetic fixed for one pool batch. WindowInvariant preserves the legacy singleton result at every width.
 enum class NativeArithmetic { Default, WindowInvariant };

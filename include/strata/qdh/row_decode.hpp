@@ -73,6 +73,12 @@ public:
     /// Device scratch: routed rows [max_t][n_embd], the zero shared row [max_t][n_embd], the per-row weights g [max_t].
     float* routed_dev() const { return routed_; }
     float* zero_dev() const { return zero_; }   // read only; the combine wrappers take the shared rows as float*
+    /// The donor stream (baby step 17): router mode's own state, for the capture's donor ring.  router_mode(): the row runs
+    /// the donor's router; n_expert(): the donor's expert count (the logits buffer's width); logits_dev(): the device logits
+    /// the row's last window wrote (max_t x n_expert fp32; null when not router mode - the buffer is then one column wide).
+    bool router_mode() const { return router_; }
+    int64_t n_expert() const { return NE_; }
+    float* logits_dev() const { return router_ ? logits_ : nullptr; }
     const float* g_dev() const { return g_; }
 
     /// Launch arguments for window rows [tb, tb + n): x = the layer's MoE input rows, bo = the combined rows, routed = the routed rows

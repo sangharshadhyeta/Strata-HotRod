@@ -2698,6 +2698,23 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         }
     }
     g_qdh_decs = std::move(ds);
+    // Baby step 17 (docs/PLAN-living-model.md): the donor's router state joins the capture as a second D stream.  When
+    // capture is on and a row runs the donor's router, the donor ring takes the donor's expert count and the host ring's
+    // sampling rule and tail, so the donor's D2 slots land on the same sampled decode rows as the host's D records.
+    if (strata::kernels::capture_router_env_on()) {
+        for (auto& d : g_qdh_decs) {
+            if (!d->router_mode()) continue;
+            std::string dmsg;
+            const int tail = strata::kernels::capture_router_tail();
+            if (strata::kernels::capture_router_donor_alloc((int) d->n_expert(), strata::capture::router_every_from_env(), tail, dmsg)) {
+                std::fprintf(stderr, "strata qdh: the donor's router state joins the capture (D2 records: donor layer %lld, %lld experts, tail %d)\n",
+                             (long long) d->donor_layer(), (long long) d->n_expert(), tail);
+            } else {
+                std::fprintf(stderr, "strata qdh: the donor ring is off: %s\n", dmsg.c_str());
+            }
+            break;   // one donor ring per process: the first router-mode row's donor
+        }
+    }
 }
 // Between windows (before the window's graph is launched on `cs`): each row's dump poll, and the pool update (no-op for a v2 row).
 void qdh_between_windows() {
@@ -6799,8 +6816,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             if (qd.pool())
                 qd.post_launch(tb, n, mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, cs);
-            else
+            else {
                 strata::kernels::qdh_row_apply(qd.args(mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, tb, n), cs);
+                // Baby step 17: the donor's router state joins the capture beside the host's D samples.  The row's device
+                // logits (the donor router on the mapped input, this window's rows) get one donor slot per sampled row -
+                // the donor ring's own sampling rule (the host ring's every/tail, the same ordinal counter), so the D2
+                // records join the reply's D records on (reply, ord).  The maps into the host's expert space are baby
+                // step 18's; the record carries the donor's raw picks and logits.
+                if (cap_win && pass == 0 && qd.router_mode() && strata::kernels::capture_router_donor_active())
+                    strata::kernels::capture_router_donor_sample((int) qd.donor_layer(),
+                                                                 qd.logits_dev() + (size_t) tb * qd.n_expert(),
+                                                                 (int) n, (int) tb, (int) qd.n_expert(), cs);
+            }
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);

@@ -29,6 +29,7 @@
 #include "ds4_store.hpp"
 #include "ds4_timeline.hpp"
 #include "strata/core/engine_scope.hpp"
+#include "strata/kernels/bf16_bits.hpp"   // bf16_from_f32: the RTR2 router-input records (STRATA_ROUTER_TRACE)
 #include "strata/core/gpu_budget.hpp"
 #include "strata/core/engine_fatal.hpp"
 #include "ds4_standin_tune.hpp"
@@ -2393,6 +2394,18 @@ struct Model::Impl {
     std::FILE* trace_f = std::getenv("DS4_TRACE") != nullptr ? std::fopen(std::getenv("DS4_TRACE"), "wb") : nullptr;
     // DS4_TRACE_FLUSH=1: every trace record is flushed as it is written, so a reader can follow the picks while the engine runs (default: buffered, the file fills at exit)
     const bool trace_flush = std::getenv("DS4_TRACE_FLUSH") != nullptr && std::atoi(std::getenv("DS4_TRACE_FLUSH")) != 0;
+    // STRATA_ROUTER_TRACE=file (RTR2, the host engine's format - tools/predictor/trace_reader.py): one request record per
+    // chunked prompt pass, and on that pass one prefill record per layer and chunk with the sampled positions' router state
+    // (STRATA_ROUTER_TRACE_PREFILL=1 to write them, STRATA_ROUTER_TRACE_PREFILL_EVERY=<pos interval>, default 4).
+    std::FILE* rtr_f = std::getenv("STRATA_ROUTER_TRACE") != nullptr ? std::fopen(std::getenv("STRATA_ROUTER_TRACE"), "wb") : nullptr;
+    const bool rtr_prefill = std::getenv("STRATA_ROUTER_TRACE_PREFILL") != nullptr && std::atoi(std::getenv("STRATA_ROUTER_TRACE_PREFILL")) != 0;
+    int64_t rtr_every = std::getenv("STRATA_ROUTER_TRACE_PREFILL_EVERY") != nullptr
+                            ? std::atoll(std::getenv("STRATA_ROUTER_TRACE_PREFILL_EVERY"))
+                            : 4;
+    uint32_t rtr_req = 0;
+    const int* rtr_tk = nullptr;   // the current prompt pass's tokens (for the prefill records' token ids)
+    int64_t rtr_base = 0;          // conv.pos when that pass started
+    int64_t rtr_n = 0;             // that pass's token count
     struct ProfMark {
         const Dev* d;
         cudaEvent_t ev;
@@ -16642,6 +16655,51 @@ struct Model::Impl {
                 }
             if (trace_flush) std::fflush(trace_f);
         }
+        if (mi == 0 && !l.mtp && rtr_f != nullptr && rtr_prefill && rtr_every > 0) {
+            // STRATA_ROUTER_TRACE: an RTR2 prefill record, one per layer and chunk - the sampled positions' router state in
+            // the host engine's format (tools/predictor/trace_reader.py): header u32 req | u16 0xFFFD | u16 layer | u16 n_tok
+            // | u8 k | u8 0, then per token i32 pos | i32 tok | u16[D] bf16 router input | i16[k] the router's picks.
+            std::vector<int> sidx;
+            for (int t = 0; t < T; ++t)
+                if (((long long) (p0 + t)) % rtr_every == 0) sidx.push_back(t);
+            if (!sidx.empty()) {
+                std::vector<float> xa((size_t) T * D);
+                CK(cudaMemcpy(xa.data(), c.x, xa.size() * 4, cudaMemcpyDeviceToHost));
+                std::vector<int> ri((size_t) T * kPicks);
+                if (sa_rows > 0)
+                    std::memcpy(ri.data(), pf_pre_h, ri.size() * 4);
+                else
+                    CK(cudaMemcpy(ri.data(), c.ridx, ri.size() * 4, cudaMemcpyDeviceToHost));
+                std::lock_guard<std::mutex> lk(dump_mu);
+                const uint32_t req = rtr_req;
+                const uint16_t marker = 0xFFFD, lay = (uint16_t) l.il, ntk = (uint16_t) sidx.size();
+                const uint8_t kk = (uint8_t) l.k_exp, zero = 0;
+                std::fwrite(&req, 4, 1, rtr_f);
+                std::fwrite(&marker, 2, 1, rtr_f);
+                std::fwrite(&lay, 2, 1, rtr_f);
+                std::fwrite(&ntk, 2, 1, rtr_f);
+                std::fwrite(&kk, 1, 1, rtr_f);
+                std::fwrite(&zero, 1, 1, rtr_f);
+                for (int t : sidx) {
+                    const int32_t pos = (int32_t) (p0 + t);
+                    int32_t tok = pos;
+                    if (rtr_tk != nullptr) {
+                        const int64_t pi = (int64_t) pos - rtr_base;
+                        if (pi >= 0 && pi < rtr_n) tok = rtr_tk[pi];
+                    }
+                    std::vector<uint16_t> xb((size_t) D);
+                    for (int d = 0; d < D; ++d) xb[d] = strata::kernels::bf16_from_f32(xa[(size_t) t * D + d]);
+                    std::fwrite(&pos, 4, 1, rtr_f);
+                    std::fwrite(&tok, 4, 1, rtr_f);
+                    std::fwrite(xb.data(), 2, xb.size(), rtr_f);
+                    for (int i = 0; i < l.k_exp; ++i) {
+                        const int16_t v = (int16_t) ri[(size_t) t * kPicks + i];
+                        std::fwrite(&v, 2, 1, rtr_f);
+                    }
+                }
+                std::fflush(rtr_f);
+            }
+        }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
             // STRATA_PREFILL_STANDIN: the counts keep the router's own picks (own; b holds the dispatched ones)
@@ -17392,6 +17450,20 @@ struct Model::Impl {
     }
     // n tokens through windows of 16, the last one's logits_rows rows of logits
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
+        if (rtr_f != nullptr && rtr_prefill) {   // STRATA_ROUTER_TRACE: one RTR2 request record per prompt pass
+            rtr_req += 1;
+            rtr_tk = tokens;
+            rtr_base = conv.pos;
+            rtr_n = n;
+            if (rtr_req == 1) std::fwrite("RTR2", 1, 4, rtr_f);
+            const uint16_t marker = 0xFFFE, zero = 0;
+            const uint32_t np = (uint32_t) n;
+            std::fwrite(&rtr_req, 4, 1, rtr_f);
+            std::fwrite(&marker, 2, 1, rtr_f);
+            std::fwrite(&zero, 2, 1, rtr_f);
+            std::fwrite(&np, 4, 1, rtr_f);
+            std::fflush(rtr_f);
+        }
         logits_all = false;
         for (int a = 0; a < n; a += kWin) {
             const int T = std::min(kWin, n - a);
@@ -17540,6 +17612,20 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
+        if (rtr_f != nullptr && rtr_prefill) {   // STRATA_ROUTER_TRACE: one RTR2 request record per chunked prompt pass
+            rtr_req += 1;
+            rtr_tk = tk;
+            rtr_base = conv.pos;
+            rtr_n = n;
+            if (rtr_req == 1) std::fwrite("RTR2", 1, 4, rtr_f);
+            const uint16_t marker = 0xFFFE, zero = 0;
+            const uint32_t np = (uint32_t) n;
+            std::fwrite(&rtr_req, 4, 1, rtr_f);
+            std::fwrite(&marker, 2, 1, rtr_f);
+            std::fwrite(&zero, 2, 1, rtr_f);
+            std::fwrite(&np, 4, 1, rtr_f);
+            std::fflush(rtr_f);
+        }
         // a long prompt's skip: the layers from yoco_layer() on (V4.1: 20-39) read the earlier positions only through
         // that layer's compressed KV and index keys, and each looks back one window (win - 1 positions) more than the
         // layer before - so they need their own work only on the last keep = (nl - yoco) (win - 1) + win rows for the
