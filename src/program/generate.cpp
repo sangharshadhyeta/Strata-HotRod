@@ -10120,6 +10120,17 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             }
             --kvg.lo;
             ++gave;
+            // DOUBLE SLOTS: the slot taken may be the second half of the expert in the slot below, which holds no expert of its own.
+            // That expert leaves the card first: the K/V writes over its second half.
+            if (kvg.lo > 0 && xcache.spills((int32_t) kvg.lo - 1)) {
+                if (const int32_t di = owner[(size_t) kvg.lo - 1]; di >= 0) {
+                    host_res[(size_t) di] = strata::core::kNotResident;
+                    owner[(size_t) kvg.lo - 1] = -1;
+                    ++kvg.evicted;
+                }
+                xcache.set_spill((int32_t) kvg.lo - 1, false);
+                std::fprintf(stderr, "strata: double slot %d released: the K/V takes its second slot\n", (int) kvg.lo - 1);
+            }
             if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                 const int64_t layer = oi / g.n_expert;
                 int32_t vi = -1;
@@ -13280,6 +13291,16 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                             cross_doubled.erase(std::remove(cross_doubled.begin(), cross_doubled.end(), s), cross_doubled.end());
                             if (bad) {
                                 cross_double_ok = false;
+                                // the others are no longer checked: every one of them leaves the card too
+                                for (const int32_t ds : cross_doubled) {
+                                    if (const int32_t dx = own[(size_t) ds]; dx >= 0) {
+                                        host_res[(size_t) dx] = strata::core::kNotResident;
+                                        drive.d.res_dirty_idx.push_back(dx);
+                                        drive.d.res_dirty = true;
+                                    }
+                                    xcache.set_spill(ds, false);
+                                }
+                                cross_doubled.clear();
                                 std::fprintf(stderr, "strata serve: DOUBLE SLOT INTEGRITY FAILED at slot %d (%s): the expert is evicted and double slots are OFF for the rest of this run\n", (int) s, verr.c_str());
                             } else {
                                 std::fprintf(stderr, "strata serve: double slot %d dissolved: it sat across the edge of the prompt loan\n", (int) s);
@@ -18039,6 +18060,14 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                            [] { const char* v = std::getenv("STRATA_LOAN_SPILL"); return v != nullptr && std::atoi(v) != 0; }();
                     std::vector<char> gpu_held;       // built at the first spill: the residency table as it stands
                     std::vector<uint8_t> spill_buf;
+                    // DOUBLE SLOTS: a double just below the loan runs on into its first slot, which the prompt path scribbles over and no
+                    // refill restores.  It leaves the card now (not lent: a later swap brings it back into a place that holds it).
+                    if (first > 0 && p.cache->spills((int32_t) first - 1)) {
+                        for (size_t i = (size_t) (p.lb * g.n_expert); i < (size_t) (p.le * g.n_expert); ++i)
+                            if (host_res[i] == (int32_t) first - 1) { host_res[i] = strata::core::kNotResident; any = true; }
+                        p.cache->set_spill((int32_t) first - 1, false);
+                        std::fprintf(stderr, "strata serve: double slot %d released: the prompt loan takes its second slot\n", (int) first - 1);
+                    }
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                             const size_t i = (size_t) (l * g.n_expert + ex);
