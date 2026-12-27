@@ -227,8 +227,11 @@ ROWS = [
      num()),
     ("--expert-profile-save-every", "Profile save (minutes)", "number", 10.0, "How often the usage profile is saved.", num()),
     # quality
-    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", False,
-     "Compute an uncertain word again exactly; slower.", env_on_off()),
+    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "words", "0",
+     "Compute an uncertain word again exactly. Off (default): never. Always: in every reply, with the re-check's own tuning of the "
+     "stand-ins; slower. Loop Detection: only in a reply where the give-up detector has fired (the model keeps changing its top expert), "
+     "with the stand-in settings left as they are.",
+     {**words("0", "1", "detector"), "labels": {"1": "Always", "detector": "Loop Detection"}}),
     ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off()),
     ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 128.0,
      "Every this many steps one is measured without help.", num(1, True)),
@@ -266,11 +269,37 @@ ROWS = [
     ("STRATA_LOOP_P2_OPEN", "Pass 2 open budget", "toggle", False,
      "In pass 2 the stand-in budget does not hold stand-ins back (pass 1 keeps its budget). Applies only when a loop adapter is "
      "loaded.", env_on_off()),
-    ("STRATA_LOOP_SKIP", "Skip passes when confident", "words", "off",
-     "Experimental: a confident decode window can stop after one pass instead of running every pass of the loop (on the 12 GB "
-     "test card a stop saved only 1-7 ms of a ~200 ms window). Off (the default) runs every pass; measure only records how big the later passes' change is and changes no output; "
-     "on skips passes, but only after shadow windows have validated the rule.",
-     words("measure", "on", "token")),
+    ("STRATA_LOOP_SKIP", "Extra layer passes", "words", "off",
+     "Loop Detection: a window runs one pass, except where the give-up detector's signal is up; the window it rises in is cut at that "
+     "row and computed again with every pass. It loads the no-file loop by itself when no loop adapter is configured; drafter "
+     "confidence plays no part. The other values skip by confidence. EXPERIMENTAL, off by default: on the 12 GB test card a stop saves only 1-7 ms of a ~200 ms window (decode is bound by expert reads), the "
+     "validation costs several hundred shadow windows, and in some runs the first token and the end of an answer changed with it on; it may pay on a "
+     "card where decode is compute-bound. off runs every later pass for every token (the default). measure records, without changing any output, how big the second "
+     "pass's change is. on is the SKIP button of the per-window pass choice: a decode window that is confident stops after one pass, and the "
+     "passes it did not run get the state the next window expects (the same K/V and GDN update from the last pass that ran). Confident means "
+     "what the re-check gate calls confident: every draft row's drafter probability is at or above the gate's P_HI (0.9 at the start, static "
+     "when the re-check gate is off, moved live by the gate's rule 5 when it is on; STRATA_RECHECK_P_HI sets the start). The rule is armed from "
+     "the start by that threshold, but it stops nothing until shadow windows validate it: until then every confident window is a shadow, which runs the stop path "
+     "for real (the same window stopped after pass 1, coda and head included), keeps the tokens that window emitted, rewinds the probe's indexer state, then runs "
+     "every pass, and every other window runs every pass. A cut validates when its held-out confident shadow samples show that the stop's ROW 0 is the full "
+     "window's ROW 0 in at least 1 - the risk of the cases (the same one-sided 90% bound as the other learners); a validated cut is withdrawn (every window runs "
+     "every pass, one log line) when that stops holding, and validated again when it recovers. A window with no drafter probability (one "
+     "token, a suffix or chain draft, the first window) and the re-check's own windows (control, exact successor, audit, held rows) always run "
+     "every pass. Until every cut is validated each confident window is a shadow; afterwards one window in 1 / risk or fewer when the probes are dear, the exit "
+     "report prints the probe cost against the saving, and the best learned threshold for comparison; neither decides anything. It is "
+     "used with the single stage only (not with a layer split, a batch, LoopCD, the PCIe balance or the later-pass "
+     "device plan: one log line names the blocker and every window then runs every pass). It works with the look-ahead learner: a "
+     "window that stops early trains the learner nothing (its later visits did not run), and the learner's report counts those "
+     "windows apart. The log reports the fire rate. "
+     "token only learns and logs the same rule per row: a row cannot skip a pass inside a window because the GDN recurrence of the later "
+     "rows reads it (docs/OWN_MODE_LEARNER.md 9.13). It applies to the prompt read as well as to decode: measure prints, per prompt read, the "
+     "per-row change deciles of each pass (labelled prefill); on makes one decision per segment of a layer-major read (per chunk of a "
+     "chunk-major one) from the (1 - risk) quantile of the segment's row changes, against a threshold learned from the prompt reads' own "
+     "samples (never decode's), with the same held-out check, 16 units before it arms and shadow segments that run pass 2 anyway. A segment "
+     "that stops after one pass keeps the later passes' K/V rows (the last run pass's, appended through the same kernels) and copies the "
+     "GDN state of the last run pass into theirs: an approximation, printed once. token reads as measure on the prompt. Applies only "
+     "when a loop adapter is loaded.",
+     {**words("measure", "on", "token", "detector"), "labels": {"detector": "Loop Detection"}}),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
      "The MORE button of the per-window pass choice, independent of the skip button. On: a pass beyond the second runs only while the window "
      "is still unconfident after the pass before it, up to the pass count the loop was loaded with (--loop-passes N, or the measured cap with "
@@ -299,7 +328,7 @@ ROWS = [
      "Learns the own loop's entry gate for each extra pass from the live decode windows, and keeps a change only when the stand-in "
      "error goes down on held-out windows. Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_OWN_MIXER", "Own mixer learner", "toggle", False,
-     "Learns the own loop's mixer scalars at the first and last core step for each extra pass, under the same held-out check. "
+     "Learns the own loop's mixer gate offset at each core step for each extra pass, under the same held-out check. "
      "Applies only with --loop-adapter own.", env_on_off()),
     ("STRATA_LOOP_OWN_ENTRY", "Own low-rank entry learner", "toggle", False,
      "Learns the own loop's low-rank entry for each extra pass from the live decode windows: one coefficient per rank direction, moved "

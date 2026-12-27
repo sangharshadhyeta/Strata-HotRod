@@ -31,6 +31,7 @@ import urllib.error
 import urllib.request
 
 from serve import donor_start as DS
+from serve import state_gate as SG
 from serve import step_trigger as ST
 from serve.frontend import CALL_END, CALL_START
 
@@ -340,6 +341,9 @@ class StepMode:
         from the next read of each."""
         cfg = StepConfig(seq_cfg)
         self.cfg, self.th = cfg, self._thresholds(cfg)
+
+    # whether the host engine runs Loop Detection (server.py sets it from the run config): then the window is redone first
+    redo_first = staticmethod(lambda: False)
 
     def __init__(self, cfg: StepConfig, host, th: dict):
         self.cfg, self.host = cfg, host
@@ -765,7 +769,7 @@ class StepMode:
         req = self._clean_history(req, rec)
         t_start = time.perf_counter()
         rec["mem"]["start_gpu_mib"] = gpu_used_mib()
-        trig = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+        trig = SG.StateTrigger(self.redo_first()) if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
         parts, finish, fired = [], None, None
         THINK = ("reasoning_content", "reasoning")
         p1 = rec["host_part1"]
@@ -791,6 +795,8 @@ class StepMode:
                     break
                 armed = False
         gen.close()
+        if SG.enabled():
+            rec["state_gate"] = [trig.report()]
         if tool_called:
             rec["outcome"] = "tool_call"
             _log("the host called a tool: its stream ends with the tool call (no donor)")
@@ -815,7 +821,7 @@ class StepMode:
         # been sent the whole text; only the models' view is trimmed)
         qwen_full = qwen_text
         full_len = len(qwen_text)
-        qwen_text = ST.trim_to_boundary(qwen_text, ST.loop_start(trig.rows, fired, self.th.get("S_CUT"), qwen_text))
+        qwen_text = ST.trim_to_boundary(qwen_text, (len(qwen_text) if SG.enabled() else ST.loop_start(trig.rows, fired, self.th.get("S_CUT"), qwen_text)))
         qwen_text = ST.cut_open_call(qwen_text, CALL_START, CALL_END)
         rec["trigger"]["trimmed"] = {"from_chars": full_len, "to_chars": len(qwen_text)}
         self._remember_removed(parts, len(qwen_text), rec)
@@ -885,7 +891,7 @@ class StepMode:
             tool_called2 = False
             dgen = self._donor_events(req, qwen_text, rec, inside_think, cap_r)
             # the donor's text is watched by the same trigger as the host's (same thresholds): a donor that goes round in circles is stopped there
-            trigd = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+            trigd = SG.Silent() if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
             donor_loop = False
             try:
                 while True:
@@ -909,7 +915,7 @@ class StepMode:
             trace = self._trace_from(trace_off)
             cut_text = donor_text
             if donor_loop:                               # the donor repeats itself: its text ends at the last line before the repetition
-                pos = ST.loop_start(trigd.rows, trigd.fired, self.th.get("S_CUT"), donor_text)
+                pos = (len(donor_text) if SG.enabled() else ST.loop_start(trigd.rows, trigd.fired, self.th.get("S_CUT"), donor_text))
                 cut_text = ST.trim_to_boundary(donor_text, pos)
                 rec["step_rule"] = {"substitution": "the donor repeats itself (chunk %s): its text ends before the repetition" % trigd.fired}
                 d["cut_chars"] = len(cut_text)
@@ -954,7 +960,7 @@ class StepMode:
             tool_called2 = False
             # the continuation is watched by its own trigger: a model that goes round in circles again after the hand-back hands over again
             # (at most step.max_handoffs hand-offs in one reply), from the text so far
-            trig2 = ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+            trig2 = SG.StateTrigger(self.redo_first()) if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
             again = False
             gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
             answer_started = False
@@ -989,6 +995,8 @@ class StepMode:
                         loop_ended = True
                     break
             gen2.close()
+            if SG.enabled():
+                rec.setdefault("state_gate", []).append(trig2.report())
             if loop_ended and ticket[0] == "alone":   # beside other chats a bare STOP could end theirs; closing the stream ends ours
                 self.host.stop()
                 t_wait = time.perf_counter()
@@ -1004,7 +1012,7 @@ class StepMode:
                                                  "ended_on_loop": loop_ended})
             if again or loop_ended:                           # the continuation's own loop: its text from before the repetition stays
                 tail_text0 = "".join(tail)
-                keep0 = ST.cut_open_call(ST.trim_to_boundary(tail_text0, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text0)),
+                keep0 = ST.cut_open_call(ST.trim_to_boundary(tail_text0, (len(tail_text0) if SG.enabled() else ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text0))),
                                          CALL_START, CALL_END)
                 self._remember_removed(tailf, len(keep0), rec)
             compact = second_loop and cfg.compact_on_second_loop and bool(req.get("tools"))
@@ -1018,7 +1026,7 @@ class StepMode:
             if again:
                 _log(f"the continuation repeats itself (chunk {trig2.fired}): hand-off {round_i + 2}")
                 tail_text = "".join(tail)
-                qwen_text = prefix2 + ST.trim_to_boundary(tail_text, ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text))
+                qwen_text = prefix2 + ST.trim_to_boundary(tail_text, (len(tail_text) if SG.enabled() else ST.loop_start(trig2.rows, trig2.fired, self.th.get("S_CUT"), tail_text)))
                 qwen_text = prefix2 + ST.cut_open_call(qwen_text[len(prefix2):], CALL_START, CALL_END)
                 inside_closed = inside_closed or answer_started
                 round_i += 1
