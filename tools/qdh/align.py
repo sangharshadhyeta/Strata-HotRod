@@ -62,10 +62,11 @@ VERDICT_BAR, NULL_BAR = 0.5, 0.05   # the M1 bar of docs/METHOD-qdh-phase2.md: h
 
 
 # ---------------------------------------------------------------- reading the RTR2 layout
-def read_rtr2(path: str, H: int) -> dict:
+def read_rtr2(path: str, H: int, keep=None) -> dict:
     """{layer: {'req','pos','tok' (int64 [n]), 'chunks' [(file offset, rows, k)]}}, plus 'k', 'path' and 'H'.  The MoE inputs stay
     in the file: x_of(rec, layer) loads one layer (about 90 MB for 17K rows), so 88 layers never sit in memory together.
-    Decode records and token records are skipped by their size; a record cut by the end of the file ends the read."""
+    Decode records and token records are skipped by their size; a record cut by the end of the file ends the read.
+    keep: an optional set of layer numbers - only those layers' records are kept (the rest are skipped by size, never loaded)."""
     buf = np.memmap(path, dtype=np.uint8, mode="r")
     if bytes(buf[:4]) != b"RTR2":
         raise ValueError("%s: not an RTR2 router trace (magic %r); both recordings must be RTR2" % (path, bytes(buf[:4])))
@@ -104,6 +105,10 @@ def read_rtr2(path: str, H: int) -> dict:
         else:   # a decode record: u32 step | u16 layer | u8 n_tok | u8 k | per token u16[H] + i16[k]
             nt, k = int(buf[off + 6]), int(buf[off + 7])
             off += 8 + nt * (2 * H + 2 * k)
+    if keep is not None:
+        for layer in list(parts):
+            if layer not in keep:
+                del parts[layer]
     if not parts:
         raise ValueError("%s: no prefill records (was STRATA_ROUTER_TRACE_PREFILL=1 set?)" % path)
     out = {}
@@ -795,14 +800,14 @@ def resolve_map(report_dir: str, p: str) -> str:
 
 def run(a_path: str, a_h: int, b_path: str, b_h: int, out: str, top: int, coarse_pca: int, test_frac: float,
         val_frac: float, min_requests: int = 4, seed: int = 0, factor_rank: int = 0, chunk: int = CHUNK,
-        split: str = "hash", kinds: dict = None, groups: dict = None) -> dict:
+        split: str = "hash", kinds: dict = None, groups: dict = None, a_keep=None, b_keep=None) -> dict:
     """The whole M1 fit, streamed: pairing (pair_recordings), a split by prompt group, a coarse scan on per-layer PCA coordinates (one
     streamed statistics pass per pair, a few thousand rows of each layer in memory at a time), and the full-width refine of the
     best partner of every host layer.  Memory is bounded by chunk x width, so 100K+ paired rows fit in a small cap.
     The shuffled-target null of the earlier in-memory run is replaced by the train-mean null, which is exact from the statistics."""
     t0 = time.time()
     os.makedirs(os.path.join(out, "maps"), exist_ok=True)
-    recA, recB = read_rtr2(a_path, a_h), read_rtr2(b_path, b_h)
+    recA, recB = read_rtr2(a_path, a_h, a_keep), read_rtr2(b_path, b_h, b_keep)
     la, lb = layers_of(recA), layers_of(recB)
     m, idxA, idxB, common = pair_recordings(recA, recB, min_requests)
     b2a = m["map"]
@@ -1437,6 +1442,23 @@ def selftest(out: str) -> int:
     return 0 if good else 1
 
 
+def parse_layers(spec):
+    """'12-27' / '0,3,12-15' -> the set of layer numbers (None: every layer)."""
+    if spec is None:
+        return None
+    out = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-")
+            out.update(range(int(lo), int(hi) + 1))
+        else:
+            out.add(int(part))
+    return out or None
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == "pairs":
@@ -1474,6 +1496,8 @@ def main(argv=None) -> int:
                     help="hash: stratified by kind, the prompt groups cut by a hash of their name (default); order: consecutive blocks by "
                          "request number (the first run's split)")
     ap.add_argument("--kinds", default=None, help="the kind sidecar of the replay (kind, prompt group per request; record_pair.py kinds)")
+    ap.add_argument("--a-layers", default=None, help="only these host layers, e.g. '12-27' or '0,3,12-15' (default: every layer)")
+    ap.add_argument("--b-layers", default=None, help="only these donor layers, same format")
     ap.add_argument("--split-seed", type=int, default=0, help="salt of the hash of the groups (another seed, another split)")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="rows per streamed block (memory)")
     ap.add_argument("--selftest", action="store_true", help="run the synthetic test (writes its files under --out)")
@@ -1486,7 +1510,8 @@ def main(argv=None) -> int:
     Hb, _ = resolve_width(args.b, args.b_h, None)
     kinds, groups = read_sidecar(args.kinds) if args.kinds else (None, None)
     run(args.a, Ha, args.b, Hb, args.out, args.top, args.coarse_pca, args.test_frac, args.val_frac,
-        seed=args.split_seed, factor_rank=args.factor_rank, chunk=args.chunk, split=args.split, kinds=kinds, groups=groups)
+        seed=args.split_seed, factor_rank=args.factor_rank, chunk=args.chunk, split=args.split, kinds=kinds, groups=groups,
+        a_keep=parse_layers(args.a_layers), b_keep=parse_layers(args.b_layers))
     return 0
 
 
