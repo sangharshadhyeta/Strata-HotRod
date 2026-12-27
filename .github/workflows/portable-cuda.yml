@@ -25,6 +25,10 @@ jobs:
     name: Windows x64 / CUDA 13
     runs-on: windows-2022
     timeout-minutes: 360
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: '3G'
+      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,6 +52,56 @@ jobs:
         with:
           arch: x64
           toolset: '14.44'
+      # Cache compiler results, not build trees or finished binaries.
+      - name: Prepare optional ccache
+        id: cache-tool
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            choco install ccache --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'ccache installation failed' }
+          }
+          ccache --version
+          if ($LASTEXITCODE -ne 0) { throw 'ccache unavailable' }
+          $clHash = (Get-FileHash (Get-Command cl.exe).Source -Algorithm SHA256).Hash
+          $nvccHash = (Get-FileHash (Get-Command nvcc.exe).Source -Algorithm SHA256).Hash
+          "fingerprint=$clHash-$nvccHash" >> $env:GITHUB_OUTPUT
+          "STRATA_CCACHE_READY=1" >> $env:GITHUB_ENV
+      - name: Restore and save compiler cache
+        if: steps.cache-tool.outcome == 'success'
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: strata-ccache-v1-windows-${{ env.CUDA_VERSION }}-${{ steps.cache-tool.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            strata-ccache-v1-windows-${{ env.CUDA_VERSION }}-${{ steps.cache-tool.outputs.fingerprint }}-
+      - name: Reset per-run cache statistics
+        if: steps.cache-tool.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ccache --zero-stats
+      - name: Create fail-open compiler launcher
+        shell: bash
+        run: |
+          cat > .ci-ccache-launcher.py <<'PY'
+          import os
+          import shutil
+          import subprocess
+          import sys
+
+          command = sys.argv[1:]
+          cache = shutil.which('ccache') if os.environ.get('STRATA_CCACHE_READY') == '1' else None
+          if cache:
+              try:
+                  if subprocess.call([cache, *command]) == 0:
+                      sys.exit(0)
+                  print('ccache failed; retrying directly with the compiler', file=sys.stderr, flush=True)
+              except OSError as error:
+                  print(f'ccache unavailable ({error}); compiling directly', file=sys.stderr, flush=True)
+          sys.exit(subprocess.call(command))
+          PY
       - name: Resolve pinned llama.cpp (including upstream tokenizer patch)
         run: python -c "import setup; print(setup.get_llama_cpp())"
       - name: Configure engine and compile CUDA regression target first
@@ -56,6 +110,7 @@ jobs:
           set -euxo pipefail
           nvcc --version
           cmake --version
+          launcher="python;$(cygpath -m "$PWD")/.ci-ccache-launcher.py"
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF \
@@ -63,7 +118,10 @@ jobs:
             -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON \
             -DSTRATA_GGML_DIR=third_party/llama.cpp \
             "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHS" \
-            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CUDA_COMPILER_LAUNCHER=$launcher"
           # Compile the actual translation unit that previously failed before
           # spending time compiling all unrelated kernels. Keep every GPU arch.
           ninja -C build-release CMakeFiles/strata_prefill.dir/src/prefill/kernels.cu.obj
@@ -74,10 +132,20 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          launcher="python;$(cygpath -m "$PWD")/.ci-ccache-launcher.py"
           cmake -S tools/vision -B build-vision -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON \
-            -DSTRATA_VISION_CUDA=OFF
+            -DSTRATA_VISION_CUDA=OFF \
+            "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher"
           cmake --build build-vision --target strata-vision
+      - name: Report compiler cache statistics
+        if: always() && steps.cache-tool.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          ccache --show-stats
+          ccache --show-stats | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       - name: Package engine and redistributable runtime
         shell: bash
         run: |
