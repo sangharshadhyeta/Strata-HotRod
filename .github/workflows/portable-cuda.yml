@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: portable-cuda-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CUDA_VERSION: '13.0.2'
@@ -207,11 +207,172 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Validate the uploaded archive in a fresh runner, without the CUDA SDK.
+  verify:
+    name: Verify packaged ${{ matrix.platform }} x64
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows
+          - os: ubuntu-24.04
+            platform: linux
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-${{ matrix.platform }}-x64-cuda13
+          path: downloaded
+      - name: Install PE dependency inspector (Windows only)
+        if: runner.os == 'Windows'
+        run: python -m pip install pefile==2024.8.26
+      - name: Verify ZIP, dependencies and run packaged executables
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, stat, struct, subprocess, zipfile
+          from pathlib import Path
+
+          windows = os.name == 'nt'
+          platform = 'windows' if windows else 'linux'
+          ext = '.exe' if windows else ''
+          archive = Path('downloaded') / f'strata-{platform}-x64.zip'
+          checksum = archive.with_name(archive.name + '.sha256')
+          with archive.open('rb') as f:
+              actual = hashlib.file_digest(f, 'sha256').hexdigest()
+          assert actual == checksum.read_text(encoding='ascii').split()[0], 'SHA-256 mismatch'
+          root = Path('clean install').resolve()
+          root.mkdir()
+          executables = ['strata', 'strata-gguf', 'strata-dequant', 'strata-plan', 'strata-vision']
+          kq = 'strata_kq.dll' if windows else 'libstrata_kq.so'
+          required = {n + ext for n in executables} | {kq, 'BUILD.json', 'LICENSE-Strata.txt', 'LICENSE-llama.cpp.txt', 'README.txt'}
+          with zipfile.ZipFile(archive) as z:
+              members = z.namelist()
+              assert len(members) == len(set(members)), 'Duplicate archive entries'
+              assert all(Path(n).name == n and '/' not in n and '\\' not in n and n not in ('.', '..') for n in members), 'Unexpected archive layout'
+              assert required <= set(members), f'Missing files: {required - set(members)}'
+              assert any(n.startswith('LICENSE-NVIDIA.') for n in members), 'CUDA license missing'
+              assert not any(n.lower() in ('nvcuda.dll', 'libcuda.so', 'libcuda.so.1') for n in members), 'Driver must not be bundled'
+              assert z.testzip() is None, 'ZIP CRC failed'
+              z.extractall(root)
+              if not windows:
+                  for n in executables:
+                      mode = z.getinfo(n).external_attr >> 16
+                      assert mode & stat.S_IXUSR, f'Executable permission missing from ZIP: {n}'
+                      (root / n).chmod(mode & 0o777)
+          assert all((root / n).stat().st_size > 0 for n in required), 'Empty packaged file'
+          meta = json.loads((root / 'BUILD.json').read_text(encoding='utf-8'))
+          assert meta['commit'] == os.environ['GITHUB_SHA'], 'Package commit mismatch'
+          assert meta['backend'] == 'cuda' and meta['portable'] is True
+          assert {75, 80, 86, 89, 120} <= set(meta['archs']), 'Missing CUDA architectures'
+          assert meta['cuda'] == os.environ['CUDA_VERSION']
+          print('PASS: archive layout, SHA-256, CRC, permissions, build metadata')
+
+          env = {k: v for k, v in os.environ.items()
+                 if not k.startswith(('CUDA_PATH', 'CUDA_HOME', 'LD_LIBRARY_PATH', 'LD_PRELOAD'))}
+          env['CUDA_VISIBLE_DEVICES'] = '-1'
+          if windows:
+              system = Path(os.environ['SystemRoot'])
+              sysdir = system / 'System32'
+              env['PATH'] = os.pathsep.join(map(str, (root, sysdir, system)))
+              runtime = list(root.glob('cudart64_*.dll'))
+              assert runtime and (root / 'cublas64_13.dll').is_file() and (root / 'cublasLt64_13.dll').is_file()
+              import pefile
+              packaged = {p.name.lower() for p in root.iterdir()}
+              driver_missing = False
+              for binary in list(root.glob('*.exe')) + list(root.glob('*.dll')):
+                  with pefile.PE(str(binary), fast_load=True) as pe:
+                      assert pe.FILE_HEADER.Machine == 0x8664, f'Not x64: {binary.name}'
+                      pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
+                                                             pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+                      imports = list(getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])) + list(getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', []))
+                      for item in imports:
+                          dll = item.dll.decode('ascii').lower()
+                          if dll.startswith(('api-ms-win-', 'ext-ms-win-')):
+                              continue
+                          if dll in packaged:
+                              continue
+                          if dll in ('nvcuda.dll', 'nvml.dll'):
+                              if not (sysdir / dll).is_file():
+                                  driver_missing = True
+                              continue
+                          # CUDA DLLs must never resolve to the runner's installed toolkit.
+                          assert not dll.startswith(('cudart', 'cublas', 'nvrtc', 'nvjitlink')), f'Unbundled CUDA dependency: {dll}'
+                          assert (sysdir / dll).is_file(), f'{binary.name}: missing {dll}'
+                  print(f'PASS: PE imports {binary.name}')
+          else:
+              env['PATH'] = '/usr/bin:/bin'
+              runtime = [root / n for n in ('libcudart.so.13', 'libcublas.so.13', 'libcublasLt.so.13')]
+              assert all(p.is_file() for p in runtime), 'Missing CUDA runtime'
+              driver_missing = False
+              for binary in [root / n for n in executables] + [root / kq] + runtime:
+                  result = subprocess.run(['/usr/bin/ldd', str(binary)], env=env, text=True, capture_output=True, timeout=30)
+                  print(binary.name, result.stdout, result.stderr)
+                  assert result.returncode == 0, f'ldd failed: {binary.name}'
+                  for line in result.stdout.splitlines():
+                      if 'not found' in line:
+                          assert line.strip().startswith('libcuda.so.1 =>'), f'Unresolved dependency: {line}'
+                          driver_missing = True
+                      match = re.match(r'\s*(lib(?:cudart|cublas|nvrtc|nvJitLink)[^\s]*)\s*=>\s*(.+?)\s+\(0x[0-9a-fA-F]+\)', line)
+                      if match:
+                          assert Path(match.group(2)).resolve().parent == root, f'CUDA library resolved outside package: {line}'
+          print('PASS: dependency inspection without CUDA Toolkit in PATH')
+
+          # A valid, tiny GGUF containing one Q2_0 tensor (one 64-value block).
+          # Exercises both shipped binaries on actual data without a model download.
+          fixture = root / 'smoke.gguf'
+          name = b'blk.0.smoke'
+          header = struct.pack('<4sIQQQ', b'GGUF', 3, 1, 0, len(name)) + name
+          header += struct.pack('<IQIQ', 1, 64, 42, 0)
+          header += bytes((-len(header)) % 32)
+          fixture.write_bytes(header + struct.pack('<H', 0x3c00) + bytes([0xe4]) * 16)
+
+          def invoke(name, *args):
+              result = subprocess.run([str(root / (name + ext)), *map(str, args)],
+                                      cwd=root, env=env, text=True, errors='replace',
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+              print(name, 'exit', result.returncode, result.stdout)
+              return result.returncode, result.stdout
+
+          rc, output = invoke('strata-gguf', fixture)
+          assert rc == 0 and 'tensors 1' in output, 'GGUF reader smoke test failed'
+          rc, output = invoke('strata-dequant', fixture)
+          assert rc == 0 and 'Q2_0 tensors spot-checked: 1' in output and 'symbolic invariant violations: 0 -> PASS' in output, 'Dequant smoke test failed'
+          rc, output = invoke('strata-vision')
+          assert rc == 2 and 'usage: strata-vision' in output, 'Vision executable did not start'
+          print('PASS: GGUF parser, Q2_0 dequantization, CPU vision CLI')
+
+          rc, output = invoke('strata', '--version')
+          if rc == 0 and str(meta['version']) in output:
+              verdict = 'Engine version CLI started successfully.'
+          elif driver_missing and ((windows and rc in (3221225781, -1073741515)) or
+                                   (not windows and rc == 127 and 'libcuda.so.1' in output)):
+              print('::notice::GPU driver library absent on hosted runner. Engine GPU launch/inference must be tested on a real NVIDIA PC.')
+              verdict = 'Not run: NVIDIA driver library absent on hosted runner.'
+          else:
+              rc, output = invoke('strata', '--help')
+              assert rc in (0, 1, 2) and 'usage' in output.lower(), 'Engine CLI failed to start'
+              verdict = 'Engine help CLI started successfully.'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('## Portable package validation\n\n')
+              summary.write('- SHA-256, ZIP CRC, x64 package contents and dependencies: PASS\n')
+              summary.write('- Real GGUF parsing and Q2_0 dequantization: PASS\n')
+              summary.write('- CPU vision CLI launch: PASS\n')
+              summary.write(f'- Engine CLI: {verdict}\n')
+              summary.write('- GPU inference: not tested by standard GitHub-hosted runners.\n')
+          PY
+
   # Only an explicit version tag publishes packages. Test branches and main
   # pushes produce Actions artifacts, never a public release automatically.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
