@@ -189,6 +189,11 @@ def switches() -> dict:
         if kind == "number":
             s.update({"min_open": False, "off": False})
         out[KEY_PREFIX + name] = s
+    # read by the HOST engine (the donor experts it runs inside Qwen), not by the donor's own server: a host env row
+    out["STRATA_QDH_STANDIN"] = {"kind": "toggle", "default": False, "title": "Donor expert stand-ins", "restart": "reload",
+                                 "help": "A missing DeepSeek expert may be replaced by one already in RAM. Off: one test answered wrongly with it on.",
+                                 "write": "env", "on": "1", "off": "0", "topic": "quality", "group": GROUP_PREFIX + "quality",
+                                 "block": BLOCK, "not_arch": "deepseek41"}
     return out
 
 
