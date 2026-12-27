@@ -37,6 +37,7 @@ constexpr char kSegMagic[] = "STRATACAP";       // 9 bytes, no terminator writte
 constexpr uint32_t kFormatVersion = 1;         // capture_format.VERSION
 constexpr uint8_t kKindD = 4;                  // capture_format.KINDS["D"]
 constexpr uint8_t kKindC = 3;                  // capture_format.KINDS["C"]
+constexpr uint8_t kKindD2 = 6;                 // capture_format.KINDS["D2"]: the donor's second D stream (baby step 17)
 
 inline uint32_t crc32_bytes(const uint8_t* p, size_t n) {
     static const auto table = [] {
@@ -125,6 +126,32 @@ inline void pack_d_record(std::vector<uint8_t>& out, const std::string& req, dou
     const std::string j(json);
     std::vector<uint8_t> body;
     body.push_back(kKindD);
+    put_u32(body, (uint32_t) j.size());
+    put_raw(body, j.data(), j.size());
+    put_raw(body, ids, sizeof(int32_t) * n);
+    put_raw(body, logits, sizeof(float) * n);
+    put_u32(out, (uint32_t) body.size());
+    put_u32(out, crc32_bytes(body.data(), body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+/// One D2 record (the donor's second D stream, baby step 17): the donor router's top-`n` ids and logits on the same sampled
+/// decode rows as a D record, for the QDH row's donor layer.  The same body shape as D (kind 6, "D2" in capture_format.py),
+/// with the donor's name in the meta ("donor", json_safe) and the same join keys: "ord" (the engine's decode ordinal) and
+/// "reply" (the per-reply id), so a D2 record joins its reply's D records on (reply, ord).  `layer` is the DONOR's layer;
+/// `host_layer` is the row's host layer (baby step 22: the offline translators read it from the record, not the spec).
+inline void pack_d2_record(std::vector<uint8_t>& out, const std::string& req, double t, uint32_t ord, int32_t layer,
+                           int32_t host_layer, uint64_t reply, const std::string& donor,
+                           const int32_t* ids, const float* logits, uint32_t n) {
+    char json[840];
+    std::snprintf(json, sizeof json,
+                  "{\"req\":\"%s\",\"t\":%.3f,\"ord\":%u,\"layer\":%d,\"host_layer\":%d,\"reply\":%llu,\"donor\":\"%s\","
+                  "\"arrays\":[[\"ids\",\"i4\",%u],[\"logits\",\"f4\",%u]]}",
+                  req.c_str(), t, (unsigned) ord, (int) layer, (int) host_layer, (unsigned long long) reply,
+                  donor.c_str(), (unsigned) n, (unsigned) n);
+    const std::string j(json);
+    std::vector<uint8_t> body;
+    body.push_back(kKindD2);
     put_u32(body, (uint32_t) j.size());
     put_raw(body, j.data(), j.size());
     put_raw(body, ids, sizeof(int32_t) * n);

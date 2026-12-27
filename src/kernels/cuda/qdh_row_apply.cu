@@ -121,6 +121,70 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
     }
 }
 
+// share_conf: each side always keeps at least one expert of the other: from 8 host + 1 donor (the donor's strongest, added) to
+// 1 host + all the donor's picks; the steps between spread evenly over the host's weakest ranks.  The donor's i-th pick (i >= 2) comes in
+// when it is surer than the donor's rank i usually is by more than the strongest host rank it would displace is surer than usual (usual =
+// the running mean of that rank's weight).  The steps stop at the first loss; with the detector's flag every pick comes in.  The row's share:
+// for the added pick, a 9th pick weighted like the 8th (w8 / (1 + w8)); otherwise the host weight displaced.  Grid n, one thread.
+__global__ void k_share(const float* host_w, int KH, int K, float* wpick, const float* g, float* share, float* usual, int32_t* nbuf,
+                        const int32_t* force) {
+    const int t = (int) blockIdx.x;
+    if (g[t] == 0.0f) { nbuf[t] = -1; share[t] = 0.0f; return; }
+    float q[16];
+    float sq = 0.0f;
+    for (int j = 0; j < KH; ++j) {   // insertion sort, descending
+        const float v = host_w[(size_t) t * KH + j];
+        sq += v;
+        int i = j;
+        while (i > 0 && q[i - 1] < v) { q[i] = q[i - 1]; --i; }
+        q[i] = v;
+    }
+    const float inv = sq > 0.0f ? 1.0f / sq : 0.0f;
+    for (int j = 0; j < KH; ++j) q[j] *= inv;
+    float* d = wpick + (size_t) t * K;
+    const int top = K < KH ? K : KH;
+    const float cnt = usual[32];
+    // the host picks kept when the donor has n: KH at n = 1, 1 at n = top, rounded evenly between
+    auto kept = [&](int n) { return n <= 1 || top <= 1 ? KH : KH - ((n - 1) * (KH - 1) * 2 + (top - 1)) / (2 * (top - 1)); };
+    int m = 1;
+    if (*force != 0) {
+        m = top;
+    } else if (cnt > 0.0f) {
+        for (int i = 1; i < top; ++i) {
+            const int j = kept(i + 1);   // the strongest host rank this step displaces
+            if (j >= KH || usual[16 + i] <= 0.0f || usual[j] <= 0.0f) break;
+            if (!(d[i] * cnt / usual[16 + i] > q[j] * cnt / usual[j])) break;
+            ++m;
+        }
+    }
+    float take = 0.0f, won = 0.0f;
+    for (int j = kept(m); j < KH; ++j) take += q[j];
+    if (m == 1) take = q[KH - 1] / (1.0f + q[KH - 1]);
+    for (int i = 0; i < m; ++i) won += d[i];
+    for (int j = 0; j < KH; ++j) atomicAdd(usual + j, q[j]);
+    for (int i = 0; i < K; ++i) atomicAdd(usual + 16 + i, d[i]);
+    atomicAdd(usual + 32, 1.0f);
+    for (int i = 0; i < K; ++i) d[i] = (i < m && won > 0.0f) ? d[i] / won : 0.0f;
+    nbuf[t] = m;
+    share[t] = take;
+}
+
+// share_conf: the window's rows into the trace counters, in token order.  One block, one thread.
+__global__ void k_share_trace(const int32_t* nbuf, const float* share, int n, uint32_t* tr, const int32_t* force) {
+    for (int t = 0; t < n; ++t) {
+        const int m = nbuf[t];
+        if (m < 0) continue;
+        tr[m > 8 ? 8 : m] += 1u;
+        if (tr[12] != 0u) {
+            const int last = (int) tr[12] - 1;
+            tr[m > last ? 9 : (m < last ? 10 : 11)] += 1u;
+        }
+        tr[12] = (uint32_t) m + 1u;
+        if (*force != 0) tr[13] += 1u;
+        tr[14] += (uint32_t) (share[t] * 10000.0f + 0.5f);
+    }
+}
+
 // h[t][k][f] = silu(gate_c q) * (up_c q) for pick k of row t (c = the pick's candidate slot; a miss or a zero weight returns).
 // Grid (ceil(F / kThreads), K, n); q of the row in shared memory.
 __global__ void k_gu(const float* q, int Q, int F, int K, const uint16_t* gate, const uint16_t* up, const int32_t* slot_of, const int32_t* pick,
@@ -170,9 +234,9 @@ __global__ void k_down(const float* h, int Q, int F, int K, const uint16_t* down
 // bo[t][i] += g[t] * (y[t][i] - routed[t][i]); with the dump: the row's x, routed, y, picks and weights.  Grid (ceil(H / kThreads), n).
 __global__ void k_add(const float* x, const float* routed, const float* yb, int H, int K, float* bo, const float* g, const int32_t* slot,
                       const int32_t* pick, const float* wpick, float* dump_x, float* dump_r, float* dump_y, int32_t* dump_pick, float* dump_w,
-                      const int32_t* skip) {
+                      const int32_t* skip, const float* share) {
     const int t = (int) blockIdx.y;
-    const float gt = g[t];
+    const float gt = (share != nullptr && g[t] != 0.0f) ? share[t] : g[t];
     if (gt == 0.0f) return;
     const int i = (int) blockIdx.x * kThreads + (int) threadIdx.x;
     const int s = slot[t];
@@ -200,6 +264,26 @@ inline void launch_map(const QdhMapDev& m, const float* in, float* out, const fl
 
 }  // namespace
 
+// The supported map's input (baby step 27): the host's state and the donor's own state (in PCA coordinates) side by side:
+// out[t][o] = sum_k (concat(x[t], dpc[t])[k] - in_mean[k]) * W[k][o] (+ out_mean[o]).  Grid as k_map.
+__global__ void k_smap(const float* x, const float* dpc, int H, int pca_d, const uint16_t* W, int dout, const float* in_mean,
+                       const float* out_mean, float* out, const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int o = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (o >= dout) return;
+    const float* xr = x + (size_t) t * H;
+    const float* dr = dpc + (size_t) t * pca_d;
+    const int din = H + pca_d;
+    float acc = 0.0f;
+    for (int k = 0; k < din; ++k) {
+        const float xk = (k < H ? xr[k] : dr[k - H]) - (in_mean != nullptr ? in_mean[k] : 0.0f);
+        acc += xk * f32_from_f16(W[(size_t) k * dout + o]);
+    }
+    if (out_mean != nullptr) acc += out_mean[o];
+    out[(size_t) t * dout + o] = acc;
+}
+
 void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     if (a.x == nullptr || a.bo == nullptr || a.routed == nullptr || a.g == nullptr || a.counters == nullptr || a.q == nullptr ||
         a.h == nullptr || a.ye == nullptr || a.yb == nullptr || a.pick == nullptr || a.wpick == nullptr || a.slot == nullptr ||
@@ -209,8 +293,11 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int n = a.n;
     k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
-    // map fwd: dense, or U then V through the rank
-    if (a.fwd.rank == 0) {
+    // map fwd: the supported map (the donor's state joins the input), dense, or U then V through the rank
+    if (a.pca_d > 0) {
+        k_smap<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.dpc, a.H, a.pca_d, a.fwd.W,
+                                                                                                       a.Q, a.fwd.in_mean, a.fwd.out_mean, a.q, a.g);
+    } else if (a.fwd.rank == 0) {
         launch_map(a.fwd, a.x, a.q, a.g, n, stream);
     } else {
         QdhMapDev u = a.fwd;
@@ -251,7 +338,7 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     }
     k_add<<<dim3((unsigned) ((a.H + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.routed, a.yb, a.H, a.K, a.bo, a.g,
                                                                                                a.slot, a.pick, a.wpick, a.dump_x, a.dump_r,
-                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip);
+                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip, a.share);
 }
 
 // ---- pool rows (v3): the device part before and after the host's expert compute (see the header) ----------------------------------
@@ -264,7 +351,10 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int n = a.n;
     k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
-    if (a.fwd.rank == 0) {
+    if (a.pca_d > 0) {
+        k_smap<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.dpc, a.H, a.pca_d, a.fwd.W,
+                                                                                                       a.Q, a.fwd.in_mean, a.fwd.out_mean, a.q, a.g);
+    } else if (a.fwd.rank == 0) {
         launch_map(a.fwd, a.x, a.q, a.g, n, stream);
     } else {
         QdhMapDev u = a.fwd;
@@ -281,6 +371,10 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
     k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
     k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick, a.counters,
                                                                     a.g, a.min_prob, a.skip, a.hist);
+    if (a.share != nullptr && a.host_w != nullptr && a.KH > 0 && a.KH <= 16 && a.K <= 16) {
+        k_share<<<(unsigned) n, 1, 0, st>>>(a.host_w, a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force);
+        k_share_trace<<<1, 1, 0, st>>>(a.nbuf, a.share, n, a.trace, a.force);
+    }
 }
 
 void qdh_row_post(const QdhRowArgs& a, void* stream) {
@@ -306,7 +400,7 @@ void qdh_row_post(const QdhRowArgs& a, void* stream) {
     }
     k_add<<<dim3((unsigned) ((a.H + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.routed, a.yb, a.H, a.K, a.bo, a.g,
                                                                                                a.slot, a.pick, a.wpick, a.dump_x, a.dump_r,
-                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip);
+                                                                                               a.dump_y, a.dump_pick, a.dump_w, a.skip, a.share);
 }
 
 }  // namespace strata::kernels

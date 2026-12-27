@@ -208,6 +208,23 @@ void take(const kernels::CaptureSlot& s, void* user) {
     writer_push(std::move(rec));
 }
 
+// The donor's second D stream (baby step 17): one D2 record per donor slot, joined to the reply's D records by the
+// per-reply id and the ordinal.  The donor's layer goes in "layer" (the record describes the donor's router, not the
+// host's), and the donor's name in "donor" (STRATA_CAPTURE_DONOR, default "donor").
+void take_donor(const kernels::DonorSlot& s, void* user) {
+    const auto* c = static_cast<const DrainCtx*>(user);
+    if (s.layer < 0) return;
+    const int n = kernels::capture_router_tail();
+    static const std::string donor = [] {
+        const char* e = std::getenv("STRATA_CAPTURE_DONOR");
+        return std::string(e != nullptr && e[0] != '\0' && json_safe(e) ? e : "donor");
+    }();
+    std::vector<uint8_t> rec;
+    pack_d2_record(rec, c->req, c->t, s.ord, s.layer, kernels::capture_router_donor_host_layer(),
+                   g_in_reply ? reply_id() : 0, donor, s.ids, s.logits, (uint32_t) n);
+    writer_push(std::move(rec));
+}
+
 }  // namespace
 
 void reply_windows_begin() {
@@ -273,15 +290,17 @@ uint64_t writer_written_bytes() {
 uint64_t writer_dropped_records() {
     if (g_w == nullptr) return 0;
     std::lock_guard<std::mutex> lk(g_w->mu);
-    return g_w->dropped + kernels::capture_router_device_drops();
+    return g_w->dropped + kernels::capture_router_device_drops() + kernels::capture_router_donor_drops();
 }
 
 int router_drain() {
     if (g_w == nullptr) return 0;
     DrainCtx c{g_session, std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()};
     const int taken = kernels::capture_router_drain(take, &c);
+    // the donor's stream (baby step 17) drains beside the host's: the same windows, the same reply ids, packed as D2
+    const int taken_d = kernels::capture_router_donor_drain(take_donor, &c);
     g_spec.have = false;   // the state belongs to the windows this drain covered
-    return taken;
+    return taken + taken_d;
 }
 
 void act_end_request(int64_t produced) {

@@ -61,6 +61,11 @@ struct QdhRowArgs {
     int32_t* pick = nullptr;         ///< [n][K] the picks (fixed mode: the expert, written by the host once)
     float* wpick = nullptr;          ///< [n][K] the weights (fixed mode: 1, written by the host once)
     int32_t* slot = nullptr;         ///< [n] the dump slot of the row (-1: none)
+    // baby step 27's supported map: the donor's own state at the current token, in PCA coordinates ([n][pca_d], device).  When pca_d > 0,
+    // the row's donor input q = (concat(x, dpc) - in_mean) @ W + out_mean with the fwd map's W (din = H + pca_d); the donor state itself
+    // is gathered and projected on the host (DecodeRow::pre_launch) and copied here.
+    const float* dpc = nullptr;
+    int pca_d = 0;
     // counters and dump (not offset)
     uint32_t* counters = nullptr;    ///< [8]: rows applied, rows seen, picks, picks missed, rows skipped by min_prob (accumulated); 5-7 unused
     uint32_t* dump_n = nullptr;      ///< the dump slot counter (null: no dump)
@@ -70,6 +75,14 @@ struct QdhRowArgs {
     int32_t* dump_pick = nullptr;    ///< [dump_slots][K]
     float* dump_w = nullptr;         ///< [dump_slots][K]
     int dump_slots = 0;
+    // share_conf (all null / 0 when off): the number of donor picks and the row's share are decided per token by router confidence
+    const float* host_w = nullptr;   ///< [n][KH] the host router's weights of the same rows (device)
+    int KH = 0;                      ///< the host's picks per token
+    float* share = nullptr;          ///< [n] the share of the row: the host weight that the winning donor picks displace
+    float* usual = nullptr;          ///< [33]: per rank the sums of the host weights [0..15] and donor weights [16..31], [32] rows (live)
+    int32_t* nbuf = nullptr;         ///< [n] donor picks that won (-1: row off)
+    uint32_t* trace = nullptr;       ///< [16]: [0..8] rows by picks won, [9] up, [10] down, [11] same, [12] last+1, [13] detector rows, [14] share sum (1e-4)
+    const int32_t* force = nullptr;  ///< [1] nonzero: the loop detector fired on this window, every donor pick wins
 };
 
 /// Launches the row on `stream` (no host sync).  Null members that the mode needs, n <= 0 or a width <= 0: nothing is launched.

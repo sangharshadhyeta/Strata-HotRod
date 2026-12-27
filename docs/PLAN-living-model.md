@@ -571,6 +571,330 @@ on every record (reply 2 layer 0: totals 0..401 monotone, 399 changes, rate 0.99
 expert nearly every token); the C records carry the same reply ids, so everything joins the driven replies by id.
 8095 restored (19:11:54, up and loaded).
 
+### Baby steps 16-19 — the heterogeneous QDH engage signal (owner, 25 Dec)
+
+The branch's purpose is the **engage signal**: when the small model should engage the larger (donor) model's
+experts. Qwen4-Air is not released, so **the heterogeneous portion only, as of now**: the pair is the 35B host
+(Qwen4-35B-A3B heretic, 40 layers, n_embd 2048, 256 experts) and a donor (DeepSeek-V4.1-Flash on disk at
+`/mnt/nvme/models/deepseek41-flash-1214`, or Qwen3.8-Flash-Next). The donor is a different model, so it needs its
+**own forward pass** (the separate prefill: the host decodes while the donor prefills the same responses) to produce
+its router state. The **maps** are the translators that simulate a homogeneous donor — better map integration gives
+the same effect as a same-architecture pair. The three maps (in
+`/root/.claude/jobs/743230e4/tmp/transfer/` — `align.py`, `align_MAP_BASE/BEST.json`, `align_HYB_NATIVE/MAPPED.json`;
+and `tools/qdh/align.py`): the **forward/input map** (donor→host, held-out test R² 0.085), the **return map**
+(host→donor, `expert_probe.return_map`, end-to-end R² 0.101 but 0.58 at layer 0 / 0.36 at layer 1), and the
+**input-fitted map** (the hybrid row's). With the maps the donor's router rows land in the host's expert space, so
+the engage signal compares donor-vs-host selections per layer in one space. When Qwen4-Air ships the pair becomes
+homogeneous: no separate prefill, the routers' top-k sets directly comparable, the small model an extended part of
+the same model; the maps and the donor's separate stream both drop away.
+
+One baby step per worker, in order (each a fresh low-thinking Pi worker, reported via `pi-send /dev/pts/0`):
+
+- **Baby step 16 — the donor row runs beside the host.** `STRATA_QDH_ROW` with the donor (DeepSeek-V4.1-Flash or
+  QFN — whichever loads; report which). Verify the donor expert is mapped into the host's layer and the row applies
+  (`STRATA_QDH_ROW_DUMP`, `row_ref.py check`), on a test window. Report the ds4-pack-with-no-maps / swiglu-clamp
+  (`swiglu_limit` 10 vs the row's `silu(gate)*up`) issues. Gate 1 is **not** passed (the mapped donor adds +24 nats at
+  w=0.05, +48 at w=0.1; DESIGN-router §13.2/§14 — that measurement is the 15-16 Dec run with the Qwen3.8-Flash-Next
+  donor at layer 47 over 12,660 grad1 rows, `tools/router_grad/donor_value.py`, NOT this DeepSeek pair; the DeepSeek
+  pair's own loss measurement is baby step 23's), so this step is "does it run", not "does it help".
+- **Baby step 17 — the donor's router state in the capture (the D2 record).** A second D stream keyed by the donor:
+  the donor's router top-k per layer on the same tokens/ord/layer as the host's D record, joined by the per-reply id.
+  The donor ring (allocated at `qdh_decode_start`, NE = the row's `donor_n_expert`, tail = the capture's tail),
+  `router_drain()` extended to drain it (`capture_writer.cpp`), `take_donor` packs the D2 record. Verify the ring
+  carries both the host's D and the donor's D2 on the same tokens.
+- **Baby step 18 — the maps translate the donor's D2 into the host's space.** Apply the forward/input map + the
+  router-row map to the donor's D2 router state → the donor's selection in the host's expert space (the chooser's
+  donor design: the `W_r` rows set from the donor's mapped router rows). Record both the raw donor picks and the
+  mapped ones, so the engage signal trains on the mapped comparison.
+- **Baby step 19 — train the engage signal.** The router/chooser learns when to engage the donor's experts, from the
+  mapped donor selection vs the host's, per layer. Train + evaluate the engagement decision.
+
+### Baby steps 20-24 — the engage signal made real (owner, 26 Dec)
+
+State after 16-19 (all committed: `42165694d` the D2 record, `60ba6f250` the translation, `e64d2373c` the engage
+training): the heterogeneous pair RUNS together — the host decodes while the donor's row applies beside it (window B:
+rows applied 157/94/56 per request, the dump agrees with the CPU reference), the capture carries both router states
+(11,880 D + 297 D2, all joined on reply/ord/layer), the translation runs per row, and the engage pipeline trains
+(acc 0.902 / AUC 0.971, leave-one-reply-out). Four things are degenerate (Claude's review, 26 Dec, verified against
+the data):
+  1. Gate 1 is not passed: the mapped donor adds +24 nats at w=0.05, +48 at w=0.1 — the 15-16 Dec run with the
+     Qwen3.8-Flash-Next donor (DESIGN-router §13.2, 12,660 grad1 rows, tools/router_grad/donor_value.py), not this
+     DeepSeek pair. Its results: the donor no better than the nulls (worse than shuffled and mean by 17 and 32 nats at
+     w=0.1), the oracle gate -103 to -411 nats (an upper bound, not a result), and the margin and entropy gates
+     recovered nothing (+2 to +10 nats, intervals across zero — do not repeat them). Baby step 23 measures the
+     DeepSeek pair's own loss with that tool, adapted (its paths, its L39<->L47 pair and its Qwen3.8 expert compute
+     are stale; the recordings and grad1 data are off disk).
+  2. The maps (`a00_b31`) were fitted on 138 rows of short word-salad replay prompts (the discovery panel's prompts
+     share only 6-38 chars per request; the replay was capped at --target-tokens 3072), test R2 < 0. The coarse scan's
+     +0.433 for host L00 <-> donor L00 came from the 39-row run; at 138 rows it gave -0.149 and picked donor L31 —
+     do NOT expect L00<->L00 from the refit either, gate on the numbers.
+  3. `d2_map`'s round trip destroys what it reconstructs: the row's donor router already runs on q = fwd(x), so the
+     min-norm q -> bwd -> fwd round trip equals the raw D2 logit when the map is exact and adds noise when it is not —
+     empirically `mapped_ids` collapsed to the SAME 6 host experts on all 297 rows (mapped top-1 logit std 0.0002).
+     Fix: drop the round trip, mapped_ids = match[raw_ids], mapped_logits = raw_logits.
+  4. The donor's own picks are near-constant on this data: raw top-1 is expert 5 on 297/297 rows, only 11 distinct
+     experts in the raw top-6 (44 in the top-32) — so the engage target cannot be built from the donor's selection
+     alone, and the plan's literal rule (overlap <= 2 or margin > 0) fires on every row (engage rate 1.000). The 0.97
+     AUC is the learner reconstructing the target's own definition (margin_top1 = const - host_top1, identical std),
+     not a real signal. The margin also compares two different routers' logit scales, and the shuffled-picks null
+     permutes whole rows, so it equals the label null. Fix: the label is the per-token loss with the donor row on
+     minus off; the null shuffles only the donor's columns.
+  Also (1a): the row applies only the resident experts (8 of 384), so only ~2.0 of the raw top-6 are applied on
+  average; pool-mode rows write no D2; the D2 meta lacks the host layer (d2_map takes it from the spec); a d2_map
+  rerun adds a new .cap beside the old one (duplicate rows); engage_cache.npz is reused without checking inputs.
+The queue, one fresh worker per baby step, sequential, reported via `pi-send`:
+
+- **Baby step 20 — the denser re-trace.** The same replay conversations recorded densely: both engines with
+  `STRATA_ROUTER_TRACE_PREFILL_EVERY=1` (the host's `STRATA_ROUTER_TRACE` path and the donor's RTR2 recorder), replay
+  prompts with real shared content and `--target-tokens ~25000` (the 3072 cap and the word-salad discovery prompts
+  were the pairing bottleneck: the char-offset rewrite mapped only 200/846 host tokens). The traces are ~164KB/token
+  host and ~410KB/token donor (25k tokens ≈ 4 + 10 GB): write them under /mnt/nvme (root has 3.5 GB free), and move
+  the maps, traces and specs out of the job's tmp dir (deleted with the job). The engines run sequentially
+  (window A's shape: donor first, then host, one `with-8095-down` window). The char-offset token rewrite is not in
+  the repo (qdh_hetero's rewrite_ds_tokens3.py): commit it as part of this step. The LAN API key stays out of git.
+  Report: rows per side, paired requests, mapped positions, donor top-1 variation.
+- **Baby step 21 — the maps refit on the dense traces.** `align.py` on the new traces. GATE: held-out R2 > 0 AND the
+  donor's top-1 varies across rows — else stop and report. Report the per-layer R2/cos/rel-err and the null; do not
+  pre-judge the layer pair. Regenerate the row specs (`ds_row_specs.py`) from the new maps.
+- **Baby step 22 — window B rerun + the translation fixed.** The row at the new spec, the capture rerun (the D2 meta
+carries the host layer; the residency choice comes from the D2 pick counts — which experts the row should keep
+  resident), `d2_map` fixed per 3 above (no round trip: mapped_ids = match[raw_ids], mapped_logits = raw_logits; the
+  rerun's .cap duplication fixed). The mapped selections now VARY per row, and the plan's literal engage rule is
+  meaningful. Report the per-row variation and the overlap distribution.
+- **Baby step 23 — the engage signal retrained on the loss label.** The label: the per-token loss with the donor row
+  on minus off (an offline engine run, the Gate-1 measurement's shape); the null shuffles only the donor's columns.
+  `train_engage.py` on the new capture + label: does the learned decision hold above the null per layer, and what
+  does it look like. Honest numbers.
+- **Baby step 24 — the chooser wired into the engine.** The inference-time engage nudge (DESIGN-router's chooser:
+  the donor's experts engage where the chooser says, the mapped donor row applied when engaged), a short drive on
+  8096, and the measurement that matters: the host's loss with the engage-gated donor vs host-only — does it lower
+  loss now that the maps, the label and the decision are real, or is Gate 1 still not passed? Report the nats.
+
+### The donor ladder (owner, 27 Dec, design agreed in discussion; nothing of it is built)
+
+Baby steps 16-24 are steps toward this.
+
+**Design.** No full hand-over to the donor: the donor's share of experts grows with need until it takes the host's
+places, and falls back when the need passes. The host produces every token.
+
+- **When:** the loop detector (model state) fires on a window.
+- **Where:** that window is redone; the extra loop pass is repurposed (as stand-ins reused the expert slots) to run
+  donor experts. The normal pass stays pure host.
+- **Which experts:** the donor's own router for the layer, loaded always, picks them.
+- **How much:** the share rises per try while the detector keeps firing (shares to be set by test).
+- **Return:** each donor expert's output is translated back into the host's state at the layer where it is used; the
+  remaining host layers run as usual.
+- **Learning, later and live:** the detector clearing (or not) is the training answer; some detections are left without
+  the donor as the comparison, since some loops end on their own.
+
+**Donor input at the looping layers (changed by the 27 Dec measurement below).**
+While a loop lasts the donor reads in step with the host: it first reads the hand-off cut (recent conversation plus one
+earlier call) up to the looping layers, then every new token, so its state is at most a few tokens old. The host then
+runs at the donor's pace for those tokens only, and at full speed otherwise. "Read once at detection and fall behind" is
+dropped: the support is gone by about 8 tokens. Two forms to compare:
+1. Translated host state plus the donor's recent state (supported map).
+2. The donor's own state at the current token (no forward map; only the return map). If the donor must read every token
+   anyway, this may cost no more than 1 - measure both.
+Also to compare: maps of the looping layers fitted with and without the layer-0 donor row on.
+
+**The loop moment is a partial hand-over (owner, 27 Dec).** It has the shape of the duo hand-off: same trigger (loop
+detector), same cut (recent conversation plus one earlier call), the donor catches up and then follows each token, and it
+is released when the state recovers. The difference: the donor runs only to the looping layers and supplies experts; the
+host still writes every token. So repurpose the hand-off's trigger, cut, catch-up, park and return code rather than
+writing new ones.
+
+**Not a parallel system (owner, 27 Dec, clarified in discussion; read this before the two forms above).** The donor is
+not a second model reading the text beside the host. It is one pass through the host, and at each engaged layer:
+1. The host's state is translated into the donor's terms (the forward map; the maps were built for this).
+2. The donor's attention for that layer works on it, against earlier tokens kept in the same translated form. The donor
+   attention IS used.
+3. The donor's router picks experts from the result, helped by the look-ahead learner (experts or substitutes).
+4. Their output is translated back and takes host expert slots, to steer the host.
+5. More steering needed = more host experts evicted for donor ones. Full hand-over is only the far end of this.
+The donor's n-gram table (Engram, DeepSeek layers 1 and 14) is looked up from the words themselves, so that part of the
+donor's state carries no translation error. Form 2 above (the donor reading the text itself) is a comparison, not the
+design.
+Not measured yet: how far the translation error carries through the donor's attention into its expert picks and output
+(compare with the real donor state and picks on the paired recordings).
+
+**Engram as the anchor (owner, 27 Dec).** The donor's Engram value for every token, past or present, comes from the
+words, so the translation cannot bend it; it keeps the donor's target true. Include it: at layer 14 (inside the looping
+range) the donor layer adds it directly, and later layers and their attention over earlier tokens see it. Its limits: the
+gate that sets its strength reads the translated state; it holds only the word-memory part, the rest still depends on the
+map; layer 1's value is below the borrowed range, so it must be added by us or carried by the maps.
+Offline probe (27 Dec, looping text, linear, gate omitted; predict the next token from Qwen's state + last 4 tokens,
+R2 / top1): alone .3073 / 47.89%; + Engram L1 .3108 / 48.10; + L14 .3126 / 48.31; + both .3133 / 48.28. Each beats its
+shuffled control in 13-14 of 15 conversations. Real but small; it says nothing yet about steering in the engine.
+Test to run: donor layers on translated state with and without Engram, against the real donor state and expert picks.
+
+**Table pairs in the maps (measured 28 Dec) and what it changes.** Held-out R2, mean over layers, linear ridge, table
+values compressed; 15 looping prompts (4 held out); Qwen side re-recorded (host_trace_loop_re.rtr2, the first recording
+had been overwritten). Qwen->DeepSeek state, 16 layers: alone .267; +Qwen table .287; +DeepSeek table .285; +both .285;
++Qwen table translated (learned on 60K text tokens) .281; +both shuffled .263. Real tables beat state-alone and shuffled
+at 16 of 16. DeepSeek->Qwen state, 4 layers: .386 alone, .386-.388 with tables. So the words help the translation into
+the donor, a little; most of the gap remains; the return maps gain almost nothing.
+Changes:
+1. Forward maps take Qwen's table values as a second input (the host already reads them for every token).
+2. Return maps unchanged.
+3. Better maps are their own step: refit on much more recorded text, normal text included (expected, not tested, to
+   matter more than the tables).
+4. Before any more steering runs, ONE COMBINED check, all pieces together, not one by one: translated state (with the
+   table input) into the donor's layers, with the donor's own attention over translated past tokens, its Engram and its
+   router; compare the expert picks and outputs with what it does from its real state, then translate back and compare
+   with the host. Picks mostly matching: steer. Not: the run would mostly test translation error.
+The design is unchanged (not a parallel system; Engram stays inside the donor's layer 14). Step 27 builds toward it, not
+toward the donor reading the text itself.
+
+**Single-pass design (owner, 28 Dec; build and test).** DeepSeek's candidates reach Qwen's token list because its
+experts are part of the state that produces the list: one pass, no second list, no switch. Per engaged layer (12-27):
+Qwen's state plus its table values -> forward map -> donor attention over earlier translated tokens -> donor router (with
+the look-ahead learner) -> the donor's top n experts take the place of Qwen's n weakest -> return map -> one output.
+n is 0 at rest and grows with need; its rule is learned, not hand-set. The existing second pass stays the last resort,
+when the detector finds Qwen has failed. Measured (28 Dec, offline): the translated state's router direction matches the
+donor's own at .69 (unrelated .05), its picks share 49% of the real ones (unrelated 9%, ceiling 92%); expert outputs
+align .53 (layer 15) and .35 (layer 14). Open: the return map was fitted on donor router input, not expert output
+(refit); donor attention is not in the host engine; speed; exact answers must not get worse.
+
+**The supported map (owner, 27 Dec: the donor's state supports the translation).** The forward map need not work from
+the host state alone: its inputs are the host state for this token AND the donor's own state at the last position it
+read, so it only has to work out what changed. Falling scores with depth are accepted; they measure the unsupported map.
+Test first, on the existing layer 0-7 paired traces (no engine work): donor state 1 / 16 / 128 tokens back added to the
+input, against host state alone, donor old state alone, and an unrelated text's state (null). The staleness result sets
+how often the donor must catch up.
+
+**Measured (27 Dec, the layer 0-7 recordings, align2 split, held-out R2, linear reduced-rank ridge, donor state as 1024
+principal components; the saved maps reproduce).** The donor's own state supports the map only when it is a few tokens old.
+| host -> donor layer | host alone | +donor 1 back | 2 | 4 | 8 | +unrelated donor state (null) | +host's own state 1 back |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 -> 0 | .675 | .757 | .716 | .690 | .677 | .656 | .709 |
+| 3 -> 3 | .442 | .520 | .491 | .471 | .457 | .432 | .464 |
+| 7 -> 8 | .272 | .313 | .294 | .281 | .274 | .261 | .282 |
+At 16 and 128 back the gain is gone (L0 .646/.629 against host .653 on that run's rows). So "read once at detection" does
+not hold the support: the donor has to stay within a few tokens (read the window's tokens as they come while the loop
+lasts). Limits: normal text, not looping text; layers 12-27 not recorded; a nonlinear or larger donor input not tried.
+
+**The donor plugs in (owner, 27 Dec).** The ladder (detector, window redo, extra pass, growing share, learner) never
+needs to know which donor it has. A donor is described by: its shape and expert files; its router; one map per layer
+each way (may be "none needed" where the states already agree); which of its layers partners each host layer. Code and
+tools take these from the description, not from written-in values (today ds_value and the test scripts write in
+DeepSeek's 384 experts and file locations; change each as it is touched, starting with map fitting).
+A matching (same-family) donor should give: one tokenizer, likely layer-for-layer partners, easier maps, one set of
+expert formats and kernels (our RAM tiers, look-ahead, stand-ins apply), the same fast reading path. Same maker is not
+enough: the 15 Dec Qwen 3.8 donor made the error worse (different size and generation, early setup). The target is
+Qwen4 Air (not released); all of this is an expectation until measured.
+
+**Measurements so far.**
+- Maps (align2/summary.md, held-out R2 fwd / bwd), only host layers 0-7 are fitted; host L -> donor L:
+  0->0 .666/.675, 1->2 .483/.529, 2->2 .463/.461, 3->3 .435/.454, 4->15 .344/.438, 5->5 .340/.424,
+  6->15 .316/.369, 7->8 .274/.326. The looping layers (about 12-27) and the layers after them are NOT fitted.
+- Donor reading speed with ALL its layers, from past hand-off logs (mixed setups): ~250 tokens 18 s (14 tok/s),
+  1.7k 34 s (50), 3.3k 30 s (109), 10.5k 71 s (146), 22.8k 85 s (265). Stopping at layer 27 is NOT measured.
+- The full-donor row (all 384 experts may be picked) works only as a pool row, decode only (27 Dec: `scale renorm`).
+
+**Open.** Maps for the loop layers; the donor's time per token and for the cut, to layer 27; the engine refuses the donor
+row when the loop adapter is on; rows cannot yet replace host experts (they add beside them); step 23 Gate 1 needs the
+full donor on the prompt path (pool rows are decode only).
+
+**Step 23 state (27 Dec, run by Claude; /mnt/nvme/qdh_hetero/val23).** R0, RZ, the 8 fixed-expert runs, B1, B2, B3 and
+labels ran; R005 and R010 did not (above), so there is NO value.json and Gate 1 is undecided. The chooser retrained on
+the labels is at chance (auc .469; null shuffled labels .451, shuffled picks .514) on 356 rows of a few short replies
+with 8 fixed donor experts at layer 0, weight .05: too little to say it cannot be learned. 70 rows dropped (they fit
+more than one position).
+
+**Order (changed 27 Dec).** (1) Donor time per token and for the cut, stopped at layer 27: it decides how much the loop
+moments cost. (2) Recordings and maps for layers 12-27, with the supported map and the same-token donor state. (3) The
+donor row in the extra loop pass, fixed share. (4) d103 with the detector trigger. (5) The learned share. Gate 1 (full
+donor on the prompt path) is not needed for (1)-(4); it is the first step of the second track below.
+
+**Second track (owner, 27 Dec): donor experts in the early layers also support NORMAL decode**, not only loops.
+Separate from the ladder above: on tokens where they help, not only when the detector fires. Runs today on decode as a
+pool row (translated host state; the donor does not read along). NOT shown to help: Gate 1 not computed, the chooser at
+chance, the 15 Dec Qwen 3.8 donor made the error worse. It costs speed on every token it is used on. So for this track
+Gate 1 is the FIRST step, not a side item: it needs the donor experts while reading the prompt (pool rows are decode
+only). Pass: the error falls against host-only and against the unrelated-experts and shuffled controls; then the chooser
+(on which tokens, how much), then speed and answers read on real prompts.
+
+### Baby steps 25-32 — the ladder's Order and the Second track, split (owner, 27 Dec)
+
+Numbered after step 24. Steps 25-29 are the ladder's new Order; steps 30-32 are the Second track (kept separate).
+Step 24 (the engine chooser) is absorbed into the Second track: its chooser is step 31, now placed after Gate 1.
+One fresh worker per step, sequential, reported via `pi-send`. Each step: what it builds / how it is tested / what
+result passes it.
+
+**Standing instruction (owner, 27 Dec): heavy fitting / matrix work goes to PyTorch on the GPU, not NumPy on the CPU.**
+Measured on step 26's real traces: `tools/qdh/supported_map_torch.py` (run with
+`/home/Projects/hotrod/torch-cuda-venv/bin/python`) did a layer in ~87 s against ~29 min on the CPU, and the 16 fits
+gave the same rank, lambda and test R2. The GPU needs 8095 down (`with-8095-down`).
+
+**The ladder (the new Order).**
+
+**Status (27 Dec, orchestrator):** step 25 DONE (06fa100e3). Step 26 DONE (7d911ad0e): looping layers 12-27 recorded on the duo's real loop records (15 pairs, ~15.6K tokens, 15508 paired rows); partners chosen (best L14<->L15); the supported map beats host-alone at all 16 layers at 1 token back but the gain is small and gone by 4-8 tokens; the SAME-TOKEN donor state (R2 .55-.70) is the strong form — form 2 (donor reads every token, no forward map) is what step 27 carries. Step 27 IN PROGRESS: engine machinery done and smoke-passed (loop_pass+replace spec keys, loop-adapter refusal fixed, 16 REPLACE pool rows host 12-27 w=0.05 applied 1042/1042 tokens, per-layer dumps). First 4-arm window (owner stopped it mid-D): teacher-forced loss/token, 15 conversations — A host-only 1.6403, B detector-no-donor 1.6441, C w=0.05 1.6398 (~0.3% under B, 10/15 better, no control, not attributable), D w=0.10 stopped at 9 convs 1.8439 vs A 1.8394 (worse). NO real gain from the weak form (plain forward map only, donor not reading, detector never fired while rows applied on every token). Donor pool read experts from SSD (~89% RAM-tier misses). Rework in progress per the owner: the row input is the supported map (host(t) + donor's own same-token state, R2 .55-.70), the donor reads the tokens in step (form 2, hand-off catch-up/follow code), and the detector must actually fire on windows; re-run arms A/B/C/D against these numbers.
+
+- **Baby step 25 — the donor's time per token and for the cut, stopped at layer 27.** Builds: a way to run the donor
+  stopped at layer 27 (a layer cut-off on the donor engine — a flag, or stop feeding the layers past 27), and the
+  timing of the donor on the hand-off cut (recent conversation plus one earlier call, read up to the looping layers)
+  and per token while following. Tested how: time the donor engine on a fixed cut and on a streamed token run, with
+  all its layers and stopped at 27, on the replay prompts and a looping window; no new maps needed. Passes when: the
+  tokens/sec and the cut's seconds are reported for both configurations, and the stop-at-27 configuration is
+  measurably faster (or not) — this is the number that decides how much the loop moments cost. A measurement, not a
+  guess; "stopping at layer 27 is NOT measured" is the plan's own open item.
+- **Baby step 26 — recordings and maps for the looping layers (12-27), with the supported map and the same-token
+  donor state.** Builds: dense traces of host and donor for layers 12-27 on LOOPING text (the staleness measurement
+  above used normal text; the ladder needs looping text), and a map per host layer 12-27 to its donor partner, with
+  the supported-map inputs (the host state for this token AND the donor's own state at the last position it read) and
+  the same-token donor state. Tested how: the align2 tooling on the new traces; held-out R2; the supported map
+  (host + donor state) against host-alone, donor-old-state-alone and an unrelated text's state (null), at 1 / 2 / 4 /
+  8 tokens back. Passes when: held-out R2 is reported per looping layer, the supported map beats host-alone at the
+  staleness the detector allows (a few tokens), and the layer partners are chosen. The staleness result sets how often
+  the donor must catch up.
+- **Baby step 27 — the donor row in the extra loop pass, fixed share.** Builds: when the loop detector fires, the
+  window is redone and the extra loop pass runs donor experts (picked by the donor's own router for the layer), each
+  expert's output translated back into the host's state at the layer where it is used, at a fixed share. Repurpose the
+  hand-off's trigger, cut, catch-up, park and return code (the plan: same trigger, same cut, catch-up then follow each
+  token, released when the state recovers). The rows must be able to REPLACE host experts, not only add beside them
+  (the plan's open item). Tested how: an engine run on looping prompts; the extra pass runs donor experts; the error
+  / loss against host-only and against the detector firing with the donor off; the row_ref check on the translated
+  output. Passes when: the extra loop pass runs donor experts, the translated output is verified (row_ref rc=0, cos
+  1.0), and the error falls against host-only on looping tokens — or is reported honestly if it does not.
+- **Baby step 28 — d103 with the detector trigger.** Builds: the d103 router nudge wired to the loop detector's
+  trigger — the detector firing on a window engages the donor-ladder path on that window. Tested how: an engine run
+  with the detector on; the detector fires on looping windows; the donor path engages on those windows; the detector's
+  fire rate and the donor's effect measured. Passes when: the detector fires on the loop signal, the donor path
+  engages on the fired windows, and the fire rate and the effect are reported.
+- **Baby step 29 — the learned share.** Builds: the donor's share rises per try while the detector keeps firing
+  (shares set by test) and falls back when the need passes; the learner's training answer is the detector clearing (or
+  not), and some detections are left without the donor as the comparison (some loops end on their own). Tested how:
+  an engine run on looping and non-looping prompts; the share grows per try; the error against a fixed share and
+  against host-only; the learner's signal (the detector clearing) recorded. Passes when: the share adapts (grows while
+  firing, falls back when not), the error against fixed share and host-only is reported, and the learner's signal is
+  recorded.
+
+**The Second track (separate; donor experts support normal decode, not only loops).**
+
+- **Baby step 30 — Gate 1: the full donor on the prompt path.** Builds: the donor experts available while reading the
+  prompt. Pool rows are decode-only and the test scores prompt tokens, so this needs a prompt-path donor row — either
+  pool rows extended to prefill, or a full-donor row that does not dequantise all 384 experts to fp16 on the GPU (the
+  step-23 R005/R010 failure: the full donor cannot be held as a normal row, ~18 GB VRAM). The full donor: any of the
+  384 experts may be picked. Tested how: the ds_value value test (Gate 1) on the replay prompts — the per-row loss
+  with the donor row on minus off, the nulls (shuffled / mean / zero donor), the oracle gate as the upper bound,
+  bootstrap over prompt groups, the exact-loss check; the full donor (384 experts) as the candidate set. Passes when:
+  Gate 1 is computed — does the donor lower the host's loss, by how many nats, with intervals — and the error falls
+  against host-only and against the unrelated-experts and shuffled controls. This is the number the plan's Gate-1 line
+  has been carrying from the Qwen3.8 run.
+- **Baby step 31 — the chooser: on which tokens, how much.** Builds: the engage chooser trained on the Gate-1 labels
+  (the per-token loss with the donor row on minus off), deciding on which tokens the donor helps and how much (the
+  share); `train_engage.py` on the new capture + the labels. This is step 24's chooser, now placed after Gate 1. Tested
+  how: leave-one-reply-out CV; the learned decision against the nulls (shuffled labels, shuffled picks); the chooser's
+  accuracy / AUC; enough rows to conclude (step 23's 356 rows was too few to say it cannot be learned). Passes when:
+  the chooser beats the nulls (AUC above the shuffled controls) on enough rows to conclude, and the share it picks is
+  reported.
+- **Baby step 32 — speed and answers read on real prompts.** Builds: the chooser wired into the engine (the engage
+  gate — the donor's experts engage where the chooser says), and the speed cost and the answers measured on real
+  prompts. Tested how: an engine run on the replay prompts and fresh ones; tokens/sec with and without the donor; the
+  answers (error / loss) against host-only on the tokens the chooser picks. Passes when: the speed cost and the answer
+  quality are reported on real prompts, and the donor helps on the tokens it picks — or is reported honestly if it
+  does not. It costs speed on every token it is used on, so the cost is part of the result.
+
 ## The branch's purpose and the two signals (owner, 25 Dec)
 
 The living-model branch merges two models — one small, one large. Today the pair is heterogeneous (the test

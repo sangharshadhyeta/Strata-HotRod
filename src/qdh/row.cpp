@@ -188,6 +188,42 @@ bool read_pack_line(const std::string& txt, int64_t layer, const std::string& na
     return true;
 }
 
+// The donor's profile, in either form the packs carry: Strata's STRP ranked list, or the DS engine's own raw count
+// matrix (the ds1214 pack's expert-profile.bin: uint32[n_layers][n_expert] pick counts, no header, the format the DS
+// engine saves and reads).  The raw counts are ranked here, most picked first per layer (ties by expert id), so the
+// row's donor_resident takes the same first M experts the DS engine keeps resident.
+bool read_donor_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
+                        std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        err = "qdh row: cannot open the donor profile " + path;
+        return false;
+    }
+    char magic[4] = {0, 0, 0, 0};
+    const size_t got = std::fread(magic, 1, 4, f);
+    std::fclose(f);
+    if (got == 4 && std::memcmp(magic, "STRP", 4) == 0)
+        return core::read_expert_profile(path, n_layers, n_expert, ranked, slots, err);
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint32_t> cnt((size_t) n_layers * (size_t) n_expert, 0);
+    in.read(reinterpret_cast<char*>(cnt.data()), (std::streamsize) cnt.size() * 4);
+    if (in.gcount() != (std::streamsize) cnt.size() * 4) {
+        err = "qdh row: the donor profile " + path + " is neither an STRP list nor " +
+              std::to_string((size_t) n_layers * n_expert * 4) + " bytes of uint32 counts";
+        return false;
+    }
+    std::vector<int64_t> order((size_t) n_expert);
+    for (int64_t l = 0; l < n_layers; ++l) {
+        for (int64_t e = 0; e < n_expert; ++e) order[(size_t) e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+            return cnt[(size_t) l * n_expert + (size_t) a] > cnt[(size_t) l * n_expert + (size_t) b];
+        });
+        for (int64_t e : order) ranked.push_back({(int32_t) l, (int32_t) e});
+    }
+    slots = n_expert;
+    return true;
+}
+
 // One expert's blob [gate | up | down] (fmt.bytes long) dequantised with ggml's to_float: gate and up [F][Q], down [Q][F] (fp32).
 bool dequant_blob(const NativeFmt& fmt, const uint8_t* b, int64_t Q, int64_t F, std::vector<float>& gate, std::vector<float>& up,
                   std::vector<float>& down) {
@@ -231,7 +267,8 @@ bool known_key(const std::string& key) {
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate"};
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf",
+                                        "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
     for (const char* k : kKeys)
         if (key == k) return true;
     return false;
@@ -368,8 +405,17 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     if (!as_int("host_layer", r.host_layer) || !as_int("donor_layer", r.donor_layer) || !as_int("donor_expert", r.donor_expert) ||
         !as_int("donor_top_n", r.donor_top_n) || !as_int("donor_resident", r.donor_resident) ||
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
-        !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows))
+        !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows) ||
+        !as_int("loop_pass", r.loop_pass) || !as_int("replace", r.replace) || !as_int("share_conf", r.share_conf))
         return false;
+    if ((r.loop_pass != 0 && r.loop_pass != 1) || (r.replace != 0 && r.replace != 1)) {
+        err = "qdh row: loop_pass and replace are 0 or 1";
+        return false;
+    }
+    if ((r.share_conf != 0 && r.share_conf != 1) || (r.share_conf == 1 && !pool)) {
+        err = "qdh row: share_conf is 0 or 1 and needs a pool row";
+        return false;
+    }
     if (r.dump_rows < 1) {
         err = "qdh row: dump_rows must be at least 1";
         return false;
@@ -392,11 +438,11 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
             return false;
         }
         if (kv.count("scale") != 0) {
-            if (kv.at("scale") != "router") {
-                err = "qdh row: scale takes the word router (softmax weights): " + kv.at("scale");
+            if (kv.at("scale") != "router" && kv.at("scale") != "renorm") {
+                err = "qdh row: scale takes router (softmax weights) or renorm (softmax over the picks' sum): " + kv.at("scale");
                 return false;
             }
-            r.donor_renorm = 0;
+            r.donor_renorm = kv.at("scale") == "renorm" ? 1 : 0;
         } else {
             r.donor_renorm = 2;   // unit weights
         }
@@ -449,6 +495,18 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     r.donor_pack = resolve(dir, kv.at("donor_pack"));
     r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv.at("donor_shard_dir")) : std::string();
     r.donor_native = kv.count("donor_native") != 0 ? kv.at("donor_native") : std::string();   // a name beside the shard dir, as the pack names shards
+    r.supp_W = kv.count("supp_W") != 0 ? resolve(dir, kv.at("supp_W")) : std::string();
+    r.supp_in_mean = kv.count("supp_in_mean") != 0 ? resolve(dir, kv.at("supp_in_mean")) : std::string();
+    r.supp_out_mean = kv.count("supp_out_mean") != 0 ? resolve(dir, kv.at("supp_out_mean")) : std::string();
+    r.supp_pca_mu = kv.count("supp_pca_mu") != 0 ? resolve(dir, kv.at("supp_pca_mu")) : std::string();
+    r.supp_pca_V = kv.count("supp_pca_V") != 0 ? resolve(dir, kv.at("supp_pca_V")) : std::string();
+    r.donor_state_dir = kv.count("donor_state_dir") != 0 ? resolve(dir, kv.at("donor_state_dir")) : std::string();
+    if (kv.count("supp_W") != 0)
+        for (const char* k : {"supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"})
+            if (kv.count(k) == 0) {
+                err = std::string("qdh row: supp_W needs ") + k;
+                return false;
+            }
     auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv.at(k)) : std::string(); };
     r.fwd_W = path_of("fwd_W");
     r.fwd_U = path_of("fwd_U");
@@ -638,7 +696,26 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     core::ModelGeometry geo;
     try {
         const strata::GgufModel model = strata::GgufModel::open(resolve(dir, L.shard[0]));
-        if (!core::geometry_from_gguf(model.meta(), geo, top_k, err)) {
+        const strata::MetaValue* arch = model.meta().get("general.architecture");
+        if (arch != nullptr && arch->s == "deepseek41") {
+            // DeepSeek-V4.1's own keys (llama-style names under deepseek41.*, as the donor GGUF carries them); the row needs
+            // the five below.  The donor's router tensor is layers.N.ffn.gate.weight [NE][Q] (step 5 accepts either shape).
+            auto num = [&](const char* k) -> int64_t {
+                const strata::MetaValue* v = model.meta().get(std::string("deepseek41.") + k);
+                return v != nullptr && v->is_num() ? (int64_t) v->u : -1;
+            };
+            geo = core::ModelGeometry{};
+            geo.n_layers = num("block_count");
+            geo.n_embd = num("embedding_length");
+            geo.n_expert = num("expert_count");
+            top_k = geo.n_expert_used = num("expert_used_count");
+            geo.n_ff = num("expert_feed_forward_length");
+            if (geo.n_layers <= 0 || geo.n_embd <= 0 || geo.n_expert <= 0 || top_k <= 0 || geo.n_ff <= 0) {
+                err = "qdh row: the donor's deepseek41 GGUF is missing a width (deepseek41.block_count / embedding_length / "
+                      "expert_count / expert_used_count / expert_feed_forward_length)";
+                return false;
+            }
+        } else if (!core::geometry_from_gguf(model.meta(), geo, top_k, err)) {
             err = "qdh row: the donor's GGUF geometry: " + err;
             return false;
         }
@@ -710,7 +787,7 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
         } else if (!s.donor_profile.empty()) {
             std::vector<std::pair<int32_t, int32_t>> ranked;
             int64_t slots = 0;
-            if (!core::read_expert_profile(s.donor_profile, geo.n_layers, NE, ranked, slots, err)) return false;
+            if (!read_donor_profile(s.donor_profile, geo.n_layers, NE, ranked, slots, err)) return false;
             for (const auto& pr : ranked)   // the profile's order is the rank order
                 if (pr.first == s.donor_layer && (int64_t) cand_.size() < s.donor_resident) cand_.push_back(pr.second);
             if ((int64_t) cand_.size() != s.donor_resident) {
@@ -746,7 +823,9 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
             if (!read_at(resolve(dir, L.shard[r]), at, blob_ + c * fmt.bytes + dst_off[r], (size_t) role_bytes[r], err)) return false;
         }
 
-    // 5. the router (router mode): its GGUF tensor ffn_gate_inp.weight of this layer, [NE][Q] floats (ggml's own to_float, any float type)
+    // 5. the router (router mode): its GGUF tensor of this layer, flat [NE][Q] floats (ggml's own to_float, any float type).
+    //    Qwen names it blk.N.ffn_gate_inp.weight and declares it (Q, NE); DeepSeek-V4.1 names it layers.N.ffn.gate.weight and
+    //    declares it (NE, Q) - both read the same flat [NE][Q] bytes, so the shape check accepts either.
     if (router_) {
         const std::string name = "blk." + std::to_string(s.donor_layer) + ".ffn_gate_inp.weight";
         const ggml_type_traits* tr = nullptr;
@@ -754,8 +833,16 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
             const strata::GgufModel model = strata::GgufModel::open(resolve(dir, L.shard[0]));   // any shard of the model opens all of them
             size_t sh = 0;
             const strata::TensorInfo* t = model.find(name, &sh);
-            if (t == nullptr || t->shape.size() != 2 || (int64_t) t->shape[0] != Q || (int64_t) t->shape[1] != NE) {
-                err = "qdh row: the donor GGUF has no " + name + " of shape [" + std::to_string(Q) + ", " + std::to_string(NE) + "]";
+            std::string use_name = name;
+            if (t != nullptr && t->shape.size() == 2 && (int64_t) t->shape[0] == NE && (int64_t) t->shape[1] == Q) {
+                // DeepSeek-V4.1's router: layers.N.ffn.gate.weight, [NE][Q]
+                use_name = "layers." + std::to_string(s.donor_layer) + ".ffn.gate.weight";
+                t = model.find(use_name, &sh);
+            }
+            if (t == nullptr || t->shape.size() != 2 ||
+                !((int64_t) t->shape[0] == Q && (int64_t) t->shape[1] == NE || (int64_t) t->shape[0] == NE && (int64_t) t->shape[1] == Q)) {
+                err = "qdh row: the donor GGUF has no " + use_name + " of shape [" + std::to_string(Q) + ", " + std::to_string(NE) +
+                      "] (or [" + std::to_string(NE) + ", " + std::to_string(Q) + "])";
                 return false;
             }
             if (!model.in_bounds(*t, sh)) {
@@ -854,8 +941,11 @@ bool QdhRow::dense_expert(size_t c, std::vector<float>& gate, std::vector<float>
 }
 
 bool QdhRow::read_blob(int64_t e, uint8_t* dst, std::string& err) const {
-    if (!spec_.pool || e < 0 || e >= NE_ || dst == nullptr) {
-        err = "qdh row: read_blob needs a pool row, an expert of the donor layer and a buffer";
+    // a pool row reads any expert of the donor layer; a pool-style v2 row (the full donor as candidates, baby step 23/30)
+    // reads its candidates' blobs the same way (DecodeRow's RAM tier calls this for them)
+    const bool tiered = spec_.pool || (router_ && !cand_.empty());
+    if (!tiered || e < 0 || e >= NE_ || dst == nullptr) {
+        err = "qdh row: read_blob needs a pool or candidate row, an expert of the donor layer and a buffer";
         return false;
     }
     for (int r = 0; r < 3; ++r) {

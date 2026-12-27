@@ -10,6 +10,8 @@ A segment file is one header and then records, appended whole:
 meta["arrays"] is a list of [name, dtype, count]; dtype is "i4" (int32 token ids), "f4" (float32) or "f2" (float16 raw bytes).
 All numbers are little-endian.  A record whose length or crc does not check ends its segment (a torn tail after a crash).
 """
+from __future__ import annotations
+
 import array
 import json
 import struct
@@ -18,7 +20,8 @@ import zlib
 
 MAGIC = b"STRATACAP"
 VERSION = 1
-KINDS = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
+KINDS = {"A": 1, "B": 2, "C": 3, "D": 4, "E": 5,
+         "D2": 6}   # D2 (QDH baby step 17): the donor's router top-k on the same sampled rows as D
 CODE_KIND = {v: k for k, v in KINDS.items()}
 DTYPE_SIZE = {"i4": 4, "f4": 4, "f2": 2}
 _TYPECODE = {"i4": "i", "f4": "f"}

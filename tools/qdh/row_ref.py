@@ -61,7 +61,9 @@ KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional check
 KEYS_ROUTER = ("donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
 KEYS_PATH_REQ = ("donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
 KEYS_MAP = ("fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank")   # dense W, or U + V + rank (low rank)
-KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir", "donor_native") + KEYS_PATH_REQ + KEYS_MAP
+KEYS_LOOP = ("loop_pass", "replace")   # baby step 27: the loop row's keys (0/1, optional)
+KEYS_SUPP = ("supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir")   # baby step 27's supported map
+KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir", "donor_native") + KEYS_PATH_REQ + KEYS_MAP + KEYS_LOOP + KEYS_SUPP
 
 
 def is_absolute(p: str) -> bool:
@@ -122,6 +124,10 @@ def load_spec(path: str) -> dict:
     for k in KEYS_CHECK:
         s[k] = int(kv[k]) if k in kv else 0
     s["weight"] = float(kv["weight"])
+    s["loop_pass"] = int(kv["loop_pass"]) if "loop_pass" in kv else 0
+    s["replace"] = int(kv["replace"]) if "replace" in kv else 0
+    if s["loop_pass"] not in (0, 1) or s["replace"] not in (0, 1):
+        raise ValueError("loop_pass and replace are 0 or 1")
     if not np.isfinite(s["weight"]) or not (0.0 <= s["weight"] <= 1.0):
         raise ValueError("weight must be a number in [0, 1]")
     if s["host_layer"] < 0 or s["donor_layer"] < 0 or s["donor_expert"] < -1 or s["donor_top_n"] < 0 or s["donor_resident"] < 0:
@@ -137,6 +143,8 @@ def load_spec(path: str) -> dict:
     for k in KEYS_PATH_REQ + KEYS_MAP[:1] + KEYS_MAP[1:3] + KEYS_MAP[4:7] + ("donor_shard_dir", "donor_profile"):
         if k in kv and not k.endswith("rank"):
             s[k] = resolve(kv[k])
+    for k in KEYS_SUPP:   # baby step 27's supported map (optional)
+        s[k] = resolve(kv[k]) if k in kv else ""
     s.update(s_rank)
     s.setdefault("donor_profile", "")
     s.setdefault("donor_shard_dir", "")
@@ -252,12 +260,25 @@ def _router_array(t, name: str, NE: int, Q: int) -> np.ndarray:
 
 
 def profile_candidates(path: str, layer: int, n_layers: int, NE: int, M: int) -> list:
-    """The first M experts of `layer` in a learned profile (STRP, the engine's read_expert_profile layout: 'STRP', then uint32
-    version (1), n_layers, n_expert, slots, n_ranked; then n_ranked (uint16 layer, uint16 expert) pairs in rank order)."""
+    """The first M experts of `layer` in a learned profile, in either form the packs carry.  Strata's STRP (the engine's
+    read_expert_profile layout: 'STRP', then uint32 version (1), n_layers, n_expert, slots, n_ranked; then n_ranked
+    (uint16 layer, uint16 expert) pairs in rank order), or the DS engine's own raw count matrix (the ds1214 pack's
+    expert-profile.bin: uint32[n_layers][n_expert] pick counts, no header), which is ranked here most-picked first per
+    layer (ties by expert id) - the same order src/qdh/row.cpp's read_donor_profile gives it."""
     with open(path, "rb") as f:
         raw = f.read()
     if raw[:4] != b"STRP":
-        raise ValueError("%s does not start with STRP" % path)
+        if len(raw) != 4 * n_layers * NE:
+            raise ValueError("%s is neither an STRP list nor %d bytes of uint32 counts" % (path, 4 * n_layers * NE))
+        counts = np.frombuffer(raw, dtype="<u4").reshape(n_layers, NE)
+        # count descending, ties by expert id - as src/qdh/row.cpp's stable_sort gives it.  The counts are uint32:
+        # -counts wraps (a 0 count becomes 0, the smallest), so the negation is done in int64 (a profile with 0-count
+        # experts - the dense replay's, baby step 22 - otherwise sorts the zero-count experts first).
+        order = np.lexsort((np.arange(NE, dtype=np.int64), -counts[layer].astype(np.int64)))
+        out = [int(e) for e in order[:M]]
+        if len(out) != M:
+            raise ValueError("%s lists %d experts for layer %d; donor_resident asks for %d" % (path, NE, layer, M))
+        return out
     version, nl, ne, slots, n_ranked = struct.unpack_from("<5I", raw, 4)
     if version != 1 or nl != n_layers or ne != NE:
         raise ValueError("%s is a version %d %dx%d profile; the donor is %dx%d (version 1)" % (path, version, nl, ne, n_layers, NE))
@@ -394,6 +415,20 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
     router = spec["donor_top_n"] > 0
     if router and spec["donor_top_n"] > D["top_k"]:
         raise ValueError("donor_top_n %d is above the donor's top-k %d" % (spec["donor_top_n"], D["top_k"]))
+    # baby step 27's supported map: the donor's own state (in PCA coordinates) joins the host's state at the row's input
+    supp = None
+    if spec["supp_W"]:
+        in_mean = np.load(spec["supp_in_mean"], allow_pickle=False).astype(np.float32)
+        din_s = in_mean.size
+        supp = {"W": np.load(spec["supp_W"], allow_pickle=False).astype(np.float32),
+                "in_mean": in_mean,
+                "out_mean": np.load(spec["supp_out_mean"], allow_pickle=False).astype(np.float32),
+                "mu": np.load(spec["supp_pca_mu"], allow_pickle=False).astype(np.float32),
+                "V": np.load(spec["supp_pca_V"], allow_pickle=False).astype(np.float32)}
+        if supp["W"].shape != (din_s, Q):
+            raise ValueError("supp_W is %s, want [%d, %d]" % (supp["W"].shape, din_s, Q))
+        if supp["V"].shape != (Q, din_s - H):
+            raise ValueError("supp_pca_V is %s, want [%d, %d]" % (supp["V"].shape, Q, din_s - H))
     if not router:
         cand = [spec["donor_expert"]]
     elif spec["donor_profile"]:
@@ -402,21 +437,38 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
         cand = list(spec["donor_experts"])
     if len(set(cand)) != len(cand):
         raise ValueError("the candidate experts repeat an expert")
-    experts = {e: expert_blob(L, shard_dir, spec["donor_layer"], e, Q, F) for e in cand}
+    # a large candidate set (the full donor, 384 experts = 54 GiB dequantised) is read lazily: the raw blob of an expert is
+    # dequantised when a row picks it and kept in a small cache, so the check fits in a few GiB (Claude, 27 Dec)
+    lazy = len(cand) > 32
+    experts = {} if lazy else {e: expert_blob(L, shard_dir, spec["donor_layer"], e, Q, F) for e in cand}
     return {
         "H": H, "Q": Q, "F": F, "NE": NE, "router": router, "top_n": spec["donor_top_n"], "renorm": spec["donor_renorm"],
-        "cand": cand, "experts": experts,
+        "cand": cand, "cand_set": set(cand), "experts": experts,
+        "lazy": (L, shard_dir, spec["donor_layer"]) if lazy else None,
         "router_W": donor_router(shards, spec["donor_layer"], NE, Q) if router else None,
         "fwd": load_map(spec, "fwd", H, Q), "bwd": load_map(spec, "bwd", Q, H),
         "fwd_in": load_npy(spec["fwd_in_mean"], (H,)), "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)),
         "bwd_in": load_npy(spec["bwd_in_mean"], (Q,)), "bwd_out": load_npy(spec["bwd_out_mean"], (H,)),
         "g": np.float32(spec["weight"]), "fixed_e": spec["donor_expert"],
-        "picks": 0, "missed": 0,
+        "supp": supp, "picks": 0, "missed": 0,
     }
 
 
 def silu(z: np.ndarray) -> np.ndarray:
     return z / (np.float32(1.0) + np.exp(-z))
+
+
+def get_expert(R: dict, e: int) -> tuple:
+    """Expert e's (gate, up, down) float32: from the cache, dequantised from its raw blob on first use (lazy rows only)."""
+    ex = R["experts"]
+    if e in ex:
+        return ex[e]
+    L, shard_dir, layer = R["lazy"]
+    g_, u_, d_ = expert_blob(L, shard_dir, layer, e, R["Q"], R["F"])
+    ex[e] = (g_, u_, d_)
+    if len(ex) > 16:                      # keep at most 16 experts (16 x 142 MiB) resident
+        ex.pop(next(iter(ex)))
+    return ex[e]
 
 
 def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
@@ -435,22 +487,31 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     if R["renorm"]:
         w = (w / max(float(w.sum(dtype=np.float32)), 2.0 ** -14)).astype(np.float32)
     ye = np.zeros(R["Q"], dtype=np.float32)
-    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) if int(e) in R["experts"] else 0.0 for e, v in zip(picks, w)]))
+    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) if int(e) in R["cand_set"] else 0.0 for e, v in zip(picks, w)]))
     for e, we in zip(picks, w):
         R["picks"] += 1
-        if int(e) not in R["experts"]:
+        if int(e) not in R["cand_set"]:
             R["missed"] += 1
             continue
-        g_, u_, d_ = R["experts"][int(e)]
+        g_, u_, d_ = get_expert(R, int(e))
         h = silu(q @ g_.T) * (q @ u_.T)
         ye = ye + we * (h @ d_.T).astype(np.float32)
     return ye.astype(np.float32)
 
 
-def row_y(R: dict, x: np.ndarray) -> np.ndarray:
-    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights)."""
+def row_y(R: dict, x: np.ndarray, dstate: np.ndarray = None) -> np.ndarray:
+    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights).
+    With the supported map (R["supp"]), dstate [n, donor_n_embd] is the donor's own state at the token: it enters as its top
+    PCA components beside the host's state (the engine gathers them per position; the check passes them by position)."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, R["H"])
-    q = map_apply(R["fwd"], x, R["fwd_in"], R["fwd_out"])
+    if R["supp"] is not None:
+        S = R["supp"]
+        if dstate is None:
+            raise ValueError("the spec has a supported map but no donor states were given")
+        dpc = ((np.asarray(dstate, dtype=np.float32).reshape(-1, S["mu"].size) - S["mu"]) @ S["V"]).astype(np.float32)
+        q = map_apply({"W": S["W"]}, np.hstack([x, dpc]), S["in_mean"], S["out_mean"])
+    else:
+        q = map_apply(R["fwd"], x, R["fwd_in"], R["fwd_out"])
     ye = np.stack([donor_ye(R, q[t]) for t in range(q.shape[0])])
     return map_apply(R["bwd"], ye, R["bwd_in"], R["bwd_out"])
 
@@ -804,7 +865,7 @@ def read_dump(path: str) -> dict:
     return out
 
 
-def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
+def check_dump(dump_path: str, spec_path: str, quiet: bool = False, state_dir: str = "", pos: list = None) -> dict:
     """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router.  Per row:
     max |dy|, relative error (max |dy| against max |y| of the engine's row), cosine, and whether the picks and weights agree.  Pooled
     over all rows: the relative error of the whole block (||dy|| / ||y||) and the cosine of the flattened rows.  The engine's prompt
@@ -815,7 +876,27 @@ def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
     sp = load_spec(spec_path)
     R = load_row(sp, D["H"])
     R["log"] = []
-    y_ref = row_y(R, D["x"])
+    # baby step 27's supported map: the donor's own state at each dumped row's position (donor_idx.bin + state_L<L>.bin)
+    dstate = None
+    if R["supp"] is not None:
+        sdir = state_dir or sp["donor_state_dir"]
+        if not sdir:
+            raise ValueError("the spec has a supported map but no donor states (give --state-dir or donor_state_dir)")
+        if pos is None:
+            raise ValueError("the supported map needs --pos: the host position of each dumped row")
+        with open(os.path.join(sdir, "donor_idx.bin"), "rb") as f:
+            import struct
+            donor_idx = np.frombuffer(f.read(), dtype="<i4")
+        Dn = R["Q"]
+        with open(os.path.join(sdir, "state_L%d.bin" % sp["donor_layer"]), "rb") as f:
+            states = np.frombuffer(f.read(), dtype="<f4").reshape(-1, Dn)
+        dstate = np.zeros((D["n"], Dn), dtype=np.float32)
+        for t in range(D["n"]):
+            j = donor_idx[pos[t]] if pos[t] >= 0 and pos[t] < len(donor_idx) else -1
+            if 0 <= j < len(states):
+                dstate[t] = states[j]
+        print("donor states: %d rows gathered from %s (donor layer %d, %d states)" % (D["n"], sdir, sp["donor_layer"], len(states)))
+    y_ref = row_y(R, D["x"], dstate)
     worst = 0.0
     cos_min = 1.0
     picks_ok = 0
@@ -853,8 +934,11 @@ def main() -> int:
         cp.add_argument("--quiet", action="store_true", help="no per-row lines, only the summary")
         cp.add_argument("--tol", type=float, default=None,
                         help="a bar on the worst per-row relative error: exit 1 when it is above this. Default: report only, exit 0")
+        cp.add_argument("--state-dir", default="", help="baby step 27: the donor engine's state dump (donor_idx.bin + state_L<L>.bin)")
+        cp.add_argument("--pos", default="", help="baby step 27: the host position of each dumped row, comma separated (default 0..n-1)")
         ca = cp.parse_args(sys.argv[2:])
-        res = check_dump(ca.dump, ca.spec, ca.quiet)
+        pos = [int(t) for t in ca.pos.split(",")] if ca.pos else None
+        res = check_dump(ca.dump, ca.spec, ca.quiet, ca.state_dir, pos)
         if ca.tol is None:
             return 0
         verdict = res["worst_rel"] <= ca.tol

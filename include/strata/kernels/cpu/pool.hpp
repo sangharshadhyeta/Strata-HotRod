@@ -362,9 +362,12 @@ private:
     int64_t mrows_ = 0;     // rows of the current multi phase across all its experts (n * FF, then n * H)
     int mtasks_ = 1;        // equal row ranges the phase is cut into
     struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF];
+        // The layer's own widths: ff is MAXT x its n_ff floats, hq MAXT x its h_bytes (the plan v0.3 P6 native down
+        // activations).  multi_ensure grows them to the widest layer the pool has seen; the Q2_0 canonical path's
+        // FF-wide rows and the host's narrower layers index inside the same buffers.
+        std::vector<float> ff;
         ActQ a2[MAXT];
-        alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+        std::vector<uint8_t> hq;
     };
     const NativeFmt* nfmt_ = nullptr;
     // STRATA_POOL_DEP=1 (opt-in; ported 21 Nov from upstream's BW-G idea, written against this pool): a native layer call as ONE batch (mode 7)
@@ -383,6 +386,9 @@ private:
     bool dep_on_ = false;                            // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
     void dep_task(int i);
+    // Grow split_multi_[e]'s row buffers to a layer n_ff wide with h_bytes-per-token down activations (the QDH donor
+    // row's layer can be wider than the host's).  Called before a phase starts, on the one thread that publishes it.
+    void multi_ensure(size_t e, int nff, size_t h_bytes);
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows

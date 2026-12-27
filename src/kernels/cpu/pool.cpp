@@ -1221,6 +1221,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r0 = row0 + l0, r1 = row0 + l1;
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
+                const int nff = (int) nfmt->n_ff;
+                const size_t hbytes = nfmt->h_bytes;
+                float* const fbase = sb.ff.data();
+                uint8_t* const hbase = sb.hq.data();
                 if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
                     // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
@@ -1232,10 +1236,10 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     q2_rows_any(mjobs_[e].blob + nfmt->up_off, nfmt->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
                     for (int t = 0; t < mjobs_[e].nt; ++t)
                         for (int r = r0; r < r1; ++r)
-                            sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                            fbase[(size_t) t * nff + r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
                 } else if (mode_ == 5) {
                     float* ff[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = fbase + (size_t) t * nff;
                     if (narithmetic_ == NativeArithmetic::WindowInvariant)
                         native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                     else
@@ -1248,7 +1252,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                                 mjobs_[e].nt, mjobs_[e].out, r0, r1);
                 } else {
                     const void* hq[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = hbase + (size_t) t * hbytes;
                     if (narithmetic_ == NativeArithmetic::WindowInvariant)
                         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
                     else
@@ -1266,7 +1270,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 if (mode_ == 3) {
                     float* ff[MAXT];
-                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+                    for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff.data() + (size_t) t * FF;
                     s2_expert_gu_rows_multi(mjobs_[e].blob, mjobs_[e].act, mjobs_[e].nt, ff, r0, r1);
                 } else {
                     const ActQ* a2[MAXT];
@@ -1298,7 +1302,7 @@ void ExpertPool::dep_task(int i) {
         const int r0 = (int) ((int64_t) h * p / dep_k_gu_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_gu_);
         SplitBufMulti& sb = split_multi_[(size_t) e];
         float* ff[MAXT];
-        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff.data() + (size_t) t * f.n_ff;
         native_gu_rows(f, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
@@ -1310,7 +1314,8 @@ void ExpertPool::dep_task(int i) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     int expect = 0;
     if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            native_quant_h(f, sb.ff.data() + (size_t) t * f.n_ff, sb.hq.data() + (size_t) t * f.h_bytes);
         d.quant.store(2, std::memory_order_release);
     } else {
         while (d.quant.load(std::memory_order_acquire) != 2) _mm_pause();
@@ -1318,7 +1323,7 @@ void ExpertPool::dep_task(int i) {
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
     const void* hq[MAXT];
-    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+    for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq.data() + (size_t) t * f.h_bytes;
     native_down_rows(f, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
 }
 
@@ -1362,6 +1367,14 @@ int ExpertPool::phase_tasks(int64_t rows) const {
     return tasks_ == 0 ? 3 * (n_ + (host_works_ ? 1 : 0)) : (int) (std::min)(rows, (int64_t) tasks_);
 }
 
+void ExpertPool::multi_ensure(size_t e, int nff, size_t h_bytes) {
+    SplitBufMulti& sb = split_multi_[e];
+    const size_t need_ff = (size_t) MAXT * (size_t) nff;
+    if (sb.ff.size() < need_ff) sb.ff.resize(need_ff);
+    const size_t need_hq = (size_t) MAXT * h_bytes;
+    if (sb.hq.size() < need_hq) sb.hq.resize(need_hq);
+}
+
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
@@ -1381,13 +1394,14 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
+    for (int e = 0; e < n; ++e) multi_ensure((size_t) e, FF, 0);   // the Q2_0 canonical path's FF-wide rows
     mrows_ = (int64_t) n * FF;
     mtasks_ = phase_tasks(mrows_);
     run_phase(3, mtasks_);
     const auto t1 = std::chrono::steady_clock::now();
     for (int e = 0; e < n; ++e)
         for (int t = 0; t < jobs[e].nt; ++t)
-            act_quant_q8_1(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+            act_quant_q8_1(split_multi_[(size_t) e].ff.data() + (size_t) t * FF, FF, split_multi_[(size_t) e].a2[t]);
     const auto t2 = std::chrono::steady_clock::now();
     mrows_ = (int64_t) n * H;
     mtasks_ = phase_tasks(mrows_);
@@ -1412,6 +1426,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         narithmetic_ = arithmetic;
         if (dep_on_ && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // STRATA_POOL_DEP=1: the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
+            for (int e = 0; e < nb; ++e) multi_ensure((size_t) e, (int) f.n_ff, f.h_bytes);
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
             dep_nb_ = nb;
             dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
@@ -1427,13 +1442,16 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
+        for (int e = 0; e < nb; ++e) multi_ensure((size_t) e, (int) f.n_ff, f.h_bytes);   // the layer's own widths (the QDH donor row's can be wider than the host's)
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_);
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+                if (q2_native_kernels(f.d_type))
+                    act_quant_any(split_multi_[(size_t) e].ff.data() + (size_t) t * f.n_ff, (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
+                else
+                    native_quant_h(f, split_multi_[(size_t) e].ff.data() + (size_t) t * f.n_ff, split_multi_[(size_t) e].hq.data() + (size_t) t * f.h_bytes);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

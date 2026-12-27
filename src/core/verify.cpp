@@ -2656,7 +2656,7 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         return;
     }
     if (blocked) {
-        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path (the loop adapter, latent experts or the remote expert "
+        std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path (the latent experts or the remote expert "
                              "option is on); the decode row is off\n");
         return;
     }
@@ -2666,16 +2666,28 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
         return;
     }
-    // the donor RAM tier: one per process, shared by the pool rows (budget: the largest pool_ram_mib of the spec)
+    // the donor RAM tier: one per process, shared by the pool rows (budget: the largest pool_ram_mib of the spec).  Baby step 27:
+    // a v2 router row above STRATA_QDH_ROW_POOL_ABOVE's candidates also becomes a pool-style row (its experts compute on the host
+    // from the tier), so the tier is created for any spec, with the v2 rows' default budget when none says pool.
     uint64_t tier_mib = 0;
     int n_pool = 0;
-    for (const auto& rs : rows)
+    for (const auto& rs : rows) {
         if (rs.pool) {
             tier_mib = std::max<uint64_t>(tier_mib, (uint64_t) rs.pool_ram_mib);
             ++n_pool;
         }
-    std::shared_ptr<strata::qdh::DonorTier> tier;
-    if (n_pool > 0) tier = std::make_shared<strata::qdh::DonorTier>(tier_mib << 20, (int) rows.size());
+    }
+    if (tier_mib == 0) {
+        // no pool row of the spec said its budget: the v2 pool-style rows' default.  Baby step 27: the loop rows share one tier
+        // (the whole resident sets of every looping layer), so the default is raised from 512 to 2048 MiB; STRATA_QDH_TIER_MIB
+        // overrides it.
+        tier_mib = 512;
+        if (const char* v = std::getenv("STRATA_QDH_TIER_MIB")) {
+            const long long m = std::atoll(v);
+            if (m > 0) tier_mib = (uint64_t) m;
+        }
+    }
+    std::shared_ptr<strata::qdh::DonorTier> tier = std::make_shared<strata::qdh::DonorTier>(tier_mib << 20, (int) rows.size());
     std::vector<std::unique_ptr<strata::qdh::DecodeRow>> ds;
     for (size_t ri = 0; ri < rows.size(); ++ri) {
         const auto& rs = rows[ri];
@@ -2687,17 +2699,36 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         ds.push_back(std::move(d));
     }
     for (const auto& d : ds) {
+        const char* lp = d->loop_pass() ? (d->replace() ? ", loop extra passes, REPLACE" : ", loop extra passes") : "";
         if (d->pool()) {
-            std::fprintf(stderr, "strata qdh: donor pool on layer %lld (donor layer %lld, weight %.3f, device memory %.1f MB, pinned host %.1f MB, "
+            std::fprintf(stderr, "strata qdh: donor pool on layer %lld (donor layer %lld, weight %.3f%s, device memory %.1f MB, pinned host %.1f MB, "
                                  "RAM tier %llu MiB)\n",
-                         (long long) d->host_layer(), (long long) d->donor_layer(), (double) d->spec_weight(),
+                         (long long) d->host_layer(), (long long) d->donor_layer(), (double) d->spec_weight(), lp,
                          (double) d->device_bytes() / 1048576.0, (double) d->host_bytes() / 1048576.0, (unsigned long long) tier_mib);
         } else {
-            std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f, %lld rows per window, device memory %.1f MB)\n",
-                         (long long) d->host_layer(), (double) d->spec_weight(), (long long) max_t, (double) d->device_bytes() / 1048576.0);
+            std::fprintf(stderr, "strata qdh: decode row on layer %lld (weight %.3f%s, %lld rows per window, device memory %.1f MB)\n",
+                         (long long) d->host_layer(), (double) d->spec_weight(), lp, (long long) max_t, (double) d->device_bytes() / 1048576.0);
         }
     }
     g_qdh_decs = std::move(ds);
+    // Baby step 17 (docs/PLAN-living-model.md): the donor's router state joins the capture as a second D stream.  When
+    // capture is on and a row runs the donor's router, the donor ring takes the donor's expert count and the host ring's
+    // sampling rule and tail, so the donor's D2 slots land on the same sampled decode rows as the host's D records.
+    if (strata::kernels::capture_router_env_on()) {
+        for (auto& d : g_qdh_decs) {
+            if (!d->router_mode()) continue;
+            std::string dmsg;
+            const int tail = strata::kernels::capture_router_tail();
+            if (strata::kernels::capture_router_donor_alloc((int) d->n_expert(), strata::capture::router_every_from_env(), tail, dmsg)) {
+                strata::kernels::capture_router_donor_set_host_layer((int) d->host_layer());   // baby step 22: the D2 meta carries it
+                std::fprintf(stderr, "strata qdh: the donor's router state joins the capture (D2 records: donor layer %lld, %lld experts, tail %d)\n",
+                             (long long) d->donor_layer(), (long long) d->n_expert(), tail);
+            } else {
+                std::fprintf(stderr, "strata qdh: the donor ring is off: %s\n", dmsg.c_str());
+            }
+            break;   // one donor ring per process: the first router-mode row's donor
+        }
+    }
 }
 // Between windows (before the window's graph is launched on `cs`): each row's dump poll, and the pool update (no-op for a v2 row).
 void qdh_between_windows() {
@@ -2705,13 +2736,16 @@ void qdh_between_windows() {
 }
 // Pool rows (v3): the device part before the host's expert compute, at the router stage of layer l (before the doorbell); and the host's
 // compute of the picks, after the layer's doorbell wait and before the pool call of the layer.  Unset or no pool row: nothing.
-void qdh_pre_stage(int64_t l, int64_t tb, int n, const float* x_tb, cudaStream_t cs) {
+void qdh_pre_stage(int64_t l, int64_t tb, int n, const float* x_tb, cudaStream_t cs, int pass, int64_t pos0, const float* host_w, int KH) {
     for (auto& d : g_qdh_decs)
-        if (d->pool() && d->host_layer() == l && n > 0) d->pre_launch(tb, n, x_tb, cs);
+        // Baby step 27: a loop row's device part runs with its pass (the post that fills the dump is skipped on pass 0, so the
+        // slot-taking pre must be too - otherwise pass 0 takes the slots and the dump stays zero).  pos0: the window's first
+        // position, for the supported map's donor-state gather.
+        if (d->pool() && d->host_layer() == l && n > 0 && !(d->loop_pass() && pass == 0)) d->pre_launch(tb, n, x_tb, pos0, cs, host_w, KH);
 }
-void qdh_host_hop(int64_t l, int64_t tb, int n) {
+void qdh_host_hop(int64_t l, int64_t tb, int n, int pass) {
     for (auto& d : g_qdh_decs)
-        if (d->pool() && d->host_layer() == l && n > 0) d->host_hop(tb, n);
+        if (d->pool() && d->host_layer() == l && n > 0 && !(d->loop_pass() && pass == 0)) d->host_hop(tb, n);
 }
 bool qdh_pool_rows_open() {
     for (auto& d : g_qdh_decs)
@@ -4419,7 +4453,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             // QDH pool rows (v3): the host computes the donor picks in every window, so the doorbell must ring: no zero-doorbell graph
-            qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || strata::kernels::loop_adapter().loaded());
+            qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_);
             all_ok = all_ok && !qdh_pool_rows_open();
             all_resident_ = all_ok;
         }
@@ -6332,7 +6366,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    mixed_ + (size_t) tb * N, (int) l, K, N, sp_.x, sp_.w, sp_.flag, cs);
         }
         if (!stage_mark(cs, kStRouter, err)) return false;
-        qdh_pre_stage(l, tb, n, mixed_ + (size_t) tb * N, cs);   // QDH pool rows: the donor's device part before the doorbell (no-op unless a pool row)
+        qdh_pre_stage(l, tb, n, mixed_ + (size_t) tb * N, cs, pass, last_pos0_, w_ + tb * K, (int) K);   // QDH pool rows: the donor's device part before the doorbell (no-op unless a pool row)
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -6773,6 +6807,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // bo_ += g[t] * (y - routed) on the device (rows with g == 0 untouched).  Unset: g_qdh_decs is empty and nothing here runs.
         for (auto& dp : g_qdh_decs) {   // (one row per host layer: at most one matches l)
             if (dp->host_layer() != l || n <= 0) continue;
+            // Baby step 27: a loop row runs only on the EXTRA passes of a looping window.  With STRATA_LOOP_SKIP=detector the plain window
+            // runs the plain graph (every step pass 0), so the row never runs there; the detector firing on the window runs the full loop
+            // graph, and the row runs on its passes > 0.  The normal pass stays pure host.
+            if (dp->loop_pass() && pass == 0) continue;
             strata::qdh::DecodeRow& qd = *dp;
             float* const rt = qd.routed_dev() + (size_t) tb * N;
             if (sg_gated_[grp]) {
@@ -6799,8 +6837,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             if (qd.pool())
                 qd.post_launch(tb, n, mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, cs);
-            else
+            else {
                 strata::kernels::qdh_row_apply(qd.args(mixed_ + (size_t) tb * N, bo_ + (size_t) tb * N, rt, tb, n), cs);
+                // Baby step 17: the donor's router state joins the capture beside the host's D samples.  The row's device
+                // logits (the donor router on the mapped input, this window's rows) get one donor slot per sampled row -
+                // the donor ring's own sampling rule (the host ring's every/tail, the same ordinal counter), so the D2
+                // records join the reply's D records on (reply, ord).  The maps into the host's expert space are baby
+                // step 18's; the record carries the donor's raw picks and logits.
+                if (cap_win && pass == 0 && qd.router_mode() && strata::kernels::capture_router_donor_active())
+                    strata::kernels::capture_router_donor_sample((int) qd.donor_layer(),
+                                                                 qd.logits_dev() + (size_t) tb * qd.n_expert(),
+                                                                 (int) n, (int) tb, (int) qd.n_expert(), cs);
+            }
         }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
@@ -8228,7 +8276,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     last_batch_ = false;
     rt_last_ok_ = false;   // --state-gate: set again once this window has synced (see below)
     // QDH phase 2, M5: the donor row's device state, allocated here (host code, before any window of this call is captured)
-    qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());
+    qdh_decode_start(g_->n_embd, g_->n_layers, max_t_, remote_opt_ != nullptr || latent_);
     qdh_between_windows();   // QDH M5: the dump slots taken by the last window (between windows: the last window has ended)
     stopp_prepare();   // STRATA_LOOP_STOPP: the stop ids into the mapped buffer (no-op when off)
     // a cyclic split: which hop of the itinerary this call runs (the caller enters at the first)
@@ -8348,6 +8396,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+        for (auto& d : g_qdh_decs) d->set_fired(loop_detector_mode() && seg_det_loop_, cs_);   // QDH share_conf: the detector's verdict
         la_learn_before_launch(T);   // STRATA_LA_LEARN: the last batch's weights are done before this window reads them
         // THE PER-WINDOW PASS CHOICE: when this window is a shadow or stops early (seg_plan_window) it launches as a chain (the first pass graph now,
         // the rest at each cut below, back to back: the plan is known).  A shadow window's probes (stop paths) already ran at the start of this run().
@@ -8546,7 +8595,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (lp_host_k) sink_.cpu_jobs = 0;
         // E14: the visit whose D rows a latent CPU share waits for (the same index the D stage's doorbell counts; the pool runs on this thread)
         strata::core::latent_visit_current() = (int64_t) (k / G);
-        qdh_host_hop(l, tb, n);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
+        qdh_host_hop(l, tb, n, (int) run_plan[(size_t) (k / G)].pass);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
@@ -11035,7 +11084,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
-    qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_ || loop_adapter().loaded());   // QDH M5 (host, before capture)
+    qdh_decode_start(g.n_embd, g.n_layers, max_t_, remote_opt_ != nullptr || latent_);   // QDH M5 (host, before capture)
     qdh_between_windows();   // QDH M5: the dump slots taken by the last window
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
@@ -11683,7 +11732,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (aw_M_ > 0) attnw_dispatch(l, tb, n);   // STRATA_ATTNW_DECODE: this layer's rows' window (off: nothing)
         strata::core::expert_dispatch_set_counting(loop_counts_step(sched_[(size_t) (fl_k_ / G)].pass));
         strata::core::latent_visit_current() = (int64_t) (fl_k_ / G);   // E14: the plan step whose D rows the latent share waits for
-        qdh_host_hop(l, tb, n);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
+        qdh_host_hop(l, tb, n, (int) sched_[(size_t) (fl_k_ / G)].pass);   // QDH pool rows: the donor picks' host compute, before the doorbell is released (no-op unless a pool row)
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
                  h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);

@@ -63,6 +63,9 @@ public:
     bool pool() const { return pool_; }
     int64_t host_layer() const { return host_layer_; }
     int64_t donor_layer() const { return donor_layer_; }
+    /// baby step 27: the row is a loop row (runs only on the extra passes of a looping window) and/or in replace mode
+    bool loop_pass() const { return loop_pass_; }
+    bool replace() const { return replace_; }
     int64_t n_embd() const { return H_; }
     float spec_weight() const { return weight_; }
     /// The device bytes this row holds (VRAM).
@@ -73,6 +76,12 @@ public:
     /// Device scratch: routed rows [max_t][n_embd], the zero shared row [max_t][n_embd], the per-row weights g [max_t].
     float* routed_dev() const { return routed_; }
     float* zero_dev() const { return zero_; }   // read only; the combine wrappers take the shared rows as float*
+    /// The donor stream (baby step 17): router mode's own state, for the capture's donor ring.  router_mode(): the row runs
+    /// the donor's router; n_expert(): the donor's expert count (the logits buffer's width); logits_dev(): the device logits
+    /// the row's last window wrote (max_t x n_expert fp32; null when not router mode - the buffer is then one column wide).
+    bool router_mode() const { return router_; }
+    int64_t n_expert() const { return NE_; }
+    float* logits_dev() const { return router_ ? logits_ : nullptr; }
     const float* g_dev() const { return g_; }
 
     /// Launch arguments for window rows [tb, tb + n): x = the layer's MoE input rows, bo = the combined rows, routed = the routed rows
@@ -83,7 +92,10 @@ public:
     bool set_weights(const std::vector<float>& g, std::string& err);
 
     /// Pool rows, captured (see the header): the device part before the host compute, for window rows [tb, tb + n).  `x_tb` = mixed_ + tb * H.
-    void pre_launch(int64_t tb, int n, const float* x_tb, void* stream);
+    /// `pos0` = the window's first position in the segment (baby step 27: the supported map's donor state is gathered at pos0 + tb + t).
+    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w = nullptr, int KH = 0);
+    /// share_conf: the detector's verdict for the next window (queued on `stream` before the window's graph).
+    void set_fired(bool fired, void* stream);
     /// Pool rows, captured: the device part after the host compute (after the combine that forms bo_tb).
     void post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream);
     /// Pool rows, host (not captured): the host compute of the picks of window rows [tb, tb + n), after pre_launch's copies have landed
@@ -116,6 +128,17 @@ private:
     DemandGate demand_gate_;                     ///< its state machine (demand_gate.hpp); the state is mirrored in g
     int64_t host_layer_ = -1, donor_layer_ = -1, H_ = 0, Q_ = 0, F_ = 0, NE_ = 0, K_ = 0, C_ = 0, max_t_ = 0, rmax_ = 0;
     float weight_ = 0.0f;
+    bool loop_pass_ = false, replace_ = false;   ///< baby step 27: the row's spec keys loop_pass / replace
+    // baby step 27's supported map: the donor's own state at the current token (donor_state_dir), gathered and projected on the host
+    int pca_d_ = 0;                        ///< the donor state's PCA width (0: no supported map, the plain fwd map)
+    int64_t donor_n_embd_ = 0;             ///< the donor state's width (the bwd map's output)
+    float* pca_mu_ = nullptr;              ///< [donor_n_embd] host: the donor state's PCA centre
+    float* pca_V_ = nullptr;               ///< [donor_n_embd][pca_d] host: the PCA basis
+    std::vector<float> pca_mu_v_, pca_V_v_;   ///< their storage (pca_mu_/pca_V_ point into these)
+    float* hdpc_ = nullptr;                ///< pinned [max_t][pca_d]: the projected donor states
+    float* dpc_ = nullptr;                 ///< device [max_t][pca_d]
+    std::vector<uint8_t> state_map_;       ///< the partner layer's donor states, mapped [n_tokens][donor_n_embd] float32
+    std::vector<int32_t> donor_idx_;       ///< [n_host] the donor token index of each host position (-1: none)
     size_t device_bytes_ = 0, host_bytes_ = 0;
     int renorm_ = 0;
     float min_prob_ = 0.0f;
@@ -140,6 +163,15 @@ private:
     std::string dump_path_;
     uint32_t dump_written_ = 0;           ///< rows written to the dump file so far
     bool dump_failed_ = false;            ///< a write failed: reported once, not retried every window
+    bool share_conf_ = false;
+    float* share_ = nullptr;
+    float* usual_ = nullptr;
+    int32_t* nbuf_ = nullptr;
+    uint32_t* trace_ = nullptr;
+    int32_t* force_ = nullptr;
+    uint32_t tlast_[16] = {0};
+    uint32_t llast_[16] = {0};   ///< the trace at the last live line
+    double live_at_ = 0.0;        ///< seconds (steady clock) of the last live line
     uint32_t last_[8] = {0, 0, 0, 0, 0, 0, 0, 0};     ///< the counters at the last report()
     // pool (host): the pinned buffers, the tier and the row's source, the host counters
     std::shared_ptr<DonorTier> tier_;
