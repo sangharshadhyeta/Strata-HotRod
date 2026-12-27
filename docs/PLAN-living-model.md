@@ -915,7 +915,10 @@ the host has failed. Form 2 (the donor reading the text itself, step 27b's rewor
 - **Baby step 34 — the return maps refit to the host's routed expert output, all engaged layers.** Builds: return maps
   for host layers 12-27 translated into the host's EXPERT OUTPUT, not its router input (the earlier ones translated
   into the router input, R2 -18/-28, and did not measure the donor's contribution; Claude refit 14 (.432) and 18
-  (.245) for the share rule — all 16 engaged layers need them for the single pass). Tested how: held-out R2 against
+  (.245) for the share rule — all 16 engaged layers need them for the single pass. Claude's refit script is
+  /root/.claude/jobs/743230e4/tmp/engram/single/retmap.py (maps beside it; the conf-share tree is
+  /home/Projects/hotrod/Strata-share, branch conf-share on GitHub); the other layers were not measured but used the
+  same old router-input method). Tested how: held-out R2 against
   the expert output per layer; the row_ref check on a translated output. Passes when: 16 return maps fitted to the
   expert output with R2 reported, and row_ref verifies a translated output end to end.
 - **Baby step 35 — the ONE COMBINED check, all pieces together.** (The plan's change 4: before any more steering
