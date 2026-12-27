@@ -342,6 +342,9 @@ class StepMode:
         cfg = StepConfig(seq_cfg)
         self.cfg, self.th = cfg, self._thresholds(cfg)
 
+    # whether the host engine runs Loop Detection (server.py sets it from the run config): then the window is redone first
+    redo_first = staticmethod(lambda: False)
+
     def __init__(self, cfg: StepConfig, host, th: dict):
         self.cfg, self.host = cfg, host
         # the fast repeat path's own level and run length for this server: a much higher share than the reference streams' highest value and
@@ -766,7 +769,7 @@ class StepMode:
         req = self._clean_history(req, rec)
         t_start = time.perf_counter()
         rec["mem"]["start_gpu_mib"] = gpu_used_mib()
-        trig = SG.StateTrigger() if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+        trig = SG.StateTrigger(self.redo_first()) if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
         parts, finish, fired = [], None, None
         THINK = ("reasoning_content", "reasoning")
         p1 = rec["host_part1"]
@@ -957,7 +960,7 @@ class StepMode:
             tool_called2 = False
             # the continuation is watched by its own trigger: a model that goes round in circles again after the hand-back hands over again
             # (at most step.max_handoffs hand-offs in one reply), from the text so far
-            trig2 = SG.StateTrigger() if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
+            trig2 = SG.StateTrigger(self.redo_first()) if SG.enabled() else ST.Trigger(self.th, emb=lambda texts: ST.embed(texts, cfg.nomic_url))
             again = False
             gen2 = self._host_stream(self._host_body(req, prefix2, inside_think))
             answer_started = False

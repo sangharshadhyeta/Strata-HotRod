@@ -9148,6 +9148,8 @@ def main() -> int:
                                                  unload_fn=svc.unload, load_fn=svc.load)
             if isinstance(cfg["sequential"], dict) and cfg["sequential"].get("mode") == "step":   # serve/step_mode.py
                 svc.sequential = step_mode.from_config(cfg["sequential"], host_side)
+                svc.sequential.redo_first = lambda: str(((runconfig.load(svc.config_path).get("env") or {}) if svc.config_path else {})
+                                                        .get("STRATA_LOOP_SKIP", os.environ.get("STRATA_LOOP_SKIP", ""))) == "detector"
                 svc.sequential.settings_fn = svc.donor_saved_settings       # the DeepSeek settings, read at each donor start
                 svc.sequential.host_context_fn = lambda: host_max_context(cfg)   # the donor starts with the host's context length
             else:
