@@ -1202,8 +1202,59 @@ class StrataEngine:
             hot_list.save_at_unload(self.spawn[1], self.spawn[3])
         except OSError as e:                        # the hot list is an aid: a failed write never blocks the unload
             print(f"[strata] reload hot list not written: {e}", flush=True)
+        self._keep_sessions()
         self.close()
         self.unloaded = True
+
+    def _keep_sessions(self) -> None:
+        """--batch: the prompt cache on disk is off with parallel requests, so an unload (a duo hand-off) dropped every
+        conversation and the next request read all of it again.  Here the main session and each slot's are saved; the next
+        start restores them (_restore_sessions).  A refusal (nothing held) or a failure only means that one is read again."""
+        self.kept = []
+        folder = getattr(self, "kept_dir", None)
+        if not folder or not self.batch or not self.alive() or any(self.slot_busy):
+            return
+        if not self.ctl.acquire(timeout=10):
+            print("[strata] conversations not kept over the unload: the engine's control lines are busy", flush=True)
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            for slot in (None, *range(self.batch)):
+                held = None if slot is None else list(self.slot_held[slot])
+                if held is not None and not held:
+                    continue
+                path = os.path.join(folder, "unload.bin" if slot is None else f"unload.bin.slot{slot}")
+                name = "the main session" if slot is None else f"slot {slot}"
+                try:
+                    got = self.session_file("save", path)
+                except SessionRefused as e:
+                    print(f"[strata] not kept over the unload ({name}): {e}", flush=True)
+                    continue
+                self.kept.append((path, slot, held))
+                print(f"[strata] kept {name}: {got['tokens']} tokens, {got['ms']:.0f} ms", flush=True)
+        except (OSError, EngineDied) as e:
+            print(f"[strata] conversations not kept over the unload: {e}", flush=True)
+        finally:
+            self.ctl.release()
+
+    def _restore_sessions(self) -> None:
+        """The other half of _keep_sessions, on a freshly started engine; the files are removed afterwards."""
+        kept, self.kept = getattr(self, "kept", []), []
+        for path, slot, held in kept:
+            name = "the main session" if slot is None else f"slot {slot}"
+            try:
+                if self.alive():
+                    got = self.session_file("restore", path)
+                    if slot is not None:
+                        self.slot_held[slot] = held
+                    print(f"[strata] restored {name}: {got['tokens']} tokens, {got['ms']:.0f} ms", flush=True)
+            except (SessionRefused, EngineDied, OSError) as e:
+                print(f"[strata] not restored after the unload ({name}): {e}", flush=True)
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
@@ -1257,6 +1308,7 @@ class StrataEngine:
                 with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
                     self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
         self.info = {**info, **self.info}
+        self._restore_sessions()
 
     def _parse_done(self, line):
         f = line.split()
@@ -9221,6 +9273,7 @@ def main() -> int:
                                      max_age_s=float(48 if max_age_h is None else max_age_h) * 3600)
         except (ValueError, OSError) as e:
             raise SystemExit(f"[strata] prompt cache: {e}")
+        svc.engine.kept_dir = os.path.join(str(svc.pcache.dir), "unload")   # parallel mode: its sessions over an unload
         print(f"[strata] prompt cache on: {svc.pcache.dir} ({len(svc.pcache.entries)} entries kept from earlier)", flush=True)
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
