@@ -1,0 +1,239 @@
+# Portable CUDA engine packages. No GPU or model is required for compilation.
+# The NVIDIA display/compute driver is deliberately NOT redistributed.
+name: Portable CUDA builds
+
+on:
+  push:
+    branches: [main, 'ci/portable-cuda-builds']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-cuda-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: '13.0.2'
+  CUDA_ARCHS: '75-real;80-real;86-real;89-real;120-real;120-virtual'
+  CMAKE_BUILD_PARALLEL_LEVEL: '3'
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} x64 / CUDA 13
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows
+          - os: ubuntu-24.04
+            platform: linux
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: python -m pip install "cmake>=3.24,<4" ninja
+      - name: Install CUDA on Windows
+        if: runner.os == 'Windows'
+        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc","crt","nvvm","nvptxcompiler","cudart","cublas","cublas_dev","thrust"]'
+          use-github-cache: false
+          use-local-cache: false
+      - name: Install CUDA on Linux
+        if: runner.os == 'Linux'
+        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["compiler","cudart-dev","driver-dev"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
+          use-github-cache: false
+          use-local-cache: false
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+          toolset: '14.44'
+      - name: Resolve pinned llama.cpp (including upstream tokenizer patch)
+        run: python -c "import setup; print(setup.get_llama_cpp())"
+      - name: Configure and compile engine
+        shell: bash
+        run: |
+          set -euxo pipefail
+          nvcc --version
+          cmake --version
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF \
+            -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_TESTS=OFF \
+            -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON \
+            -DSTRATA_GGML_DIR=third_party/llama.cpp \
+            "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHS" \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            '-DCMAKE_INSTALL_RPATH=$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+          cmake --build build-release --target strata strata_kq strata-gguf strata-dequant strata-plan
+      - name: Compile portable CPU vision helper
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S tools/vision -B build-vision -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON \
+            -DSTRATA_VISION_CUDA=OFF
+          cmake --build build-vision --target strata-vision
+      - name: Package engine and redistributable runtime
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, stat, urllib.request, zipfile
+          from pathlib import Path
+
+          windows = os.name == 'nt'
+          platform = 'windows' if windows else 'linux'
+          out = Path('package'); out.mkdir()
+          dist = Path('dist'); dist.mkdir()
+          ext = '.exe' if windows else ''
+          for name in ('strata', 'strata-gguf', 'strata-dequant', 'strata-plan'):
+              shutil.copy2(Path('build-release') / (name + ext), out)
+          shutil.copy2(Path('build-vision/bin') / ('strata-vision' + ext), out)
+          kq = 'strata_kq.dll' if windows else 'libstrata_kq.so'
+          shutil.copy2(Path('build-release') / kq, out)
+
+          # Copy only the CUDA redistributables that the engine needs, not the
+          # GPU driver, developer tools, headers, import libs or stub libraries.
+          toolkit = Path(os.environ['CUDA_PATH'])
+          if windows:
+              patterns = ('cudart64_*.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
+              dirs = [toolkit / 'bin', toolkit / 'bin/x64', toolkit / 'bin/x86_64']
+          else:
+              patterns = ('libcudart.so.13', 'libcublas.so.13', 'libcublasLt.so.13')
+              dirs = [toolkit / 'lib64', toolkit / 'targets/x86_64-linux/lib',
+                      Path('/usr/lib/x86_64-linux-gnu')]
+          for pattern in patterns:
+              matches = sorted({p for d in dirs for p in d.glob(pattern) if p.is_file()})
+              if not matches:
+                  raise RuntimeError(f'Missing CUDA runtime component: {pattern}')
+              for p in matches:
+                  shutil.copy2(p, out / p.name, follow_symlinks=True)
+
+          shutil.copy2('LICENSE', out / 'LICENSE-Strata.txt')
+          shutil.copy2('third_party/llama.cpp/LICENSE', out / 'LICENSE-llama.cpp.txt')
+          eula = next((p for p in (toolkit / 'EULA.txt', toolkit / 'doc/EULA.txt',
+                                   toolkit / 'doc/pdf/EULA.pdf') if p.is_file()), None)
+          if eula:
+              shutil.copy2(eula, out / ('LICENSE-NVIDIA' + eula.suffix))
+          else:
+              urllib.request.urlretrieve(
+                  'https://docs.nvidia.com/cuda/archive/13.0.2/eula/index.html',
+                  out / 'LICENSE-NVIDIA.html')
+
+          version = re.search(r'project\(strata VERSION ([\d.]+)', Path('CMakeLists.txt').read_text(encoding='utf-8')).group(1)
+          archs = sorted({int(x.split('-')[0]) for x in os.environ['CUDA_ARCHS'].split(';')})
+          metadata = dict(version=version, source='prebuilt', backend='cuda',
+                          archs=archs, ptx=True, portable=True, cuda=os.environ['CUDA_VERSION'],
+                          commit=os.environ['GITHUB_SHA'], vision='cpu')
+          (out / 'BUILD.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+          (out / 'README.txt').write_text(
+              'Strata-HotRod portable CUDA engine\n'
+              'Requires a compatible NVIDIA driver and AVX2 x64 CPU.\n'
+              'The CUDA Toolkit and a compiler are not needed on the target machine.\n'
+              'Linux: built on Ubuntu 24.04; requires compatible glibc/libstdc++.\n'
+              'Extract all files together. Keep CUDA libraries and strata_kq beside strata.\n'
+              'Use matching source checkout for setup.py, Python server and models.\n'
+              'Try setup.py --prebuilt <directory containing this ZIP> --no-start.\n'
+              'Vision helper uses CPU. GPU inference needs a real NVIDIA GPU test.\n',
+              encoding='utf-8')
+          archive = dist / f'strata-{platform}-x64.zip'
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+              for p in sorted(out.iterdir()):
+                  z.write(p, p.name)
+          with zipfile.ZipFile(archive) as z:
+              if z.testzip() is not None:
+                  raise RuntimeError('Invalid ZIP')
+          with archive.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          (dist / (archive.name + '.sha256')).write_text(f'{digest}  {archive.name}\n', encoding='ascii')
+          PY
+      - name: Inspect Windows binary dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem package -File | Where-Object { $_.Extension -in '.exe','.dll' }) {
+            $deps = & dumpbin /dependents $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $file" }
+            $deps | Out-Host
+            foreach ($line in $deps) {
+              if ($line -match '^\s*((?:cudart|cublas|nvrtc|nvJitLink)[\w.]+\.dll)\s*$') {
+                if (-not (Test-Path (Join-Path package $Matches[1]))) {
+                  throw "Unbundled CUDA dependency: $($Matches[1])"
+                }
+              }
+            }
+          }
+      - name: Inspect Linux binary dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$PWD/package"
+          for file in package/strata package/strata-vision package/libstrata_kq.so; do
+            deps="$(ldd "$file")"
+            printf '%s\n' "$deps"
+            # libcuda.so.1 is provided by the user's NVIDIA driver, not the package.
+            if printf '%s\n' "$deps" | grep 'not found' | grep -v 'libcuda.so.1'; then
+              echo "Missing non-driver dependency" >&2
+              exit 1
+            fi
+          done
+      - name: Upload downloadable ZIP and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-${{ matrix.platform }}-x64-cuda13
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  # Only an explicit version tag publishes packages. Test branches and main
+  # pushes produce Actions artifacts, never a public release automatically.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: strata-*-x64-cuda13
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd dist
+          sha256sum -c strata-windows-x64.zip.sha256
+          sha256sum -c strata-linux-x64.zip.sha256
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.zip *.sha256
+          else
+            gh release create "$TAG" *.zip *.sha256 --verify-tag --generate-notes --prerelease
+          fi
