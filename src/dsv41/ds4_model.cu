@@ -16991,7 +16991,8 @@ struct Model::Impl {
             c.n_file = 0;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
             c.fl_layers.clear();
-            for (int il = 0; il < g.nl; ++il)   // (a group's layers: on each member)
+            const int fl_stop = donor_stop_layer();
+            for (int il = 0; il < fl_stop; ++il)   // (a group's layers: on each member; STRATA_DONOR_STOP_LAYER: the stopped layers are not in the flow at all)
                 for (int m = 0; m < L[(size_t) il].nm; ++m)
                     if (member(L[(size_t) il], m).dev == di) c.fl_layers.push_back(il);
             c.fl_T = run.T;
@@ -17015,7 +17016,7 @@ struct Model::Impl {
             if (c.lm) return run_dev_layers(di, run, err);
         }
         for (int k = 0; k < nk && !c.flow; ++k)
-            for (int il = 0; il < g.nl; ++il) {
+            for (int il = 0; il < donor_stop_layer(); ++il) {
                 if (!run.runs(k, il) || run.kv_only(k, il)) continue;   // (a long prompt's skip: no experts there)
                 const Layer& L0 = L[(size_t) il];
                 bool here = false;
@@ -17073,7 +17074,8 @@ struct Model::Impl {
             wp.snap_t = run.snap_pos >= p0 && run.snap_pos < p0 + T ? (int) (run.snap_pos - p0) : -1;
             bool started = false;
             std::vector<char> got(srcs.size(), 0);
-            for (int il = 0; il < g.nl && run.runs(k, il); ++il) {
+            const int il_stop = donor_stop_layer();
+            for (int il = 0; il < il_stop && run.runs(k, il); ++il) {
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
                 Layer& L0 = L[(size_t) il];
                 int mi = -1;
@@ -17931,7 +17933,9 @@ struct Model::Impl {
                 }
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
-            if (wp.async) {
+            // (STRATA_DONOR_STOP_LAYER: the layers the forward stops at never post their seq, so the CPU lane's in-order
+            // wait would hang on them; they get no seq at all)
+            if (wp.async && il < donor_stop_layer()) {
                 wp.seq[il] = ++seq_issued;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
@@ -18149,6 +18153,19 @@ struct Model::Impl {
         for (size_t i = 0; i < n; ++i) { const float v = hp[i]; if (!(v == v)) ++nf; else if (std::fabs(v) > mx) mx = std::fabs(v); }
         std::fprintf(stderr, "DBG hmax %s T=%d max=%.4g nonfinite=%zu h0=%g\n", tag, T, mx, nf, hp[0]);
     }
+    // STRATA_DONOR_STOP_LAYER=L (baby step 25's timing test): the forward runs layers 0..L-1 and returns the state at
+    // layer L (no head, no sampling).  0/unset: all layers, as before.  The head's cost is the same in both configs, so
+    // the difference in the measured seconds is the layers' alone.
+    int donor_stop_layer() const {
+        static int n = -1;
+        if (n < 0) {
+            const char* v = std::getenv("STRATA_DONOR_STOP_LAYER");
+            const int k = v ? std::atoi(v) : 0;
+            n = k > 0 ? std::min(k, g.nl) : g.nl;
+        }
+        return n;
+    }
+
     bool forward_serial(int64_t p0, int T, std::string& err) {
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
@@ -18170,7 +18187,8 @@ struct Model::Impl {
         }
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
-        for (int il = 0; il < g.nl; ++il) {
+        const int il_stop = donor_stop_layer();
+        for (int il = 0; il < il_stop; ++il) {
             Layer& l = L[(size_t) il];
             if (l.dev != cur) {
                 Dev& a = devs[(size_t) cur];
@@ -18207,6 +18225,7 @@ struct Model::Impl {
             }
         }
         if (dump_h != nullptr) std::fwrite(dump.data(), 4, dump.size(), dump_h);
+        // (the stopped config keeps the head: it runs on the state at layer il_stop, so both configs pay the same head cost)
         if (cur != head_dev) {
             err = "the head is not on the last layer's GPU";
             return false;
@@ -18257,7 +18276,8 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc;
         bool started = false;
         std::vector<char> got(srcs.size(), 0);
-        for (int il = 0; il < g.nl; ++il) {
+        const int il_stop = donor_stop_layer();
+        for (int il = 0; il < il_stop; ++il) {
             Layer& L0 = L[(size_t) il];
             int mi = -1;
             for (int m = 0; m < L0.nm; ++m)
