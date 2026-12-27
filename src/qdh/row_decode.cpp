@@ -9,10 +9,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -117,7 +119,20 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     auto rowp = std::make_shared<QdhRow>();
     if (!rowp->open(s, host_n_embd, err)) return false;
     QdhRow& row = *rowp;
-    const bool pool = s.pool;
+    // v2 router rows with many candidates (the full donor, baby step 23/30) are built pool-style.  The bulk upload does not fit:
+    // 384 candidates dequantise to ~54 GiB of host floats and upload ~27 GiB of fp16 to the device.  The router stays on the
+    // device (picks, weights and the donor ring's sampling are unchanged) and the picked experts compute on the host through the
+    // ExpertPool, off a RAM tier of the candidates' raw blobs (384 x 7.4 MiB = 2.8 GiB).  A spec's own pool row is unchanged, and
+    // a v2 row with at most the threshold keeps the bulk upload exactly as before.  The threshold is the candidate count the bulk
+    // path was measured with (64 candidates = ~3 GiB of fp16 device tensors, inside this card's 11.6 GiB); STRATA_QDH_ROW_POOL_ABOVE
+    // overrides it (a row above the threshold that still bulk-uploads simply needs the VRAM).
+    const int64_t c_v2 = s.pool ? 0 : (int64_t) row.candidates().size();
+    int64_t pool_above = 64;
+    if (const char* v = std::getenv("STRATA_QDH_ROW_POOL_ABOVE")) {
+        const long long n = std::atoll(v);
+        if (n > 0) pool_above = n;
+    }
+    const bool pool = s.pool || (row.router_mode() && c_v2 > pool_above);
     const int64_t H = row.host_n_embd(), Q = row.donor_n_embd(), F = row.donor_n_ff(), NE = row.donor_n_expert();
     router_ = row.router_mode();
     pool_ = pool;
@@ -144,8 +159,23 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     auto count = [&](size_t n, size_t elt) { bytes += n * elt; };
     if (pool) {
         src_ = rowp;
-        tier_ = tier;
-        tier_row_ = tier_row;
+        if (tier) {
+            tier_ = tier;
+            tier_row_ = tier_row;
+        } else {
+            // a pool-style v2 row keeps its own tier, budgeted for all of its candidates (the full donor fits: 2.8 GiB)
+            const uint64_t blob = row.native_format().bytes;
+            tier_ = std::make_shared<DonorTier>((uint64_t) c_v2 * blob + (64ull << 20), 1);
+            tier_row_ = 0;
+            // preload the candidates, so the first window has no misses and the row's y is exact from the first row
+            for (int64_t e : row.candidates()) tier_->request(0, e, src_);
+            int spins = 0;
+            for (; spins < 600 && (int64_t) tier_->resident_count() < c_v2; ++spins)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if ((int64_t) tier_->resident_count() < c_v2)
+                std::fprintf(stderr, "strata qdh: the donor tier preloaded %lld of %lld candidates in 60 s; the rest load on first use (a miss contributes nothing to that window's y)\n",
+                             (long long) tier_->resident_count(), (long long) c_v2);
+        }
     }
     const size_t T = (size_t) max_t;
 

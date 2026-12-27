@@ -205,9 +205,10 @@ def cmd_rows(args):
             c6 = w6 / np.maximum(S6, 2.0 ** -14)
             DTOP[s0 + s:s0 + e] = top6
             DPROB[s0 + s:s0 + e] = c6
-            # y_hat: the renormalised top-6 mixture over the donor's own picks (all 384 resident in the value spec).
+            # y_hat: the renormalised top-6 mixture over the donor's own picks (all 384 resident in the value spec),
+            # mixed in the donor's space (the bwd map is affine, so mixing then mapping equals mapping then mixing).
             # Each block dequantises every expert it picks once (the cache is per block: its arrays are the block's rows).
-            yhat = np.zeros((e - s, H_HOST), np.float32)
+            yhat = np.zeros((e - s, Q), np.float32)
             for uid in np.unique(top6):
                 rows = np.column_stack(np.where(top6 == uid))
                 rws, cols = rows[:, 0], rows[:, 1]
@@ -287,6 +288,16 @@ def cmd_check39(args):
 
 
 # ------------------------------------------------------------------------------------------------ specs
+def pool_ram_mib():
+    """RAM that holds every expert of the donor layer: 384 x the layer's expert blob size in the pack (MiB, rounded up)."""
+    with open(os.path.join(DONOR_PACK, "native_experts.txt")) as f:
+        for line in f:
+            t = line.split()
+            if t and t[0] == str(DONOR_LAYER):
+                return (384 * int(t[4]) >> 20) + 1
+    raise SystemExit("no layer %d in the donor pack" % DONOR_LAYER)
+
+
 def cmd_specs(args):
     meta, z = load_rows(args.rows, keys=("dtop",))
     dtop = np.asarray(z["dtop"])
@@ -307,9 +318,10 @@ def cmd_specs(args):
             f.write("\n".join(["# (baby step 23) the value test's row"] + lines + head) + "\n")
         print("wrote %s" % p)
     for w, tag in ((0.05, "w005"), (0.10, "w010")):
-        # all 384 resident: the candidate list is every expert, so the row's y is the donor's own top-6 mixture
-        write("spec_val_%s.spec" % tag, ["donor_top_n %d" % N_TOP,
-              "donor_experts %s" % " ".join(map(str, range(384))), "donor_renorm 1", "weight %g" % w])
+        # any of the 384 may be picked, so the row is a pool row (experts in RAM, computed by the CPU pool): the same top-6,
+        # renormalised. 384 candidates on the card would need ~18 GB of VRAM and ~36 GB of RAM to build.
+        write("spec_val_%s.spec" % tag, ["pick router", "topk %d" % N_TOP, "scale renorm",
+              "pool_ram_mib %d" % pool_ram_mib(), "weight %g" % w])
     for e in meta["residents"]:
         write("spec_fix_e%d.spec" % e, ["donor_expert %d" % e, "weight %g" % W_FD])
     write("spec_zero.spec", ["donor_top_n %d" % N_TOP, "donor_experts %s" % " ".join(map(str, disjoint)),
@@ -351,12 +363,32 @@ def cmd_fd(args):
     import torch
     head = sa.GgufHead(HEAD_GGUF, hc_bf16=True)
     wts = head.tensors(torch.float32)
+    # the losses of every run, cached next to the result file (Claude's note d): a failure after them must not cost the 20 minutes.
+    # The cache records the runs it was made from and is only reused when they match.
+    cache = os.path.splitext(args.out)[0] + "_losses.npz"
     L = {}
-    for name, trace in runs.items():
-        if name not in need:
-            continue
-        print("losses of run %s (%s)..." % (name, trace), flush=True)
-        L[name] = run_losses(trace, head, wts, args.threads)
+    if os.path.exists(cache):
+        zc = np.load(cache, allow_pickle=True)
+        have = dict(zc["runs"].tolist())
+        want = {name: runs[name] for name in need if name in runs}
+        if have != want:
+            print("loss cache %s is from different runs (%s vs %s), recomputing" % (cache, have, want), flush=True)
+        else:
+            keys0 = list(zip(zc["req"].tolist(), zc["pos"].tolist()))
+            L = {name: {k: (float(zc[name][i]), 0) for i, k in enumerate(keys0)} for name in zc.files
+                 if name not in ("keys", "req", "pos", "runs")}
+            print("losses loaded from %s" % cache, flush=True)
+    if not L:
+        for name, trace in runs.items():
+            if name not in need:
+                continue
+            print("losses of run %s (%s)..." % (name, trace), flush=True)
+            L[name] = run_losses(trace, head, wts, args.threads)
+        keys0 = sorted(L["R0"].keys())
+        np.savez(cache, req=np.array([k[0] for k in keys0]), pos=np.array([k[1] for k in keys0]),
+                 runs=np.array(sorted(((name, runs[name]) for name in need if name in runs), key=lambda p: p[0])),
+                 **{name: np.array([L[name][k][0] if L[name][k][0] is not None else np.nan for k in keys0]) for name in L})
+        print("losses cached to %s" % cache, flush=True)
     # the row set: R0's rows, in trace order (request, pos); every run must have the same rows
     keys = sorted(L["R0"].keys(), key=lambda kp: (kp[0], kp[1]))
     idx = {k: i for i, k in enumerate(keys)}
@@ -383,7 +415,7 @@ def cmd_fd(args):
     # g_bo's measured inner products: g_bo . y_E = A_E - A_Z (A_E = g_bo.(y_E - routed), A_Z = -g_bo . routed),
     # g_bo . routed = -A_Z.  The basis: the eight mapped resident outputs and the routed output.
     B = np.concatenate([yE, routed[:, None, :]], axis=1)              # [n, 9, H]
-    m = np.concatenate([A["RE%d" % e] - A_Z for e in meta["residents"]] + [[-A_Z]], axis=1)   # [n, 9]
+    m = np.stack([A["RE%d" % e] - A_Z for e in meta["residents"]] + [-A_Z], axis=1)   # [n, 9]
 
     def gbo_v(v, beta=None):
         """g_bo . v per row, through the 9-dim reconstruction (beta solved per row from the measured inner products)."""
@@ -513,21 +545,26 @@ def cmd_labels(args):
     # match each row's host top-8 (the D record's first 8 ids) to a stream position
     rows = []
     unmatched = 0
+    multiple = 0
     for r in d2s:
         rep, ordn = int(r["reply"]), int(r["ord"])
         d8 = drec.get((rep, ordn))
         if d8 is None:
             unmatched += 1
             continue
-        found = None
+        # a row joins only if its expert set fits exactly one position over all streams: at layer 0 the same token tends to
+        # pick the same experts, so a first-match join would give rows another position's loss
+        cand = []
         for req, st in streams.items():
             sid = st["sids"]
             hit = np.flatnonzero(np.all(sid[:, :8] == d8[:8], axis=1))
             if not len(hit):   # the set match: the D record's first 8 need not be in rank order
                 hit = np.flatnonzero(np.array([set(sid[i, :8].tolist()) == set(d8[:8].tolist()) for i in range(len(sid))]))
-            if len(hit):
-                found = (req, int(hit[0]), len(hit))
-                break
+            cand += [(req, int(i)) for i in hit]
+        if len(cand) > 1:
+            multiple += 1
+            continue
+        found = (cand[0][0], cand[0][1], 1) if cand else None
         if found is None:
             unmatched += 1
             continue
@@ -542,6 +579,7 @@ def cmd_labels(args):
                          tok=int(streams[req]["stream"][pos + 1]), ambiguous=nhit > 1))
     print("joined %d of %d rows (%d unmatched, %d ambiguous)" % (len(rows), len(d2s), unmatched,
           sum(r["ambiguous"] for r in rows)), flush=True)
+    print("%d rows dropped: they fit more than one position" % multiple, flush=True)
     out = dict(reply=np.array([r["reply"] for r in rows], np.int32),
                ord=np.array([r["ord"] for r in rows], np.int32),
                dL=np.array([r["dL"] for r in rows], np.float32),

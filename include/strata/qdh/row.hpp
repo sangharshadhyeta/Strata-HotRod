@@ -41,7 +41,7 @@ struct RowSpec {
     int64_t donor_expert = -1;      ///< fixed mode: the expert index within that layer (required when donor_top_n is not given)
     int64_t donor_top_n = 0;        ///< router mode: the donor router's picks per token (1..donor top-k); 0 = fixed mode
     int donor_renorm = 0;           ///< router mode: 1 = the picks' weights are renormalised (the engine's router rule); 0 = softmax weights.
-                                    ///< pool mode: 0 = softmax weights (`scale router`), 2 = unit weights (no scale)
+                                    ///< pool mode: 0 = softmax weights (`scale router`), 1 = renormalised (`scale renorm`), 2 = unit weights (no scale)
     /// pool mode (spec v3 `pick router`): the donor layer's WHOLE expert pool, picked per token by the donor router (donor_top_n = topk
     /// picks, the candidate set is every expert).  The picked experts are computed on the HOST from a RAM tier of their raw native blobs
     /// (DonorTier, budget pool_ram_mib); a pick not in the tier is a miss (weight 0) and is read from the pack in the background.

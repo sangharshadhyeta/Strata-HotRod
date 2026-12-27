@@ -46,7 +46,7 @@ def test_reconstruction_recovers_the_measured_span():
     check("reconstruction's g_bo is the span projection of g, acting on v exactly",
           np.max(np.abs(rec(v) - (g_span * v).sum(1))) < 1e-8)
     G = np.einsum("ned,nfd->nef", B, B, optimize=True)
-    x = np.linalg.solve(G + 1e-4 * np.eye(9)[None], m)
+    x = np.linalg.solve(G + 1e-4 * np.eye(9)[None], m[:, :, None])[:, :, 0]
     proj = np.einsum("ned,ne->nd", B, x)
     check("the projection equals B^T G^-1 B g (the least-squares gradient on the span)",
           np.max(np.abs(g_span - proj)) < 1e-6)

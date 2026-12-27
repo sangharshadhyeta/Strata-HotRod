@@ -428,11 +428,11 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
             return false;
         }
         if (kv.count("scale") != 0) {
-            if (kv.at("scale") != "router") {
-                err = "qdh row: scale takes the word router (softmax weights): " + kv.at("scale");
+            if (kv.at("scale") != "router" && kv.at("scale") != "renorm") {
+                err = "qdh row: scale takes router (softmax weights) or renorm (softmax over the picks' sum): " + kv.at("scale");
                 return false;
             }
-            r.donor_renorm = 0;
+            r.donor_renorm = kv.at("scale") == "renorm" ? 1 : 0;
         } else {
             r.donor_renorm = 2;   // unit weights
         }
@@ -919,8 +919,11 @@ bool QdhRow::dense_expert(size_t c, std::vector<float>& gate, std::vector<float>
 }
 
 bool QdhRow::read_blob(int64_t e, uint8_t* dst, std::string& err) const {
-    if (!spec_.pool || e < 0 || e >= NE_ || dst == nullptr) {
-        err = "qdh row: read_blob needs a pool row, an expert of the donor layer and a buffer";
+    // a pool row reads any expert of the donor layer; a pool-style v2 row (the full donor as candidates, baby step 23/30)
+    // reads its candidates' blobs the same way (DecodeRow's RAM tier calls this for them)
+    const bool tiered = spec_.pool || (router_ && !cand_.empty());
+    if (!tiered || e < 0 || e >= NE_ || dst == nullptr) {
+        err = "qdh row: read_blob needs a pool or candidate row, an expert of the donor layer and a buffer";
         return false;
     }
     for (int r = 0; r < 3; ++r) {

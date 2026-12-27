@@ -415,10 +415,14 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
         cand = list(spec["donor_experts"])
     if len(set(cand)) != len(cand):
         raise ValueError("the candidate experts repeat an expert")
-    experts = {e: expert_blob(L, shard_dir, spec["donor_layer"], e, Q, F) for e in cand}
+    # a large candidate set (the full donor, 384 experts = 54 GiB dequantised) is read lazily: the raw blob of an expert is
+    # dequantised when a row picks it and kept in a small cache, so the check fits in a few GiB (Claude, 27 Dec)
+    lazy = len(cand) > 32
+    experts = {} if lazy else {e: expert_blob(L, shard_dir, spec["donor_layer"], e, Q, F) for e in cand}
     return {
         "H": H, "Q": Q, "F": F, "NE": NE, "router": router, "top_n": spec["donor_top_n"], "renorm": spec["donor_renorm"],
-        "cand": cand, "experts": experts,
+        "cand": cand, "cand_set": set(cand), "experts": experts,
+        "lazy": (L, shard_dir, spec["donor_layer"]) if lazy else None,
         "router_W": donor_router(shards, spec["donor_layer"], NE, Q) if router else None,
         "fwd": load_map(spec, "fwd", H, Q), "bwd": load_map(spec, "bwd", Q, H),
         "fwd_in": load_npy(spec["fwd_in_mean"], (H,)), "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)),
@@ -430,6 +434,19 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
 
 def silu(z: np.ndarray) -> np.ndarray:
     return z / (np.float32(1.0) + np.exp(-z))
+
+
+def get_expert(R: dict, e: int) -> tuple:
+    """Expert e's (gate, up, down) float32: from the cache, dequantised from its raw blob on first use (lazy rows only)."""
+    ex = R["experts"]
+    if e in ex:
+        return ex[e]
+    L, shard_dir, layer = R["lazy"]
+    g_, u_, d_ = expert_blob(L, shard_dir, layer, e, R["Q"], R["F"])
+    ex[e] = (g_, u_, d_)
+    if len(ex) > 16:                      # keep at most 16 experts (16 x 142 MiB) resident
+        ex.pop(next(iter(ex)))
+    return ex[e]
 
 
 def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
@@ -448,13 +465,13 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     if R["renorm"]:
         w = (w / max(float(w.sum(dtype=np.float32)), 2.0 ** -14)).astype(np.float32)
     ye = np.zeros(R["Q"], dtype=np.float32)
-    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) if int(e) in R["experts"] else 0.0 for e, v in zip(picks, w)]))
+    R.setdefault("log", []).append(([int(e) for e in picks], [float(v) if int(e) in R["cand_set"] else 0.0 for e, v in zip(picks, w)]))
     for e, we in zip(picks, w):
         R["picks"] += 1
-        if int(e) not in R["experts"]:
+        if int(e) not in R["cand_set"]:
             R["missed"] += 1
             continue
-        g_, u_, d_ = R["experts"][int(e)]
+        g_, u_, d_ = get_expert(R, int(e))
         h = silu(q @ g_.T) * (q @ u_.T)
         ye = ye + we * (h @ d_.T).astype(np.float32)
     return ye.astype(np.float32)
