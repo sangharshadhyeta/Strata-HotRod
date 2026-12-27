@@ -6994,10 +6994,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
             // THE HOST K/V GROW (KV streaming): the same family and the same off switches (--no-kv-grow, STRATA_KV_GROW=0),
-            // with its own STRATA_KV_HOST_GROW=0 because the VRAM switch means VRAM (off with streaming). A batch engine
-            // carves its slots' copies whole, as before.
+            // with its own STRATA_KV_HOST_GROW=0 because the VRAM switch means VRAM (off with streaming).  With --batch
+            // every slot's copies grow too: all copies are pinned together, to the cells the longest request can reach
+            // (a slot's request pins its reply's room at its start: the batch windows never grow).
             const char* hv = std::getenv("STRATA_KV_HOST_GROW");
-            strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0') && o.batch == 0);
+            strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0'));
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -17007,7 +17008,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // the host copy (KV streaming): this prompt's cells are pinned before the prompt path writes them
             // a RAM shortfall refuses this request only (the engine and its state stay as they are): the failure is before
             // the prompt path touches the K/V, and the copies pinned so far stay pinned
-            if (!kvh_ensure(n + 256, kv_quiesce)) {
+            // (--batch: a request that goes on in a slot decodes in the batch windows, which do not grow the copy -
+            // its whole reply's room is pinned here)
+            if (!kvh_ensure(admit_slot >= 0 ? std::min<int64_t>(o.max_context, n + std::max<int64_t>(256, (int64_t) admit_max_new + 64)) : n + 256, kv_quiesce)) {
                 io.printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
                 continue;
             }
@@ -18986,6 +18989,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 if (jobs.size() >= 2) {
                     const auto tw = Clock::now();
                     std::string we;
+                    // the slots' host copies (KV streaming) are pinned as far as the longest prompt read into them
+                    int64_t warm_cells = 0;
+                    for (const auto& pre : pres) warm_cells = std::max(warm_cells, (int64_t) pre.size());
+                    const bool warm_room = kvh_ensure(warm_cells + 256, adapt_quiesce);
+                    if (!warm_room) we = "co-prefill: the K/V host copy cannot grow";
                     // a request that continues the held conversation (every chat prompt shares its template's start with it) needs the main drafter's K/V of the cells
                     // it reuses: the warm runs the drafter's prompt pass on other prompts, so that K/V goes aside first and comes back after (the same save the slot image takes)
                     strata::core::ConversationKv main_draft_img;
@@ -19001,7 +19009,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         }
                         if (!main_draft_saved) we = "co-prefill: the main drafter's K/V could not be set aside";
                     }
-                    bool read_ok = (!(use_mtp && slot_draft_keep && resume > 0) || main_draft_saved) && lend(total, we, 0);
+                    bool read_ok = warm_room && (!(use_mtp && slot_draft_keep && resume > 0) || main_draft_saved) && lend(total, we, 0);
                     if (read_ok) {
                         for (const int b : warm_slots) {
                             bs[(size_t) b] = BSlot{};   // the slot's old conversation goes: its session is rewritten
