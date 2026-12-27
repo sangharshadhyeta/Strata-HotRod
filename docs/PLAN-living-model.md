@@ -895,6 +895,68 @@ gave the same rank, lambda and test R2. The GPU needs 8095 down (`with-8095-down
   quality are reported on real prompts, and the donor helps on the tokens it picks — or is reported honestly if it
   does not. It costs speed on every token it is used on, so the cost is part of the result.
 
+### Baby steps 33-39 — the single-pass design, split (orchestrator, 28 Dec, from the owner's 28 Dec design)
+
+The owner's 28 Dec design ("Single-pass design", "Table pairs in the maps", "Engram as the anchor", "The share rule")
+converted into baby steps. The design: ONE pass through the host; at each engaged layer (12-27) the host's state plus
+its table values go through the forward map into the donor's terms, the donor's attention works on them (over earlier
+tokens kept in the same translated form), the donor's router picks experts (with the look-ahead learner), their output
+is translated back and takes host expert slots; n (how many host experts are evicted for donor ones) is 0 at rest and
+grows with need, its rule learned. The second pass (the loop window redo) stays the last resort when the detector finds
+the host has failed. Form 2 (the donor reading the text itself, step 27b's rework) is a COMPARISON, not the design.
+
+- **Baby step 33 — the forward maps refit with the table input, on much more text.** Builds: the forward map takes
+  Qwen's table values as a second input (the host already reads them for every token; measured 28 Dec: +Qwen table
+  .267 -> .287, real tables beat state-alone and shuffled at 16 of 16 layers), refit on much more recorded text,
+  normal text included (the plan's own expectation: more text matters more than the tables). Tested how: the align2 /
+  supported_map tooling on the existing paired traces plus the new recording; held-out R2 per layer 12-27 against the
+  state-alone baseline (.267 mean) and the shuffled control. Passes when: the table-input maps are fitted per layer,
+  held-out R2 reported, and they beat state-alone. GPU fitting (the standing instruction), 8095 down for the torch fits.
+- **Baby step 34 — the return maps refit to the host's routed expert output, all engaged layers.** Builds: return maps
+  for host layers 12-27 translated into the host's EXPERT OUTPUT, not its router input (the earlier ones translated
+  into the router input, R2 -18/-28, and did not measure the donor's contribution; Claude refit 14 (.432) and 18
+  (.245) for the share rule — all 16 engaged layers need them for the single pass). Tested how: held-out R2 against
+  the expert output per layer; the row_ref check on a translated output. Passes when: 16 return maps fitted to the
+  expert output with R2 reported, and row_ref verifies a translated output end to end.
+- **Baby step 35 — the ONE COMBINED check, all pieces together.** (The plan's change 4: before any more steering
+  runs.) Builds/runs: the translated state (with the table input) into the donor's layers, with the donor's own
+  attention over translated past tokens, its Engram and its router; the expert picks and outputs compared with what the
+  donor does from its real state; then translated back and compared with the host. Tested how: the paired recordings
+  (E/host_trace_loop_re.rtr2 + the donor state dump); pick agreement against the offline numbers (picks share 49% of
+  the real ones, unrelated 9%, ceiling 92%; router direction .69 vs unrelated .05; outputs align .53 L15 / .35 L14).
+  Passes when: the report says PICKS MOSTLY MATCHING (steer) or NOT (the run would mostly test translation error) —
+  an honest verdict either way is the pass.
+- **Baby step 36 — the Engram anchor, tested in the donor's layers.** Builds: the donor's Engram value (from the
+  words, so translation cannot bend it) added directly at layer 14 (inside the looping range), and later layers and
+  their attention over earlier tokens see it. Tested how: the plan's own test — donor layers on translated state WITH
+  and WITHOUT Engram, against the real donor state and expert picks. Passes when: the with/without comparison is
+  reported on the paired recordings (the offline probe: real but small, .3073 -> .3126 next-token R2, beats shuffled
+  in 13-14 of 15 conversations).
+- **Baby step 37 — donor attention in the host engine: the single pass runs.** Builds: the single-pass design in the
+  engine — per engaged layer: host state + table values -> forward map -> donor attention over earlier translated
+  tokens -> donor router (look-ahead learner) -> the donor's top n experts take the place of the host's n weakest ->
+  return map -> one output; n = 0 at rest (the rule is step 38). The second pass stays the last resort (the detector
+  finding the host failed). Tested how: an engine run on the replay prompts and the looping prompts; the answers read
+  (exact answers must not get worse — the plan's open item); speed reported (the share rule's ~30% slower per token is
+  the reference). Passes when: the single pass runs in the host engine, the exact answers do not get worse, and the
+  speed cost is reported.
+- **Baby step 38 — the learned n rule.** Builds: n grows with need and its rule is LEARNED, not hand-set; the learner
+  replaces the confidence comparison of the share rule and learns from both sides (the plan: "later a learner replaces
+  the comparison and learns from both sides"). Tested how: engine runs on looping and non-looping prompts; n adapts
+  (grows while the detector/need persists, falls back); error against fixed n and host-only. Passes when: n adapts and
+  the error against fixed-n and host-only is reported.
+- **Baby step 39 — the share rule's open items + the stand-ins.** Builds/tests (the share rule section's own Open list,
+  on the conf-share build now on 8095): (a) per-slot correctness with two parallel requests; (b) the loop-detector
+  path (the detector brings all 6 donor experts in — never fired yet, untested); (c) the buttons for the share rule
+  and stand-ins on the About page; (d) the donor stand-ins (built, not yet tested: a winning donor pick not in RAM
+  takes the best RAM-resident donor expert under the rank rule; misses under 2% on a warm tier). Passes when each is
+  reported; (b) is the one that connects the share rule to the loop track.
+
+**Relationship to steps 25-32.** Step 27b (window27b: the form-2 rework — donor reading the text itself, supported
+map k=0) runs as the COMPARISON the design asks for. Step 28 (the detector trigger) folds into step 37 (the second
+pass as last resort) and step 39b (the detector path on the share rule). Step 29 (the learned share) is superseded by
+step 38 (the learned n rule). The Second track (steps 30-32) is unchanged.
+
 ### The share rule: donor experts by router confidence (owner, 28 Dec; built and on 8095)
 
 **Rule.** At host layers 14 and 18, per token, the two routers' picks compete for the same places.  From 8 host + 1 donor
