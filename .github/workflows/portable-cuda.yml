@@ -48,27 +48,14 @@ jobs:
         with:
           arch: x64
           toolset: '14.44'
-      - name: Prepare compiler cache
-        id: cache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        continue-on-error: true
-        with:
-          version: v0.16.0
       - name: Resolve pinned llama.cpp (including upstream tokenizer patch)
         run: python -c "import setup; print(setup.get_llama_cpp())"
       - name: Configure engine and compile CUDA regression target first
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          CACHE_READY: ${{ steps.cache.outcome }}
         shell: bash
         run: |
           set -euxo pipefail
           nvcc --version
           cmake --version
-          cache_opts=()
-          if [[ "$CACHE_READY" == "success" ]] && command -v sccache >/dev/null 2>&1; then
-            cache_opts=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache)
-          fi
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF \
@@ -76,36 +63,21 @@ jobs:
             -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON \
             -DSTRATA_GGML_DIR=third_party/llama.cpp \
             "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHS" \
-            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
-            "${cache_opts[@]}"
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
           # Compile the actual translation unit that previously failed before
           # spending time compiling all unrelated kernels. Keep every GPU arch.
           ninja -C build-release CMakeFiles/strata_prefill.dir/src/prefill/kernels.cu.obj
       - name: Compile engine and tools
-        env:
-          SCCACHE_GHA_ENABLED: "true"
         shell: bash
         run: cmake --build build-release --target strata strata_kq strata-gguf strata-dequant strata-plan
       - name: Compile portable CPU vision helper
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          CACHE_READY: ${{ steps.cache.outcome }}
         shell: bash
         run: |
           set -euxo pipefail
-          cache_opts=()
-          if [[ "$CACHE_READY" == "success" ]] && command -v sccache >/dev/null 2>&1; then
-            cache_opts=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
-          fi
           cmake -S tools/vision -B build-vision -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON \
-            -DSTRATA_VISION_CUDA=OFF "${cache_opts[@]}"
+            -DSTRATA_VISION_CUDA=OFF
           cmake --build build-vision --target strata-vision
-      - name: Report compiler cache statistics
-        if: always() && steps.cache.outcome == 'success'
-        shell: bash
-        run: sccache --show-stats
-        continue-on-error: true
       - name: Package engine and redistributable runtime
         shell: bash
         run: |
