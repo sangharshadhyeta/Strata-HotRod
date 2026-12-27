@@ -4,9 +4,8 @@ name: Portable CUDA builds (Windows)
 
 on:
   push:
-    branches: [main, 'ci/portable-cuda-builds']
     tags: ['v*']
-  workflow_dispatch:
+  workflow_dispatch: # Explicit test build; never publishes without a version tag.
 
 permissions:
   contents: read
@@ -155,7 +154,6 @@ jobs:
 
           assert os.name == 'nt', 'Windows runner required'
           out = Path('package'); out.mkdir()
-          dist = Path('dist'); dist.mkdir()
           ext = '.exe'
           for name in ('strata', 'strata-gguf', 'strata-dequant', 'strata-plan'):
               shutil.copy2(Path('build-release') / (name + ext), out)
@@ -186,31 +184,82 @@ jobs:
                   'https://docs.nvidia.com/cuda/archive/13.0.2/eula/index.html',
                   out / 'LICENSE-NVIDIA.html')
 
+          import sys, subprocess
+          for folder in ('serve', 'tools', 'data', 'docs'):
+              shutil.copytree(folder, out / folder, ignore=shutil.ignore_patterns(
+                  '__pycache__', '*.pyc', '.git', '.venv', 'build', 'build-*'))
+          shutil.copy2('README.md', out / 'README.md')
+          shutil.copy2('requirements.txt', out / 'requirements.txt')
+          # Copy the installed CPython distribution, not the runner's site-packages.
+          # The _pth file prevents reliance on PATH, registry Python or PYTHONPATH.
+          base = Path(sys.base_prefix)
+          runtime = out / 'python'
+          runtime.mkdir()
+          for f in base.iterdir():
+              if f.is_file() and (f.suffix.lower() in ('.exe', '.dll') or f.name.lower().startswith('license')):
+                  shutil.copy2(f, runtime / f.name)
+          for folder in ('DLLs', 'Lib'):
+              shutil.copytree(base / folder, runtime / folder,
+                              ignore=shutil.ignore_patterns('site-packages', '__pycache__', 'test', 'tests', 'idlelib', 'tkinter'))
+          site = runtime / 'Lib' / 'site-packages'
+          site.mkdir()
+          requirements = Path('runtime-requirements.txt')
+          requirements.write_text('\n'.join(line for line in Path('requirements.txt').read_text(encoding='utf-8').splitlines()
+              if not re.match(r'^\s*(cmake|ninja)(?:[=<>!~;\s]|$)', line, re.I)) + '\n', encoding='utf-8')
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+                                 '--only-binary=:all:', '--target', str(site), '-r', str(requirements)])
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+                                 '--no-deps', '--target', str(site), 'third_party/llama.cpp/gguf-py'])
+          (runtime / f'python{sys.version_info.major}{sys.version_info.minor}._pth').write_text(
+              '.\nDLLs\nLib\nLib/site-packages\n..\n../tools\n../serve\nimport site\n', encoding='ascii')
+          # Redistributable MSVC CRT from the VS installation, not system DLLs.
+          redist = os.environ.get('VCToolsRedistDir')
+          if redist:
+              for f in (Path(redist) / 'x64').glob('Microsoft.VC*.CRT/*.dll'):
+                  if not (runtime / f.name).exists():
+                      shutil.copy2(f, runtime / f.name)
+                  if not (out / f.name).exists():
+                      shutil.copy2(f, out / f.name)
+          assert (runtime / 'python.exe').is_file(), 'Missing portable Python runtime'
+
+          (out / 'portable.py').write_text('"""Portable local Qwen4 GSQ-RCO launcher, no Git checkout or downloads."""\nimport argparse\nimport json\nimport re\nimport subprocess\nimport sys\nfrom pathlib import Path\n\nROOT = Path(__file__).resolve().parent\n\ndef run(*args):\n    subprocess.run([sys.executable, *map(str, args)], cwd=ROOT, check=True)\n\ndef profile(path):\n    sys.path.insert(0, str(ROOT / \'tools\'))\n    import make_profile as m\n    m.N_LAYER = 40\n    ranked, _ = m.rank_profile([], {}, 256, no_base=True)\n    m.write_profile(path, ranked, 256)\n    if m.read_profile(path, 256) != ranked:\n        raise RuntimeError(\'Expert profile round-trip failed\')\n\ndef main():\n    p = argparse.ArgumentParser(description=__doc__)\n    p.add_argument(\'--gguf\', type=Path, help=\'First local Qwen4 GSQ-RCO shard\')\n    p.add_argument(\'--data-dir\', type=Path, help=\'Pack and MTP output directory\')\n    p.add_argument(\'--context\', type=int, default=8192)\n    p.add_argument(\'--port\', type=int, default=8080)\n    p.add_argument(\'--prepare-only\', action=\'store_true\')\n    a = p.parse_args()\n    gguf = (a.gguf or Path(input(\'Full path to Qwen4 GSQ-RCO shard 1: \').strip().strip(\'"\'))).resolve()\n    match = re.fullmatch(r\'(.+)-00001-of-00002\\.gguf\', gguf.name, re.I)\n    if not match or \'qwen4\' not in gguf.name.lower() or \'rco\' not in gguf.name.lower():\n        p.error(\'Choose the first shard of a Qwen4 GSQ-RCO two-shard GGUF\')\n    ple = gguf.with_name(match.group(1) + \'-00002-of-00002.gguf\')\n    if not gguf.is_file() or not ple.is_file():\n        p.error(\'Both GGUF shards must be present in the same folder\')\n    work = (a.data_dir or gguf.parent / (\'hotrod-\' + match.group(1))).resolve()\n    pack, mtp = work / \'pack\', work / \'mtp\'\n    work.mkdir(parents=True, exist_ok=True)\n    # Do not silently reuse a partial pack or a pack from a different source.\n    stamp = work / \'portable-source.json\'\n    source = {\'shards\': [(str(x), x.stat().st_size, x.stat().st_mtime_ns) for x in (gguf, ple)],\n              \'commit\': json.loads((ROOT / \'BUILD.json\').read_text(encoding=\'utf-8\'))[\'commit\']}\n    source = json.loads(json.dumps(source))\n    if stamp.exists() and json.loads(stamp.read_text(encoding=\'utf-8\')) != source:\n        p.error(\'This data directory belongs to another model/build; choose a fresh --data-dir\')\n    if not stamp.exists() and (pack.exists() or mtp.exists()):\n        p.error(\'Unrecognized partial/existing pack; choose a fresh --data-dir\')\n    if not stamp.exists():\n        run(ROOT / \'tools\' / \'iq_pack.py\', \'--gguf\', gguf, \'--out\', pack, \'--compat-bf16\')\n        run(ROOT / \'tools\' / \'mtp_rt_any.py\', \'--layout\', \'qwen4\', \'--gguf\', gguf, \'--out\', mtp)\n        stamp.write_text(json.dumps(source, indent=2), encoding=\'utf-8\')\n    for f in (pack / \'index.txt\', pack / \'dense.bin\', pack / \'native_experts.txt\', mtp / \'dense.bin\', mtp / \'experts.bin\'):\n        if not f.is_file() or not f.stat().st_size:\n            p.error(f\'Incomplete model preparation: {f}; choose a fresh --data-dir\')\n    prof = pack / \'expert-profile.bin\'\n    if not prof.exists():\n        profile(prof)\n    config = work / \'qwen4.json\'\n    cfg = {\'exe\': str(ROOT / \'strata.exe\'), \'cwd\': str(ROOT),\n           \'args\': [\'--pack\', str(pack), \'--native\', str(gguf), \'--ple-gguf\', str(ple),\n                    \'--expert-profile\', str(prof), \'--expert-cache\', \'auto\',\n                    \'--prefill\', \'auto:4096\', \'--max-context\', str(a.context), \'--kv\', \'int8\',\n                    \'--spec\', \'4\', \'--spec-min-p\', \'0.5\', \'--mtp\', str(mtp)],\n           \'tokenizer\': str(pack / \'tokenizer\'), \'model_name\': \'Qwen4-35B-A3B\',\n           \'log\': str(work / \'engine.log\')}\n    config.write_text(json.dumps(cfg, indent=2), encoding=\'utf-8\')\n    print(\'Prepared:\', config, flush=True)\n    if not a.prepare_only:\n        run(ROOT / \'serve\' / \'server.py\', \'--engine\', \'strata\', \'--config\', config, \'--port\', a.port)\n\nif __name__ == \'__main__\':\n    main()\n', encoding='utf-8')
+
+          (out / 'START-HERE.bat').write_text(
+              '@echo off\nsetlocal\ncd /d "%~dp0"\n"%~dp0python\\python.exe" "%~dp0portable.py" %*\n'
+              'if errorlevel 1 (\n  echo Failed. See the messages above.\n  pause\n  exit /b 1\n)\n',
+              encoding='ascii')
+          (out / 'RUN-SERVER.bat').write_text(
+              '@echo off\nsetlocal\ncd /d "%~dp0"\n'
+              '"%~dp0python\\python.exe" "%~dp0serve\\server.py" --engine strata %*\nexit /b %errorlevel%\n',
+              encoding='ascii')
+
           version = re.search(r'project\(strata VERSION ([\d.]+)', Path('CMakeLists.txt').read_text(encoding='utf-8')).group(1)
           archs = sorted({int(x.split('-')[0]) for x in os.environ['CUDA_ARCHS'].split(';')})
           metadata = dict(version=version, source='prebuilt', backend='cuda',
                           archs=archs, ptx=True, portable=True, cuda=os.environ['CUDA_VERSION'],
-                          commit=os.environ['GITHUB_SHA'], vision='cpu')
+                          commit=os.environ['GITHUB_SHA'], vision='cpu', self_contained=True)
           (out / 'BUILD.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
           (out / 'README.txt').write_text(
-              'Strata-HotRod portable CUDA engine\n'
-              'Requires a compatible NVIDIA driver and AVX2 x64 CPU.\n'
-              'The CUDA Toolkit and a compiler are not needed on the target machine.\n'
-              'Extract all files together. Keep CUDA libraries and strata_kq beside strata.\n'
-              'Use matching source checkout for setup.py, Python server and models.\n'
-              'Try setup.py --prebuilt <directory containing this ZIP> --no-start.\n'
-              'Vision helper uses CPU. GPU inference needs a real NVIDIA GPU test.\n',
+              'Strata-HotRod portable Windows x64 CUDA engine and Python tools\n'
+              'Requires a compatible NVIDIA driver, AVX2 x64 CPU and your own model files.\n'
+              'No CUDA Toolkit, compiler, Git checkout or separate Python installation is needed.\n'
+              'Extract the ZIP once; keep its directories and DLLs together.\n'
+              'For local Qwen4 GSQ-RCO: double-click START-HERE.bat and enter shard 1.\n'
+              'Both shards must be in the same folder. It creates a model pack, MTP and identity profile, then runs the server.\n'
+              'Other model families: use the bundled tools and RUN-SERVER.bat --config your-config.json --port 8080.\n'
+              'For direct tools, run python\\python.exe tools\\iq_pack.py --help.\n'
+              'Vision helper uses CPU. No GGUF model or NVIDIA GPU driver is distributed.\n'
+              'Automatic setup support for other families follows upstream; this bundle does not replace that installer.\n'
+              'GPU inference must be validated on a real NVIDIA GPU.\n',
               encoding='utf-8')
-          archive = dist / 'strata-windows-x64.zip'
-          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
-              for p in sorted(out.iterdir()):
-                  z.write(p, p.name)
-          with zipfile.ZipFile(archive) as z:
-              if z.testzip() is not None:
-                  raise RuntimeError('Invalid ZIP')
-          with archive.open('rb') as f:
-              digest = hashlib.file_digest(f, 'sha256').hexdigest()
-          (dist / (archive.name + '.sha256')).write_text(f'{digest}  {archive.name}\n', encoding='ascii')
+          # Raw artifact contents: GitHub's artifact download is itself one ZIP.
+          # Includes integrity data used before creating the final direct release ZIP.
+          manifest = {}
+          for path in sorted(out.rglob('*')):
+              if path.is_file():
+                  with path.open('rb') as f:
+                      manifest[path.relative_to(out).as_posix()] = hashlib.file_digest(f, 'sha256').hexdigest()
+          (out / 'MANIFEST.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
           PY
       - name: Inspect Windows binary dependencies
         shell: pwsh
@@ -227,16 +276,17 @@ jobs:
               }
             }
           }
-      - name: Upload downloadable ZIP and checksum
+      - name: Upload standalone package (single archive when downloaded)
         uses: actions/upload-artifact@v4
         with:
           name: strata-windows-x64-cuda13
-          path: dist/*
-          compression-level: 0
+          path: package/
+          include-hidden-files: true
+          compression-level: 3
           if-no-files-found: error
           retention-days: 14
 
-  # Validate the uploaded archive in a fresh runner, without the CUDA SDK.
+  # Validate the raw package in a fresh runner, without the CUDA SDK or external Python on PATH.
   verify:
     name: Verify packaged Windows x64
     needs: build
@@ -252,48 +302,60 @@ jobs:
           path: downloaded
       - name: Install PE dependency inspector (Windows only)
         run: python -m pip install pefile==2024.8.26
-      - name: Verify ZIP, dependencies and run packaged executables
+      - name: Verify manifest, dependencies, portable Python and executables
         shell: bash
         run: |
           python - <<'PY'
-          import hashlib, json, os, struct, subprocess, zipfile
+          import hashlib, json, os, struct, subprocess, shutil
           from pathlib import Path
 
           assert os.name == 'nt', 'Windows runner required'
           ext = '.exe'
-          archive = Path('downloaded') / 'strata-windows-x64.zip'
-          checksum = archive.with_name(archive.name + '.sha256')
-          with archive.open('rb') as f:
-              actual = hashlib.file_digest(f, 'sha256').hexdigest()
-          assert actual == checksum.read_text(encoding='ascii').split()[0], 'SHA-256 mismatch'
           root = Path('clean install').resolve()
-          root.mkdir()
+          shutil.move('downloaded', root)
           executables = ['strata', 'strata-gguf', 'strata-dequant', 'strata-plan', 'strata-vision']
           kq = 'strata_kq.dll'
-          required = {n + ext for n in executables} | {kq, 'BUILD.json', 'LICENSE-Strata.txt', 'LICENSE-llama.cpp.txt', 'README.txt'}
-          with zipfile.ZipFile(archive) as z:
-              members = z.namelist()
-              assert len(members) == len(set(members)), 'Duplicate archive entries'
-              assert all(Path(n).name == n and '/' not in n and '\\' not in n and n not in ('.', '..') for n in members), 'Unexpected archive layout'
-              assert required <= set(members), f'Missing files: {required - set(members)}'
-              assert any(n.startswith('LICENSE-NVIDIA.') for n in members), 'CUDA license missing'
-              assert not any(n.lower() in ('nvcuda.dll', 'libcuda.so', 'libcuda.so.1') for n in members), 'Driver must not be bundled'
-              assert z.testzip() is None, 'ZIP CRC failed'
-              z.extractall(root)
+          required = {n + ext for n in executables} | {kq, 'BUILD.json', 'LICENSE-Strata.txt',
+              'LICENSE-llama.cpp.txt', 'README.txt', 'MANIFEST.json', 'START-HERE.bat',
+              'RUN-SERVER.bat', 'portable.py', 'python/python.exe', 'serve/server.py',
+              'tools/iq_pack.py', 'tools/mtp_rt_any.py', 'tools/make_profile.py'}
+          files = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+          assert required <= files, f'Missing files: {required - files}'
+          assert any(n.startswith('LICENSE-NVIDIA.') for n in files), 'CUDA license missing'
+          assert not any(Path(n).name.lower() in ('nvcuda.dll', 'libcuda.so', 'libcuda.so.1') for n in files)
+          manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
+          assert set(manifest) == files - {'MANIFEST.json'}, 'Unexpected manifest entries'
+          for name, digest in manifest.items():
+              with (root / name).open('rb') as f:
+                  assert hashlib.file_digest(f, 'sha256').hexdigest() == digest, f'Hash mismatch: {name}'
           assert all((root / n).stat().st_size > 0 for n in required), 'Empty packaged file'
           meta = json.loads((root / 'BUILD.json').read_text(encoding='utf-8'))
           assert meta['commit'] == os.environ['GITHUB_SHA'], 'Package commit mismatch'
           assert meta['backend'] == 'cuda' and meta['portable'] is True
           assert {75, 80, 86, 89, 120} <= set(meta['archs']), 'Missing CUDA architectures'
           assert meta['cuda'] == os.environ['CUDA_VERSION']
-          print('PASS: archive layout, SHA-256, CRC, permissions, build metadata')
+          print('PASS: package layout, SHA-256 manifest, build metadata')
 
           env = {k: v for k, v in os.environ.items()
-                 if not k.startswith(('CUDA_PATH', 'CUDA_HOME', 'LD_LIBRARY_PATH', 'LD_PRELOAD'))}
+                 if not k.upper().startswith(('CUDA_PATH', 'CUDA_HOME', 'PYTHON', 'VIRTUAL_ENV', 'LD_LIBRARY_PATH', 'LD_PRELOAD'))}
           env['CUDA_VISIBLE_DEVICES'] = '-1'
           system = Path(os.environ['SystemRoot'])
           sysdir = system / 'System32'
           env['PATH'] = os.pathsep.join(map(str, (root, sysdir, system)))
+          python = str(root / 'python' / 'python.exe')
+          for cmd in (
+              ['-c', 'import sys, numpy, gguf, jinja2, regex, yaml, requests, psutil, PIL; print(sys.executable)'],
+              ['portable.py', '--help'],
+              ['tools/iq_pack.py', '--help'],
+              ['tools/mtp_rt_any.py', '--help'],
+              ['serve/server.py', '--help'],
+          ):
+              subprocess.run([python, *cmd], cwd=root, env=env, check=True, timeout=90)
+          # Profile generation round-trip using the same bundled writer as the launcher.
+          subprocess.run([python, '-c',
+              "import pathlib, portable; p=pathlib.Path('smoke-profile.bin'); portable.profile(p); assert p.stat().st_size == 81944; p.unlink()"],
+              cwd=root, env=env, check=True, timeout=90)
+          print('PASS: standalone Python, server, packer, MTP and 40x256 profile writer')
           runtime = list(root.glob('cudart64_*.dll'))
           assert runtime and (root / 'cublas64_13.dll').is_file() and (root / 'cublasLt64_13.dll').is_file()
           import pefile
@@ -357,15 +419,16 @@ jobs:
               verdict = 'Engine help CLI started successfully.'
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write('## Portable package validation\n\n')
-              summary.write('- SHA-256, ZIP CRC, x64 package contents and dependencies: PASS\n')
+              summary.write('- SHA-256 manifest, x64 package contents and dependencies: PASS\n')
+              summary.write('- Bundled Python, server CLI, pack/MTP tools and profile creation: PASS\n')
               summary.write('- Real GGUF parsing and Q2_0 dequantization: PASS\n')
               summary.write('- CPU vision CLI launch: PASS\n')
               summary.write(f'- Engine CLI: {verdict}\n')
               summary.write('- GPU inference: not tested by standard GitHub-hosted runners.\n')
           PY
 
-  # Only an explicit version tag publishes packages. Test branches and main
-  # pushes produce Actions artifacts, never a public release automatically.
+  # Version tags only: archive the validated raw files once, then publish
+  # the ZIP directly as a release asset. No ZIP inside the Actions artifact.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: verify
@@ -373,11 +436,38 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: strata-windows-x64-cuda13
-          path: dist
-      - name: Verify and publish release assets
+          path: package
+      - name: Create and verify single release ZIP
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+          root = Path('package')
+          manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
+          files = {f.relative_to(root).as_posix() for f in root.rglob('*') if f.is_file()}
+          assert files == set(manifest) | {'MANIFEST.json'}
+          for name, digest in manifest.items():
+              with (root / name).open('rb') as f:
+                  assert hashlib.file_digest(f, 'sha256').hexdigest() == digest, name
+          dist = Path('dist'); dist.mkdir()
+          archive = dist / 'strata-windows-x64.zip'
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+              for name in sorted(files):
+                  z.write(root / name, name)
+          with zipfile.ZipFile(archive) as z:
+              assert set(z.namelist()) == files and z.testzip() is None
+          with archive.open('rb') as f:
+              digest = hashlib.file_digest(f, 'sha256').hexdigest()
+          (dist / (archive.name + '.sha256')).write_text(f'{digest}  {archive.name}\n', encoding='ascii')
+          PY
+      - name: Publish direct release assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -388,8 +478,10 @@ jobs:
           cd dist
           sha256sum -c strata-windows-x64.zip.sha256
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.zip *.sha256
+            gh release upload "$TAG" strata-windows-x64.zip strata-windows-x64.zip.sha256
           else
-            gh release create "$TAG" *.zip *.sha256 --verify-tag --generate-notes --prerelease
+            # Tags with a suffix (e.g. hotrod, rc) publish as prereleases.
+            opts=()
+            if [[ "$TAG" == *-* ]]; then opts+=(--prerelease); fi
+            gh release create "$TAG" strata-windows-x64.zip strata-windows-x64.zip.sha256 --verify-tag --generate-notes "${opts[@]}"
           fi
-
