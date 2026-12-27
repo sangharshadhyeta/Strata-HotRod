@@ -90,7 +90,7 @@ void DecodeRow::release() {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
-    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hskip_, (void**) &hdpc_};
+    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hlog_, (void**) &hskip_, (void**) &hdpc_};
     for (void** p : pinned) {
         if (*p != nullptr) (void) cudaFreeHost(*p);
         *p = nullptr;
@@ -437,6 +437,13 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
         }
     }
 
+    standin_ = s.standin == 1 && router_;
+    standin_floor_ = (int) s.standin_floor;
+    standin_edge_ = (float) s.standin_edge;
+    standin_budget_ = (float) s.standin_budget;
+    standin_wmax_ = (float) s.standin_wmax;
+    standins_ = standin_exact_ = 0;
+    if (standin_ && !alloc_pinned(reinterpret_cast<void**>(&hlog_), T * (size_t) NE * 4, "the donor router logits (host)", err)) return false;
     share_conf_ = s.share_conf == 1;
     if (share_conf_ && (!alloc_zero((void**) &share_, T * 4, "the row shares", err) || !alloc_zero((void**) &usual_, 33 * 4, "the usual weights", err) ||
                         !alloc_zero((void**) &nbuf_, T * 4, "the picks won", err) || !alloc_zero((void**) &trace_, 16 * 4, "the share trace", err) ||
@@ -582,6 +589,7 @@ void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, v
     (void) cudaMemcpyAsync(hpick_ + t0 * K, pick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
     (void) cudaMemcpyAsync(hw_ + t0 * K, wpick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
     (void) cudaMemcpyAsync(hskip_ + t0, skip_ + t0, N * 4, cudaMemcpyDeviceToHost, st);
+    if (standin_) (void) cudaMemcpyAsync(hlog_ + t0 * (size_t) NE_, logits_ + t0 * (size_t) NE_, N * (size_t) NE_ * 4, cudaMemcpyDeviceToHost, st);
 }
 
 void DecodeRow::post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream) {
@@ -636,11 +644,31 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             continue;
         }
         strata::kernels::cpu::native_quant_act(fmt, hq_ + t * Q, nact_.data() + (size_t) r * strata::kernels::cpu::kNativeActBytes);
+        std::vector<int32_t> taken(hpick_ + t * K, hpick_ + t * K + K);   // the row's picks, then the stand-ins taken
         for (size_t k = 0; k < K; ++k) {
             const float w = hw_[t * K + k];
-            const int64_t e = hpick_[t * K + k];
+            int64_t e = hpick_[t * K + k];
             if (w == 0.0f || e < 0 || e >= NE_) continue;
             ++picks_host_;
+            if (standin_ && !tier_->resident(tier_row_, e)) {   // the k-th strongest pick (k from 0) is not in RAM
+                tier_->request(tier_row_, e, src_);             // it is still read for later windows
+                const float* score = hlog_ + t * (size_t) NE_;
+                const int rank = (int) k;
+                int64_t sub = -1;
+                if (rank >= standin_floor_ - 1 && (standin_wmax_ == 0.0f || w < standin_wmax_))
+                    sub = tier_->best_resident(tier_row_, score, NE_, taken.data(), taken.size());
+                if (sub >= 0) {
+                    const float gap = score[e] - score[sub];
+                    if (!(rank >= standin_floor_ ? w * gap <= standin_budget_ : gap <= standin_edge_)) sub = -1;
+                }
+                if (sub >= 0) {
+                    ++standins_;
+                    taken.push_back((int32_t) sub);
+                    e = sub;
+                } else {
+                    ++standin_exact_;
+                }
+            }
             by_e[e].push_back(PickRef{r, (int) k, w});
         }
     }
@@ -742,9 +770,9 @@ void DecodeRow::poll_dump() {
             double kept = 0.0;
             for (int i = 0; i <= 8; ++i) kept += (double) (tr[i] - llast_[i]) * kKept[i];
             if (rows > 0)
-                std::fprintf(stderr, "strata qdh live: layer %lld experts per token: DeepSeek %.2f, Qwen %.2f (DeepSeek %.0f%% of them), weight share %.1f%%, up %u down %u, detector rows %u\n",
+                std::fprintf(stderr, "strata qdh live: layer %lld experts per token: DeepSeek %.2f, Qwen %.2f (DeepSeek %.0f%% of them), weight share %.1f%%, up %u down %u, detector rows %u, stand-ins %llu (left out %llu)\n",
                              (long long) host_layer_, (double) picks / (double) rows, kept / (double) rows, 100.0 * (double) picks / ((double) picks + kept),
-                             (tr[14] - llast_[14]) / 100.0 / (double) rows, tr[9] - llast_[9], tr[10] - llast_[10], tr[13] - llast_[13]);
+                             (tr[14] - llast_[14]) / 100.0 / (double) rows, tr[9] - llast_[9], tr[10] - llast_[10], tr[13] - llast_[13], (unsigned long long) standins_, (unsigned long long) standin_exact_);
             for (int i = 0; i < 16; ++i) llast_[i] = tr[i];
             live_at_ = now;
         }
@@ -782,6 +810,12 @@ std::string DecodeRow::report() {
         std::snprintf(buf, sizeof buf, "strata qdh row: layer %lld weight %.3f, rows applied %u of %u this request\n",
                       (long long) host_layer_, (double) weight_, applied, seen);
     std::string out = buf;
+    if (standin_) {
+        char xb[200];
+        std::snprintf(xb, sizeof xb, "strata qdh standin: layer %lld since open: missed picks replaced %llu, left out %llu\n",
+                      (long long) host_layer_, (unsigned long long) standins_, (unsigned long long) standin_exact_);
+        out += xb;
+    }
     uint32_t tr[16] = {0};
     if (share_conf_ && cudaMemcpy(tr, trace_, sizeof tr, cudaMemcpyDeviceToHost) == cudaSuccess) {
         uint32_t d[16];

@@ -68,6 +68,13 @@ struct RowSpec {
     /// pool rows: 1 = the donor picks and the row's share are decided per token by router confidence (k_share); `weight` then only
     /// switches the row on
     int64_t share_conf = 0;
+    /// pool router rows: 1 = a winning donor pick that is not in the RAM tier takes the best-scoring RAM-resident donor expert under the
+    /// donor engine's stand-in rank rule (ds4_model.cu, STRATA_STANDIN): ranks below floor - 1 exact; rank floor - 1 within `edge` router
+    /// logits; ranks from the floor on when weight x logit gap <= budget.  wmax > 0: a pick at or above that weight stays.  The values are
+    /// the donor server's own settings, given in the spec.
+    int64_t standin = 0;
+    int64_t standin_floor = 3;
+    double standin_edge = 1.0, standin_budget = 0.1, standin_wmax = 0.2;   // wmax: the DeepSeek server's setting
     /// baby step 27's supported map (step 26's same-token form): the row's donor input is the host's state AND the donor's own state at
     /// the current token, projected to its top components: q = (concat(x, (donor_state - pca_mu) @ pca_V) - supp_in_mean) @ supp_W +
     /// supp_out_mean.  The donor state comes from the donor engine's dump (donor_state_dir: donor_idx.json maps each host token position

@@ -1,5 +1,6 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
+#include "strata/qdh/row.hpp"
 #include "strata/core/io_channel.hpp"
 #include "strata/core/engine_fatal.hpp"
 #include "strata/core/engine_scope.hpp"
@@ -7534,6 +7535,18 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         } else {
             floor_kept = (uint64_t) o.conversation_cache_min_free_mib << 20;
             ram_tier_auto_sized = true;
+            // the donor experts' RAM tier (STRATA_QDH_ROW pool rows, pool_ram_mib, shared: the largest) fills while decoding:
+            // its room stays out of this tier, or the two together take RAM the machine does not have
+            if (const char* sp = std::getenv("STRATA_QDH_ROW"); sp != nullptr && sp[0] != '\0') {
+                std::vector<strata::qdh::RowSpec> rows;
+                std::string err;
+                int64_t mib = 0;
+                if (strata::qdh::load_spec_rows(sp, rows, err))
+                    for (const auto& r : rows)
+                        if (r.pool) mib = std::max(mib, r.pool_ram_mib);
+                floor_kept += (uint64_t) mib << 20;
+                if (mib > 0) std::fprintf(stderr, "strata generate: RAM tier: %lld MiB kept free for the donor experts' RAM tier\n", (long long) mib);
+            }
             // the learned RAM margins (ram-reserve.json): what the engine allocates after this sizing ("gap") and the
             // largest measured one-request drop ("margin"), both in MiB, 0 when no start has learned them yet
             const std::string rkey = ram_reserve_key(o);

@@ -267,7 +267,7 @@ bool known_key(const std::string& key) {
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf",
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf", "standin", "standin_floor", "standin_edge", "standin_budget", "standin_wmax",
                                         "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
     for (const char* k : kKeys)
         if (key == k) return true;
@@ -406,8 +406,25 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
         !as_int("donor_top_n", r.donor_top_n) || !as_int("donor_resident", r.donor_resident) ||
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
         !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows) ||
-        !as_int("loop_pass", r.loop_pass) || !as_int("replace", r.replace) || !as_int("share_conf", r.share_conf))
+        !as_int("loop_pass", r.loop_pass) || !as_int("replace", r.replace) || !as_int("share_conf", r.share_conf) ||
+        !as_int("standin", r.standin) || !as_int("standin_floor", r.standin_floor))
         return false;
+    for (auto [k, out] : {std::pair<const char*, double*>{"standin_edge", &r.standin_edge}, {"standin_budget", &r.standin_budget},
+                          {"standin_wmax", &r.standin_wmax}}) {
+        if (kv.count(k) == 0) continue;
+        char* end = nullptr;
+        *out = std::strtod(kv.at(k).c_str(), &end);
+        if (end == kv.at(k).c_str() || *end != '\0' || !(*out >= 0.0)) {
+            err = std::string("qdh row: '") + k + "' is not a number at or above 0: " + kv.at(k);
+            return false;
+        }
+    }
+    // the settings page's switch (off when unset): donor stand-ins on a pool row whose spec does not set them
+    if (const char* e = std::getenv("STRATA_QDH_STANDIN"); e != nullptr && *e != '\0' && pool) r.standin = std::atoi(e) != 0 ? 1 : 0;
+    if ((r.standin != 0 && r.standin != 1) || (r.standin == 1 && !pool) || r.standin_floor < 0) {
+        err = "qdh row: standin is 0 or 1 and needs a pool row; standin_floor is 0 or more";
+        return false;
+    }
     if ((r.loop_pass != 0 && r.loop_pass != 1) || (r.replace != 0 && r.replace != 1)) {
         err = "qdh row: loop_pass and replace are 0 or 1";
         return false;

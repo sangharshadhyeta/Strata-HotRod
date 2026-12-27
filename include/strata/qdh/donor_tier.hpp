@@ -45,6 +45,11 @@ public:
     /// Queues a read of (row, expert) from `src` unless it is resident or already queued.  Never blocks on the disk.
     void request(int row, int64_t expert, std::shared_ptr<const QdhRow> src);
 
+    /// The resident expert of `row` with the highest score[e], e in [0, n), leaving out the `nt` experts in `taken`; -1 when none.
+    /// Counts nothing and does not touch the use order.
+    int64_t best_resident(int row, const float* score, int64_t n, const int32_t* taken, size_t nt) const;
+    bool resident(int row, int64_t expert) const;
+
     struct RowStats {
         uint64_t hits = 0, misses = 0;     ///< get() calls of this row
         uint64_t ssd_reads = 0;            ///< blobs read from the pack by the reader for this row

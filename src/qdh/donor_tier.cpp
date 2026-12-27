@@ -37,6 +37,23 @@ std::shared_ptr<const DonorBlob> DonorTier::get(int row, int64_t expert) {
     return it->second->blob;
 }
 
+bool DonorTier::resident(int row, int64_t expert) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return index_.find(key_of(row, expert)) != index_.end();
+}
+
+int64_t DonorTier::best_resident(int row, const float* score, int64_t n, const int32_t* taken, size_t nt) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t best = -1;
+    for (int64_t e = 0; e < n; ++e) {
+        if (best >= 0 && score[e] <= score[best]) continue;
+        bool used = false;
+        for (size_t i = 0; i < nt; ++i) used = used || taken[i] == e;
+        if (!used && index_.find(key_of(row, e)) != index_.end()) best = e;
+    }
+    return best;
+}
+
 void DonorTier::request(int row, int64_t expert, std::shared_ptr<const QdhRow> src) {
     if (!src || budget_ == 0) return;
     const uint64_t key = key_of(row, expert);

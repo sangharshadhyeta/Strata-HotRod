@@ -164,6 +164,11 @@ private:
     uint32_t dump_written_ = 0;           ///< rows written to the dump file so far
     bool dump_failed_ = false;            ///< a write failed: reported once, not retried every window
     bool share_conf_ = false;
+    bool standin_ = false;
+    int standin_floor_ = 3;
+    float standin_edge_ = 1.0f, standin_budget_ = 0.1f, standin_wmax_ = 0.0f;
+    float* hlog_ = nullptr;               ///< stand-ins: the donor router's logits of the window's rows (pinned)
+    uint64_t standins_ = 0, standin_exact_ = 0;   ///< missed picks replaced / left out because the rule keeps them exact
     float* share_ = nullptr;
     float* usual_ = nullptr;
     int32_t* nbuf_ = nullptr;
