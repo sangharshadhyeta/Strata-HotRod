@@ -156,6 +156,22 @@ TOPICS = {
 }
 TOPIC_ORDER = ("speed", "memory", "learning", "quality", "serving")
 
+# Parity with the host: a button Qwen has and DeepSeek's engine reads too (not in the donor table).  The titles are the host's;
+# the defaults are DeepSeek's (ds-v41: ds4_model.cu, ds4_main.cpp).
+PARITY = [
+    ("STRATA_FRAGILE_RECHECK", "Re-check close calls", "toggle", True, "Compute an uncertain word again exactly.", env_on_off(), "quality"),
+    ("STRATA_FRAGILE_BRAKE", "Re-check brake", "toggle", True, "Slow the re-check down when it costs too much.", env_on_off(), "quality"),
+    ("STRATA_FRAGILE_CTRL_EVERY", "Re-check control interval", "number", 32.0, "Every this many steps one is measured without help.",
+     num(1, True), "quality"),
+    ("STRATA_ROUTE_WMAX", "Stand-in weight limit", "number", 0.0, "A stand-in replaces a pick only if its router weight is below this. 0: no limit.",
+     num(), "quality"),
+    ("STRATA_KV_GROW_INIT", "Starting conversation memory", "number", 4096.0, "Tokens of room mapped at the start.", num(1, True), "memory"),
+    ("DS4_LOOKAHEAD", "Look-ahead", "toggle", False, "Fetch the experts of coming layers before they are needed.", env_on_off(), "speed"),
+    ("DS4_PCIE_BALANCE", "PCIe balancing", "toggle", False, "Share the PCIe link between prompt and expert copies.", env_on_off(), "speed"),
+]
+ROWS += [r[:6] for r in PARITY]
+TOPICS.update({r[0]: r[6] for r in PARITY})
+
 # the rows that change the donor's start command, not its environment: not offered here (see the docstring)
 LEFT_OUT = ("--max-context", "--no-expert-cache")
 
