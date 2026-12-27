@@ -86,19 +86,9 @@ ROWS = [
      "bit-exact with the separate kernels (checked with STRATA_PF_FUSED_COMBINE_CHECK). Off: the separate kernels, as before.",
      env_on_off()),
     ("STRATA_QDH_ROW", "donor expert row on one host layer (prompt and decode)", "text", "",
-     "A spec file (key value lines) for one extra row on one layer's MoE output: a donor expert (or the donor's router's picks) through fixed maps, "
-     "added as g times (its output minus the host's routed part). The prompt reads it at the first prompt; the decode windows "
-     "open it once before the first window, and their row runs inside the captured window with the weights on the device "
-     "(default: the spec's weight on every row). Empty: off, and nothing is allocated. Refused with the row off: on the decode "
-     "path, the loop, latent experts or the remote expert option; on the "
-     "prompt, the fused combine or a multi-GPU peer. Fixed mode (donor_expert) runs one expert. Router mode (donor_top_n) runs the donor's "
-     "own router over all its experts and keeps the picks that are in donor_experts (or the first donor_resident of donor_profile); a pick "
-     "outside that set weighs 0 and is counted as missed. The prompt prints picks and misses.", {}),
+     "Experimental. A settings file that adds donor experts to one or more layers. Default: none.", {}),
     ("STRATA_QDH_ROW_DUMP", "donor row dump for the check (prompt and decode)", "text", "",
-     "A file path. With STRATA_QDH_ROW set, the row keeps the first dump_rows rows (spec key, default 16) of its layer: the input x, "
-     "the host's routed part, the unweighted row output y, the picks and weights; the prompt writes the path, the decode path writes "
-     "<path>.decode (copied out between windows). Check them with tools/qdh/row_ref.py check --dump <file> --spec <spec>. Empty: off, "
-     "and nothing is allocated.", {}),
+     "Measurement only. A file path: the donor row's first inputs and outputs are written there.", {}),
     ("STRATA_QDH_TRIGGER", "donor row trigger threshold (not wired yet)", "text", "",
      "Reserved for the per-row trigger (rows over a risk threshold get the weight, the others 0). The router's per-layer risk "
      "writer is not wired yet: with this set the decode row is refused and stays off. Empty: off.", {}),
@@ -383,19 +373,11 @@ ROWS = [
      "Debug only. On: a verify window copies the whole block of CPU-computed expert rows again instead of only the rows the CPU made "
      "(STRATA_NO_COPY_ROWS=1). Off (default): only the CPU's rows cross PCIe.", env_on_off()),
     ("STRATA_ROUTER_TRACE_MIXPART", "Trace: mixing part of the prompt's MoE input", "toggle", False,
-     "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: each prompt "
-     "layer's record also holds the part of the MoE input that came from the attention or recurrent half's own write (a MIXPART "
-     "record; tools/predictor/trace_reader.py gives it as xmix). Off (default): nothing allocated, saved or launched.", env_on_off()),
+     "Measurement only, with the prompt router trace: records the attention part of the expert input.", env_on_off()),
     ("STRATA_ROUTER_TRACE_ATTNW", "Trace: attention window of the prompt's layers", "number", 0,
-     "Measurement only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). M in 1..512: each prompt "
-     "attention layer's record also holds the head-mean attention probability of each sampled token over its last M positions (the token "
-     "itself included), recomputed from the layer's own Q and KV cache (an ATTNW record, marker 0xFFF9; tools/predictor/trace_reader.py gives "
-     "it as attnw). Unset or 0 (default): nothing allocated, computed or written.", num(0, True)),
+     "Measurement only, with the prompt router trace: records attention over the last M positions (1 to 512).", num(0, True)),
     ("STRATA_ROUTER_TRACE_GRAD", "Trace: the last layer's router gradient inputs", "toggle", False,
-     "Measurement and training data only, needs the prompt router trace (STRATA_ROUTER_TRACE with STRATA_ROUTER_TRACE_PREFILL=1). On: for "
-     "the last layer of each prompt chunk the trace also holds the router logits, the picks and weights, each picked expert's output, the "
-     "shared expert's output and gate, and the write's inject (a GRADL record), then the residual after the last layer (a GRADF record); "
-     "tools/predictor/trace_reader.py reads both. Off (default): nothing allocated, saved, launched or written.", env_on_off()),
+     "Measurement only, with the prompt router trace: also records the last layer's picks and expert outputs for training.", env_on_off()),
     ("STRATA_VEC4_K8", "Debug: K=8 generic combine", "toggle", False,
      "Debug only. On: the K=8 expert combine uses the generic kernel again instead of the vec4 one (STRATA_VEC4_K8=0). "
      "Off (default): the vec4 combine for K=8.", env_on_off(on="0", off="1")),
