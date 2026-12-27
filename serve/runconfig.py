@@ -83,9 +83,7 @@ SWITCHES = {
     "pictures": {"kind": "toggle", "flag": "--vision", "arch": "deepseek41", "restart": "full", "default": PICTURES_DEFAULT,
                  "help": "Reads pictures with the engine's own tower; off refuses them."},
     "donor_standin_only": {"kind": "toggle", "restart": "reload", "default": True,
-                           "help": "How the donor model reads the other model's text while that model is in charge. Stand-ins only: every pick "
-                                   "takes an expert already on the card (no ranks forced exact), and nothing is read from the files or computed "
-                                   "on the CPU. System settings: the stand-in rules set above (ranks, edge, weight limit) apply as for any prompt."},
+                           "help": "How the donor reads the other model's text. Stand-ins only: experts already on the card, nothing loaded. System settings: the stand-in rules above."},
     "client_dead_s": {"kind": "number", "restart": "reload", "default": CLIENT_DEAD_S, "min": 0.0, "min_open": False, "off": True,
                       "help": "Seconds of silence from a client's machine before its request is cancelled; 0 (off) never cancels."},
     "client_timeout_s": {"kind": "number", "restart": "reload", "default": CLIENT_TIMEOUT_S, "min": 0.0, "min_open": True, "off": False,

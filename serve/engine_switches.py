@@ -163,9 +163,7 @@ ROWS = [
      num(0, True)),
     ("--spec-min-p", "Drafter confidence", "number", 0.0, "Guesses below this probability are not offered.", num()),
     ("--facts-bias", "Facts bias", "number", 0.0,
-     "The conversation memory's facts (About > Conversation memory): where the text so far reproduces the start of a fact, this is added to the logit of "
-     "the token the fact continues with, so the model finishes the stored sentence with the stored value. 0 = off (the facts then only draft: the model "
-     "verifies every draft and output is unchanged). Tested at 12 with a match of 6 tokens. Applies at the next Reload.", num()),
+     "Pushes the model to finish a stored memory fact with the stored value. 0 = off (facts only draft, output unchanged). Tested at 12.", num()),
     ("--facts-bias-min", "Facts bias: tokens to match", "number", 4.0,
      "How many tokens of a fact the text must already reproduce before the bias applies (3 or more). A longer match is surer and fires less often.",
      num(3, True)),
@@ -260,8 +258,9 @@ ROWS = [
      "Experimental. Computes a window again with extra layer passes when the model looks stuck (it keeps changing its top expert). Not proven to improve answers. Replaces Extra layer passes.",
      env_on_off()),
     ("STRATA_LOOP_SKIP", "Extra layer passes", "words", "off",
-     "Experimental. Skips the later passes when the drafter is confident. on: skip, after checks show the output is unchanged. measure or token: only record. Needs a loop adapter.",
-     words("measure", "on", "token")),
+     "Experimental. Loop Detection: a window that looks stuck is computed again with every pass. on: skips later passes when the drafter "
+     "is confident. measure or token: only record. Default: off.",
+     {**words("measure", "on", "token", "detector"), "labels": {"detector": "Loop Detection"}}),
     ("STRATA_LOOP_MORE", "More passes when unconfident", "toggle", False,
      "Experimental. Runs a third or later pass only while the drafter is still unsure. Needs a loop adapter with more than two passes. Some runs ended an answer early.", env_on_off()),
     ("STRATA_LOOP_SKIP_RISK", "Pass 2 skip risk", "number", 0.1,
