@@ -79,6 +79,8 @@ struct QdhRowArgs {
     const float* host_w = nullptr;   ///< [n][KH] the host router's weights of the same rows (device)
     int KH = 0;                      ///< the host's picks per token
     float* share = nullptr;          ///< [n] the share of the row: the host weight that the winning donor picks displace
+    int32_t* crank = nullptr;        ///< [n][K] each winning donor pick's rank among all experts that run on the row (host kept + donor)
+    float* cweight = nullptr;        ///< [n][K] its weight in that combined mix
     float* usual = nullptr;          ///< [33]: per rank the sums of the host weights [0..15] and donor weights [16..31], [32] rows (live)
     int32_t* nbuf = nullptr;         ///< [n] donor picks that won (-1: row off)
     uint32_t* trace = nullptr;       ///< [16]: [0..8] rows by picks won, [9] up, [10] down, [11] same, [12] last+1, [13] detector rows, [14] share sum (1e-4)

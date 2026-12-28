@@ -702,8 +702,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/subfit_samples.cpp src/core/subfit_learn.cpp src/core/subfit_shadow.cpp
     src/core/risk_concentration.cpp src/core/capture_writer.cpp src/core/capture_cold.cpp
-    src/qdh/row.cpp src/qdh/row_decode.cpp src/qdh/donor_tier.cpp)   # QDH M4/M5: the donor expert loader moved here from strata_prefill (verify.cpp calls it)
+    src/qdh/row.cpp src/qdh/row_decode.cpp src/qdh/donor_tier.cpp
+    src/qdh/donor_slots.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp
+    src/dsv41/ds4_gg_cpu.cpp)   # QDH M4/M5: the donor expert loader moved here from strata_prefill (verify.cpp calls it)
   # DFlash2 drafter parity (not built by default: cmake --build <dir> --target dflash2_parity): the drafter's rounds against a case file and its pack
+  target_compile_definitions(strata_engine PRIVATE STRATA_DSV41_TQ_CPU=1)
+  target_include_directories(strata_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
+  # donor experts on the tiers, step 1 (not built by default: cmake --build <dir> --target donor_gpu_test)
+  add_executable(donor_gpu_test EXCLUDE_FROM_ALL tests/qdh/donor_gpu_test.cpp)
+  target_include_directories(donor_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu)
+  target_include_directories(donor_gpu_test PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(donor_gpu_test PRIVATE strata_engine strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target} Threads::Threads)
   add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
   target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_parity PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})

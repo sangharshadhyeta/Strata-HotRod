@@ -81,6 +81,7 @@
 #include "strata/kernels/capture_act.hpp"   // SPEC-capture section C: the activation summaries (STRATA_CAPTURE=1)
 #include "strata/kernels/capture_router.hpp"  // SPEC-capture section D: the router ring's host drain at the request's end
 #include "strata/capture/capture_writer.hpp"
+#include "strata/qdh/donor_slots.hpp"
 #include "strata/qdh/row_decode.hpp"   // QDH donor pool: the host expert pool
 #include "strata/core/subfit_samples.hpp"
 #include "strata/core/recheck_cheap.hpp"
@@ -8214,6 +8215,30 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    // donor experts on the tiers: 7 VRAM slots per donor pool row, taken before the host's cache is sized, so the cache gets
+    // that much smaller (donor_slots.hpp)
+    if (const char* sp = std::getenv("STRATA_QDH_ROW"); sp != nullptr && sp[0] != '\0') {
+        std::vector<strata::qdh::RowSpec> rows;
+        std::string qerr;
+        int n_pool = 0;
+        if (strata::qdh::load_spec_rows(sp, rows, qerr))
+            for (const auto& r : rows) n_pool += r.pool ? 1 : 0;
+        strata::qdh::QdhRow donor;
+        for (const auto& r : rows) {
+            if (!r.pool) continue;
+            if (donor.open(r, g.n_embd, qerr)) {
+                const size_t blob = donor.native_format().bytes;
+                const int n_slots = n_pool * strata::qdh::kDonorSlotsPerRow;
+                strata::qdh::donor_slots_set_rule(o.adapt_decay, o.adapt_min_gain);
+                if (strata::qdh::donor_slots_reserve(n_slots, blob))
+                    std::fprintf(stderr, "strata generate: donor experts: %d VRAM slots (%.0f MiB) taken from the expert cache's room\n",
+                                 n_slots, (double) n_slots * (double) blob / 1048576.0);
+                else
+                    std::fprintf(stderr, "strata generate: donor experts: no VRAM for %d slots; they run on the CPU\n", n_slots);
+            }
+            break;
+        }
+    }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = vram_free_for_sizing();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();

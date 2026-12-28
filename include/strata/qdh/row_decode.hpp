@@ -170,6 +170,9 @@ private:
     float* hlog_ = nullptr;               ///< stand-ins: the donor router's logits of the window's rows (pinned)
     uint64_t standins_ = 0, standin_exact_ = 0;   ///< missed picks replaced / left out because the rule keeps them exact
     float* share_ = nullptr;
+    int32_t *crank_ = nullptr, *hcrank_ = nullptr;   ///< the donor picks' rank in the combined list (device, pinned) [max_t][K]
+    float *cweight_ = nullptr, *hcweight_ = nullptr;   ///< their weight in it
+    bool standin_combined_ = true;   ///< stand-ins judge a pick by the combined list (STRATA_QDH_STANDIN_RANK=0: the donor's own)
     float* usual_ = nullptr;
     int32_t* nbuf_ = nullptr;
     uint32_t* trace_ = nullptr;

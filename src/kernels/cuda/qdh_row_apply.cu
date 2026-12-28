@@ -121,13 +121,13 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
     }
 }
 
-// share_conf: each side always keeps at least one expert of the other: from 8 host + 1 donor (the donor's strongest, added) to
-// 1 host + all the donor's picks; the steps between spread evenly over the host's weakest ranks.  The donor's i-th pick (i >= 2) comes in
-// when it is surer than the donor's rank i usually is by more than the strongest host rank it would displace is surer than usual (usual =
-// the running mean of that rank's weight).  The steps stop at the first loss; with the detector's flag every pick comes in.  The row's share:
-// for the added pick, a 9th pick weighted like the 8th (w8 / (1 + w8)); otherwise the host weight displaced.  Grid n, one thread.
+// share_conf: the donor runs only when needed, the host always keeps at least one expert.  The donor's i-th pick comes in when it is surer
+// than the donor's rank i usually is by more than the host rank it is measured against is surer than usual (usual = the running mean of
+// that rank's weight): the host's weakest rank for the first pick, after that the strongest rank the step displaces.  The steps stop at the
+// first loss; with the detector's flag every pick comes in.  From 8 host + 0 donor to 1 host + all the donor's picks.  The row's share: for
+// the first pick, a 9th pick weighted like the 8th (w8 / (1 + w8)); otherwise the host weight displaced.  Grid n, one thread.
 __global__ void k_share(const float* host_w, int KH, int K, float* wpick, const float* g, float* share, float* usual, int32_t* nbuf,
-                        const int32_t* force) {
+                        const int32_t* force, int32_t* crank, float* cweight) {
     const int t = (int) blockIdx.x;
     if (g[t] == 0.0f) { nbuf[t] = -1; share[t] = 0.0f; return; }
     float q[16];
@@ -146,19 +146,19 @@ __global__ void k_share(const float* host_w, int KH, int K, float* wpick, const 
     const float cnt = usual[32];
     // the host picks kept when the donor has n: KH at n = 1, 1 at n = top, rounded evenly between
     auto kept = [&](int n) { return n <= 1 || top <= 1 ? KH : KH - ((n - 1) * (KH - 1) * 2 + (top - 1)) / (2 * (top - 1)); };
-    int m = 1;
+    int m = 0;
     if (*force != 0) {
         m = top;
     } else if (cnt > 0.0f) {
-        for (int i = 1; i < top; ++i) {
-            const int j = kept(i + 1);   // the strongest host rank this step displaces
+        for (int i = 0; i < top; ++i) {
+            const int j = i == 0 ? KH - 1 : kept(i + 1);   // the first pick: against the host's weakest; then the strongest rank it displaces
             if (j >= KH || usual[16 + i] <= 0.0f || usual[j] <= 0.0f) break;
             if (!(d[i] * cnt / usual[16 + i] > q[j] * cnt / usual[j])) break;
             ++m;
         }
     }
     float take = 0.0f, won = 0.0f;
-    for (int j = kept(m); j < KH; ++j) take += q[j];
+    for (int j = m > 0 ? kept(m) : KH; j < KH; ++j) take += q[j];
     if (m == 1) take = q[KH - 1] / (1.0f + q[KH - 1]);
     for (int i = 0; i < m; ++i) won += d[i];
     for (int j = 0; j < KH; ++j) atomicAdd(usual + j, q[j]);
@@ -167,6 +167,20 @@ __global__ void k_share(const float* host_w, int KH, int K, float* wpick, const 
     for (int i = 0; i < K; ++i) d[i] = (i < m && won > 0.0f) ? d[i] / won : 0.0f;
     nbuf[t] = m;
     share[t] = take;
+    // the combined list: the host picks kept (scaled to 1 - take) and the donor picks that won (take x their normalised
+    // weight).  A donor pick's rank is the number of experts in that list that weigh more (a tie: the host, then the earlier).
+    float skept = 0.0f;
+    const int nk = m > 0 ? kept(m) : KH;
+    for (int j = 0; j < nk; ++j) skept += q[j];
+    const float hs = skept > 0.0f ? (1.0f - take) / skept : 0.0f;
+    for (int i = 0; i < K; ++i) {
+        const float cw = take * d[i];
+        int r = 0;
+        for (int j = 0; j < nk; ++j) r += q[j] * hs >= cw ? 1 : 0;
+        for (int i2 = 0; i2 < m; ++i2) r += (d[i2] > d[i] || (d[i2] == d[i] && i2 < i)) ? 1 : 0;
+        crank[(size_t) t * K + i] = r;
+        cweight[(size_t) t * K + i] = cw;
+    }
 }
 
 // share_conf: the window's rows into the trace counters, in token order.  One block, one thread.
@@ -372,7 +386,7 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
     k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick, a.counters,
                                                                     a.g, a.min_prob, a.skip, a.hist);
     if (a.share != nullptr && a.host_w != nullptr && a.KH > 0 && a.KH <= 16 && a.K <= 16) {
-        k_share<<<(unsigned) n, 1, 0, st>>>(a.host_w, a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force);
+        k_share<<<(unsigned) n, 1, 0, st>>>(a.host_w, a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force, a.crank, a.cweight);
         k_share_trace<<<1, 1, 0, st>>>(a.nbuf, a.share, n, a.trace, a.force);
     }
 }

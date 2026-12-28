@@ -1,6 +1,7 @@
 // src/qdh/row_decode.cpp - QDH phase 2: the donor row's device state and, for pool rows (v3), the host compute.
 // See include/strata/qdh/row_decode.hpp for the sequence of one window.
 #include "strata/qdh/row_decode.hpp"
+#include "strata/qdh/donor_slots.hpp"
 
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -85,12 +86,12 @@ void DecodeRow::release() {
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
                     (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
                     (void**) &dump_pick_, (void**) &dump_n_, (void**) &dpc_,
-                    (void**) &share_, (void**) &usual_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
+                    (void**) &share_, (void**) &crank_, (void**) &cweight_, (void**) &usual_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
-    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hlog_, (void**) &hskip_, (void**) &hdpc_};
+    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hlog_, (void**) &hskip_, (void**) &hdpc_, (void**) &hcrank_, (void**) &hcweight_};
     for (void** p : pinned) {
         if (*p != nullptr) (void) cudaFreeHost(*p);
         *p = nullptr;
@@ -449,6 +450,18 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
                         !alloc_zero((void**) &nbuf_, T * 4, "the picks won", err) || !alloc_zero((void**) &trace_, 16 * 4, "the share trace", err) ||
                         !alloc_zero((void**) &force_, 4, "the detector flag", err)))
         return false;
+    if (share_conf_) {
+        const char* sr = std::getenv("STRATA_QDH_STANDIN_RANK");
+        standin_combined_ = !(sr != nullptr && sr[0] == '0');
+        const size_t TK = T * (size_t) K_;
+        if (!alloc_zero((void**) &crank_, TK * 4, "the combined ranks", err) || !alloc_zero((void**) &cweight_, TK * 4, "the combined weights", err) ||
+            !alloc_pinned((void**) &hcrank_, TK * 4, "the combined ranks (host)", err) ||
+            !alloc_pinned((void**) &hcweight_, TK * 4, "the combined weights (host)", err))
+            return false;
+        if (standin_)
+            std::fprintf(stderr, "strata qdh: stand-ins rank a pick by %s\n",
+                         standin_combined_ ? "the combined list of all experts that run" : "the donor's own picks");
+    }
     for (int i = 0; i < 16; ++i) tlast_[i] = llast_[i] = 0;
 
     // 6. the per-row weights: the spec's weight on every row (set_weights overwrites them between windows)
@@ -532,6 +545,8 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.pca_d = pca_d_;
     if (share_conf_) {
         a.share = share_ + tb;
+        a.crank = crank_ + tb * (size_t) K_;
+        a.cweight = cweight_ + tb * (size_t) K_;
         a.usual = usual_;
         a.nbuf = nbuf_ + tb;
         a.trace = trace_;
@@ -588,6 +603,10 @@ void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, v
     (void) cudaMemcpyAsync(hq_ + t0 * Q, q_ + t0 * Q, N * Q * 4, cudaMemcpyDeviceToHost, st);
     (void) cudaMemcpyAsync(hpick_ + t0 * K, pick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
     (void) cudaMemcpyAsync(hw_ + t0 * K, wpick_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    if (share_conf_ && pa.share != nullptr && host_w != nullptr) {
+        (void) cudaMemcpyAsync(hcrank_ + t0 * K, crank_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+        (void) cudaMemcpyAsync(hcweight_ + t0 * K, cweight_ + t0 * K, N * K * 4, cudaMemcpyDeviceToHost, st);
+    }
     (void) cudaMemcpyAsync(hskip_ + t0, skip_ + t0, N * 4, cudaMemcpyDeviceToHost, st);
     if (standin_) (void) cudaMemcpyAsync(hlog_ + t0 * (size_t) NE_, logits_ + t0 * (size_t) NE_, N * (size_t) NE_ * 4, cudaMemcpyDeviceToHost, st);
 }
@@ -637,6 +656,8 @@ void DecodeRow::host_hop(int64_t tb, int n) {
     };
     std::vector<float> done((size_t) n, 0.0f);   // the weight computed per row
     std::map<int64_t, std::vector<PickRef>> by_e;   // the picks of the window, by donor expert
+    // the donor experts' VRAM slots (donor_slots.hpp): a pick in a slot is computed on the card, the others here on the CPU
+    DonorSlots* const slots = DonorSlots::get();
     for (int r = 0; r < n; ++r) {
         const size_t t = t0 + (size_t) r;
         if (hskip_[t] != 0) {
@@ -650,16 +671,19 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             int64_t e = hpick_[t * K + k];
             if (w == 0.0f || e < 0 || e >= NE_) continue;
             ++picks_host_;
-            if (standin_ && !tier_->resident(tier_row_, e)) {   // the k-th strongest pick (k from 0) is not in RAM
+            if (slots) slots->note(donor_layer_, e);
+            if (standin_ && !tier_->resident(tier_row_, e) && !(slots && slots->slot(donor_layer_, e) >= 0)) {   // the k-th strongest pick (k from 0) is not in RAM
                 tier_->request(tier_row_, e, src_);             // it is still read for later windows
                 const float* score = hlog_ + t * (size_t) NE_;
-                const int rank = (int) k;
+                const bool comb = standin_combined_ && share_conf_;
+                const int rank = comb ? (int) hcrank_[t * K + k] : (int) k;   // the pick's place among all experts that run
+                const float mix = comb ? hcweight_[t * K + k] : w;            // its weight there (w: among the donor's picks)
                 int64_t sub = -1;
-                if (rank >= standin_floor_ - 1 && (standin_wmax_ == 0.0f || w < standin_wmax_))
+                if (rank >= standin_floor_ - 1 && (standin_wmax_ == 0.0f || mix < standin_wmax_))
                     sub = tier_->best_resident(tier_row_, score, NE_, taken.data(), taken.size());
                 if (sub >= 0) {
                     const float gap = score[e] - score[sub];
-                    if (!(rank >= standin_floor_ ? w * gap <= standin_budget_ : gap <= standin_edge_)) sub = -1;
+                    if (!(rank >= standin_floor_ ? mix * gap <= standin_budget_ : gap <= standin_edge_)) sub = -1;
                 }
                 if (sub >= 0) {
                     ++standins_;
@@ -676,8 +700,28 @@ void DecodeRow::host_hop(int64_t tb, int n) {
     struct Job {
         std::shared_ptr<const DonorBlob> blob;
         std::vector<PickRef> picks;
+        int64_t expert = -1;
     };
     std::vector<Job> jobs;
+    std::vector<DonorGpuPick> gpu;
+    std::vector<std::pair<int64_t, PickRef>> gpu_ref;   // the card's picks: their expert, row and rank
+    if (slots && n <= kDonorRows)
+        for (auto it = by_e.begin(); it != by_e.end();) {
+            const int s = slots->slot(donor_layer_, it->first);
+            if (s < 0 || std::any_of(it->second.begin(), it->second.end(), [](const PickRef& p) { return p.k >= kDonorK; })) {
+                ++it;
+                continue;
+            }
+            for (const PickRef& p : it->second) {
+                gpu.push_back(DonorGpuPick{s, p.r, p.k, tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q});
+                gpu_ref.push_back({it->first, p});
+            }
+            it = by_e.erase(it);
+        }
+    const bool on_card = !gpu.empty() && slots->launch(fmt.gu_type, fmt.d_type, fmt.up_off, fmt.down_off, (int) Q, (int) F_,
+                                                       hq_ + t0 * Q, n, gpu);
+    if (!on_card)
+        for (const auto& g : gpu_ref) by_e[g.first].push_back(g.second);
     for (auto& kv : by_e) {
         auto blob = tier_->get(tier_row_, kv.first);
         if (!blob) {
@@ -686,7 +730,7 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             continue;
         }
         hits_ += kv.second.size();
-        jobs.push_back(Job{blob, kv.second});
+        jobs.push_back(Job{blob, kv.second, kv.first});
     }
     // the CPU compute: each job's picks in chunks of at most MAXT tokens (one read of the blob per chunk), run in batches of the pool's cap
     std::vector<ExpertJobMulti> ej;
@@ -711,6 +755,32 @@ void DecodeRow::host_hop(int64_t tb, int n) {
     for (size_t i0 = 0; i0 < ej.size(); i0 += cap) {
         const int cnt = (int) std::min<size_t>(cap, ej.size() - i0);
         pool->run_split_multi_native(fmt, ej.data() + i0, cnt);
+    }
+    // the card's picks (the CPU pool ran beside them); if they did not finish, those picks add nothing in this window
+    if (on_card && slots->finish()) {
+        for (const auto& g : gpu_ref) {
+            const PickRef& p = g.second;
+            const float* o = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+            float* y = hye_ + (t0 + (size_t) p.r) * Q;
+            for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
+            done[(size_t) p.r] += p.w;
+        }
+    }
+    // the slots' swaps: the most used experts of this window that are in RAM and not in a slot take the coldest slots
+    if (slots) {
+        for (int room = slots->copies_free(); room > 0; --room) {
+            const Job* best = nullptr;
+            int64_t be = -1;
+            int bs = -1;
+            for (const Job& jb : jobs) {
+                if (best != nullptr && jb.picks.size() <= best->picks.size()) continue;
+                const int s = slots->choose(donor_layer_, jb.expert);
+                if (s >= 0) { best = &jb; be = jb.expert; bs = s; }
+            }
+            if (best == nullptr) break;
+            slots->admit(bs, donor_layer_, be, best->blob, fmt.bytes);
+        }
+        slots->decay();
     }
     // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
     for (size_t c = 0; c < ej.size(); ++c) {
@@ -792,6 +862,13 @@ void DecodeRow::set_fired(bool fired, void* stream) {
 }
 
 std::string DecodeRow::report() {
+    if (const DonorSlots* sl = DonorSlots::get(); sl != nullptr && pool_) {
+        const auto s = sl->stats();
+        std::fprintf(stderr, "strata qdh: donor slots: %d of %d filled, %llu picks on the card, %llu copies in, %llu evictions; "
+                             "host layer %lld: %llu picks on the CPU\n",
+                     s.filled, s.slots, (unsigned long long) s.gpu_picks, (unsigned long long) s.copies, (unsigned long long) s.evictions,
+                     (long long) host_layer_, (unsigned long long) hits_);
+    }
     if (!open_ || counters_ == nullptr) return "";
     uint32_t c[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (cudaMemcpy(c, counters_, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
