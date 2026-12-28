@@ -7204,10 +7204,13 @@ def main() -> int:
         # (a 4-shard file: the engine finds the PLE table's shard itself from shard 1, the measured setup)
         model_args = ["--pack", str(pack), "--native", str(shards[0]),
                       *(["--ple-gguf", str(ple)] if len(shards) <= 2 else [])]
+    # Native packs and the serve path need a verify window of at least 2 even without an MTP draft layer (#33).
+    # Disable prompt lookup too, so --no-mtp still means no speculative decoding, just one token per window.
+    draft_args = (["--spec", "2", "--suffix-draft", "0"] if rt is None
+                  else ["--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt)])
     args = [*model_args,
             "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")), "--expert-cache", "auto",
-            "--prefill", "auto", *([] if rt is None else ["--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt)]),
-            "--max-context", str(ctx)]
+            "--prefill", "auto", *draft_args, "--max-context", str(ctx)]
     if scaling is not None:     # the resolved config: explicit flags as given, or the automatic yarn+factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
     if ctx > 8192:
