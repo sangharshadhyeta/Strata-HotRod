@@ -17,7 +17,7 @@ concurrency:
 env:
   CUDA_VERSION: '13.0.2'
   CUDA_ARCHS: '75-real;80-real;86-real;89-real;120'
-  CMAKE_BUILD_PARALLEL_LEVEL: '4'
+  CMAKE_BUILD_PARALLEL_LEVEL: '6'
 
 jobs:
   build:
@@ -123,7 +123,7 @@ jobs:
             "-DCMAKE_CUDA_COMPILER_LAUNCHER=$launcher"
           # Compile the actual translation unit that previously failed before
           # spending time compiling all unrelated kernels. Keep every GPU arch.
-          ninja -C build-release CMakeFiles/strata_prefill.dir/src/prefill/kernels.cu.obj
+          ninja -j "$CMAKE_BUILD_PARALLEL_LEVEL" -C build-release CMakeFiles/strata_prefill.dir/src/prefill/kernels.cu.obj
       - name: Compile engine and tools
         shell: bash
         run: cmake --build build-release --target strata strata_kq strata-gguf strata-dequant strata-plan
@@ -215,7 +215,10 @@ jobs:
                   if not (out / f.name).exists():
                       shutil.copy2(f, out / f.name)
           for original in ('START-HERE.bat', 'SETUP.bat', 'UPDATE.bat', 'setup.py', 'requirements.txt'):
-              assert (root / original).read_bytes() == subprocess.check_output(['git', 'show', 'HEAD:' + original]), original
+              # git archive may apply core.autocrlf on Windows. Only permit line-ending differences.
+              blob = subprocess.check_output(['git', 'cat-file', 'blob', 'HEAD:' + original])
+              actual = (root / original).read_bytes()
+              assert actual.replace(b'\r\n', b'\n') == blob.replace(b'\r\n', b'\n'), original
 
           version = re.search(r'project\(strata VERSION ([\d.]+)', Path('CMakeLists.txt').read_text(encoding='utf-8')).group(1)
           archs = sorted({int(x.split('-')[0]) for x in os.environ['CUDA_ARCHS'].split(';')})
