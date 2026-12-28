@@ -16,6 +16,9 @@
 #include <fcntl.h>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
@@ -97,7 +100,7 @@ void DecodeRow::release() {
     pca_mu_ = pca_V_ = nullptr;
     pca_mu_v_.clear();
     pca_V_v_.clear();
-    state_map_.clear();
+    state_map_.reset();
     donor_idx_.clear();
     pca_d_ = 0;
     donor_n_embd_ = 0;
@@ -366,8 +369,25 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
             err = "qdh row: cannot map " + spath;
             return false;
         }
-        state_map_.assign((const uint8_t*) mp, (const uint8_t*) mp + (size_t) sb.st_size);
-        ::munmap(mp, (size_t) sb.st_size);
+        // one shared mapping per state file: the rows that use the same partner layer share it, so the ~307 MiB
+        // file is mapped once instead of copied into the heap by every row
+        static std::mutex sm_mtx;
+        static std::unordered_map<std::string, std::shared_ptr<const strata::kernels::cpu::DonorStateMap>> sm_cache;
+        std::shared_ptr<const strata::kernels::cpu::DonorStateMap> sm;
+        {
+            std::lock_guard<std::mutex> g(sm_mtx);
+            auto it = sm_cache.find(spath);
+            if (it != sm_cache.end()) sm = it->second;
+        }
+        if (!sm) {
+            auto made = std::make_shared<strata::kernels::cpu::DonorStateMap>();
+            made->p = (const uint8_t*) mp;
+            made->n = (size_t) sb.st_size;
+            sm = made;
+            std::lock_guard<std::mutex> g(sm_mtx);
+            sm_cache[spath] = sm;
+        }
+        state_map_ = sm;
         // donor_idx.bin is a raw int32 array (written by tools/qdh/pair_donor.py): read it directly
         {
             int ifd = ::open(ipath.c_str(), O_RDONLY);
@@ -546,11 +566,11 @@ void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, v
             const int64_t pos = pos0 + tb + (int64_t) t;
             float* dst = hdpc_ + (t0 + t) * P;
             const int32_t j = (pos >= 0 && pos < (int64_t) donor_idx_.size()) ? donor_idx_[(size_t) pos] : -1;
-            if (j < 0 || (size_t) j >= state_map_.size() / (D * 4)) {
+            if (j < 0 || (size_t) j >= state_map_->n / (D * 4)) {
                 std::fill(dst, dst + P, 0.0f);
                 continue;
             }
-            const float* srow = (const float*) state_map_.data() + (size_t) j * D;
+            const float* srow = (const float*) state_map_->p + (size_t) j * D;
             std::fill(dst, dst + P, 0.0f);
             for (size_t d = 0; d < D; ++d) {
                 const float xs = srow[d] - pca_mu_[d];

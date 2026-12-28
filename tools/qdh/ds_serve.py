@@ -35,7 +35,7 @@ CLEAN_DEL = ("STRATA_ROUTE_RESIDENT", "STRATA_ROUTE_RESIDENT_RANKS", "STRATA_ROU
              "STRATA_LA_EXACT_W", "STRATA_LOOP_OWN_GATE", "STRATA_LOOP_OWN_MIXER", "STRATA_LOOP_OWN_ENTRY",
              "STRATA_STEER_LOOP", "STRATA_LOOP_TYPE")
 # the args the short-read harness replaces (quant_quality.py's FIXED shape)
-DROP_VALUE = ("--expert-cache", "--adapt-every", "--pcie-frac", "--suffix-draft", "--prompt-cache", "--max-context",
+DROP_VALUE = ("--adapt-every", "--pcie-frac", "--suffix-draft", "--prompt-cache", "--max-context",
               "--prefill", "--prompt-cache-every", "--short-read", "--conversation-cache-mib", "--eos-ids", "--kv",
               "--kv-resident", "--resident-budget-gib")
 DROP_FLAG = ("--serve", "--vision", "--resident-experts", "--resident-cpu-experts")

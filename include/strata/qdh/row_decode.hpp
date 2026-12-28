@@ -40,6 +40,13 @@
 
 namespace strata::kernels::cpu {
 class ExpertPool;
+
+/// A read-only mapping of one donor state file (state_L<L>.bin).  The rows that share a partner layer share one
+/// mapping, so 16 rows do not each copy the same ~307 MiB file into the heap.
+struct DonorStateMap {
+    const uint8_t* p = nullptr;
+    size_t n = 0;
+};
 }
 
 namespace strata::qdh {
@@ -135,7 +142,7 @@ private:
     std::vector<float> pca_mu_v_, pca_V_v_;   ///< their storage (pca_mu_/pca_V_ point into these)
     float* hdpc_ = nullptr;                ///< pinned [max_t][pca_d]: the projected donor states
     float* dpc_ = nullptr;                 ///< device [max_t][pca_d]
-    std::vector<uint8_t> state_map_;       ///< the partner layer's donor states, mapped [n_tokens][donor_n_embd] float32
+    std::shared_ptr<const strata::kernels::cpu::DonorStateMap> state_map_; ///< the partner layer's donor states, mapped [n_tokens][donor_n_embd] float32; shared across the rows that use the same partner layer
     std::vector<int32_t> donor_idx_;       ///< [n_host] the donor token index of each host position (-1: none)
     size_t device_bytes_ = 0, host_bytes_ = 0;
     int renorm_ = 0;
