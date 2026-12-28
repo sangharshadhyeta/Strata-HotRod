@@ -13,7 +13,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <map>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -80,16 +84,23 @@ void DecodeRow::release() {
                     (void**) &router_w_, (void**) &slot_of_, (void**) &routed_, (void**) &zero_, (void**) &g_, (void**) &q_, (void**) &lr_,
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
                     (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
-                    (void**) &dump_pick_, (void**) &dump_n_};
+                    (void**) &dump_pick_, (void**) &dump_n_, (void**) &dpc_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
     }
-    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hskip_};
+    void** pinned[] = {(void**) &hq_, (void**) &hye_, (void**) &hpick_, (void**) &hw_, (void**) &hskip_, (void**) &hdpc_};
     for (void** p : pinned) {
         if (*p != nullptr) (void) cudaFreeHost(*p);
         *p = nullptr;
     }
+    pca_mu_ = pca_V_ = nullptr;
+    pca_mu_v_.clear();
+    pca_V_v_.clear();
+    state_map_.clear();
+    donor_idx_.clear();
+    pca_d_ = 0;
+    donor_n_embd_ = 0;
     fwd_dev_ = kernels::QdhMapDev{};
     bwd_dev_ = kernels::QdhMapDev{};
     src_.reset();
@@ -151,7 +162,15 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     C_ = C;
     max_t_ = max_t;
     weight_ = s.weight;
+    loop_pass_ = s.loop_pass != 0;
+    replace_ = s.replace != 0;
     gated_ = s.gate.signal != 0;
+    if (replace_) {
+        // Baby step 27: a replace row runs on every token of its window - the host's routed experts are replaced, not added beside.
+        // No demand gate and no min_prob skip stand between the window's tokens and the replacement.
+        min_prob_ = 0.0f;
+        gated_ = false;
+    }
     if (gated_) demand_gate_.configure(s.gate);
     renorm_ = s.donor_renorm;
     min_prob_ = s.min_prob;
@@ -241,6 +260,138 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
         !map_up(bm, &bwd_W_, &bwd_U_, &bwd_V_, &bwd_in_, &bwd_out_, bwd_dev_, "the donor -> host map"))
         return false;
 
+    // baby step 27's supported map: the fwd map is replaced by supp_W (the donor's own state joins the input: q =
+    // (concat(x, pca(donor_state)) - in_mean) @ W + out_mean), and the donor state comes from donor_state_dir: state_L<L>.bin
+    // [n_tokens][donor_n_embd] float32 (the donor engine's dump at the partner layer) and donor_idx.bin [n_host] int32 (the donor
+    // token index of each host position, -1 when none).  The projection (mu, V) runs on the host in pre_launch.
+    if (!s.supp_W.empty()) {
+        const int64_t D = bm.din;   // the donor state's width = the bwd map's INPUT (the donor's n_embd; the bwd map's output is the host's)
+        // a .npy read whole (the shape is not known before the header is read): magic + version, header length, then the floats
+        auto read_npy = [&](const std::string& path, std::vector<float>& out) -> bool {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                err = "qdh row: cannot open " + path;
+                return false;
+            }
+            unsigned char pre[12] = {0};
+            in.read(reinterpret_cast<char*>(pre), 10);
+            static const unsigned char kMagic[6] = {0x93, 'N', 'U', 'M', 'P', 'Y'};
+            if (in.gcount() != 10 || std::memcmp(pre, kMagic, 6) != 0) {
+                err = "qdh row: not a .npy file: " + path;
+                return false;
+            }
+            uint64_t hlen = 0, data_at = 0;
+            if (pre[6] == 1) {
+                hlen = (uint64_t) pre[8] | ((uint64_t) pre[9] << 8);
+                data_at = 10 + hlen;
+            } else if (pre[6] == 2 || pre[6] == 3) {
+                in.read(reinterpret_cast<char*>(pre + 10), 2);
+                hlen = (uint64_t) pre[8] | ((uint64_t) pre[9] << 8) | ((uint64_t) pre[10] << 16) | ((uint64_t) pre[11] << 24);
+                data_at = 12 + hlen;
+            } else {
+                err = "qdh row: unknown .npy version in " + path;
+                return false;
+            }
+            in.seekg(0, std::ios::end);
+            const uint64_t size = (uint64_t) in.tellg();
+            if (size < data_at || (size - data_at) % 4 != 0) {
+                err = "qdh row: " + path + " holds " + std::to_string(size) + " bytes, not float32";
+                return false;
+            }
+            in.seekg(static_cast<std::streamoff>(data_at));
+            out.resize((size_t) ((size - data_at) / 4));
+            in.read(reinterpret_cast<char*>(out.data()), (std::streamsize) out.size() * 4);
+            return (uint64_t) in.gcount() == out.size() * 4;
+        };
+        std::vector<float> W, in_m, out_m, mu, V;
+        if (!read_npy(s.supp_W, W) || W.empty()) {
+            err = "qdh row: supp_W is empty: " + s.supp_W;
+            return false;
+        }
+        const int64_t din_s = (int64_t) W.size() / Q;
+        if (din_s * Q != (int64_t) W.size() || din_s <= H) {
+            err = "qdh row: supp_W has " + std::to_string(W.size()) + " elements, not a whole [>= " + std::to_string(H + 1) + "][" + std::to_string(Q) + "]";
+            return false;
+        }
+        pca_d_ = (int) (din_s - H);
+        if (!read_npy(s.supp_in_mean, in_m) || in_m.size() != (size_t) din_s || !read_npy(s.supp_out_mean, out_m) || out_m.size() != (size_t) Q ||
+            !read_npy(s.supp_pca_mu, mu) || mu.size() != (size_t) D || !read_npy(s.supp_pca_V, V) || V.size() != (size_t) D * pca_d_) {
+            err = "qdh row: a supported-map file has the wrong size (W " + std::to_string(W.size()) + ", in_mean " + std::to_string(in_m.size()) +
+                  ", out_mean " + std::to_string(out_m.size()) + ", mu " + std::to_string(mu.size()) + ", V " + std::to_string(V.size()) +
+                  "; supp_pca_V " + s.supp_pca_V + " (exists: " + (std::ifstream(s.supp_pca_V).good() ? "yes" : "no") + "), pca_d " +
+                  std::to_string(pca_d_) + ", D " + std::to_string(D) + ")";
+            return false;
+        }
+        // the supp map takes the device's place of the align map: dense W fp16 [din_s][Q], the supp means
+        std::vector<uint16_t> Wh((size_t) W.size());
+        for (size_t i = 0; i < W.size(); ++i) Wh[i] = strata::kernels::f16_from_f32(W[i]);
+        if (!upload<uint16_t>(&fwd_W_, Wh.data(), Wh.size(), "the supported map", err)) return false;
+        fwd_dev_ = kernels::QdhMapDev{};
+        fwd_dev_.W = fwd_W_;
+        fwd_dev_.din = (int) din_s;
+        fwd_dev_.dout = (int) Q;
+        fwd_dev_.rank = 0;
+        if (!upload<float>(&fwd_in_, in_m.data(), in_m.size(), "the supported map's input mean", err) ||
+            !upload<float>(&fwd_out_, out_m.data(), out_m.size(), "the supported map's output mean", err))
+            return false;
+        fwd_dev_.in_mean = fwd_in_;
+        fwd_dev_.out_mean = fwd_out_;
+        count((size_t) W.size(), 2);
+        count(din_s + Q, 4);
+        donor_n_embd_ = D;
+        pca_mu_v_ = std::move(mu);
+        pca_V_v_ = std::move(V);
+        pca_mu_ = pca_mu_v_.data();
+        pca_V_ = pca_V_v_.data();
+        std::vector<float>().swap(W);
+        std::vector<float>().swap(in_m);
+        std::vector<float>().swap(out_m);
+        // the donor states and the position map
+        const std::string spath = s.donor_state_dir + "/state_L" + std::to_string(s.donor_layer) + ".bin";
+        const std::string ipath = s.donor_state_dir + "/donor_idx.bin";
+        int fd = ::open(spath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "qdh row: cannot open " + spath;
+            return false;
+        }
+        struct stat sb {};
+        if (::fstat(fd, &sb) != 0 || sb.st_size < D * 4) {
+            err = "qdh row: " + spath + " is too small for [n_tokens][" + std::to_string(D) + "] float32";
+            ::close(fd);
+            return false;
+        }
+        void* mp = ::mmap(nullptr, (size_t) sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (mp == MAP_FAILED) {
+            err = "qdh row: cannot map " + spath;
+            return false;
+        }
+        state_map_.assign((const uint8_t*) mp, (const uint8_t*) mp + (size_t) sb.st_size);
+        ::munmap(mp, (size_t) sb.st_size);
+        // donor_idx.bin is a raw int32 array (written by tools/qdh/pair_donor.py): read it directly
+        {
+            int ifd = ::open(ipath.c_str(), O_RDONLY);
+            if (ifd < 0) {
+                err = "qdh row: cannot open " + ipath;
+                return false;
+            }
+            struct stat isb {};
+            ::fstat(ifd, &isb);
+            donor_idx_.resize((size_t) (isb.st_size / 4));
+            size_t got = 0;
+            while (got * 4 < (size_t) isb.st_size) {
+                ssize_t r = ::read(ifd, donor_idx_.data() + got, (size_t) isb.st_size - got * 4);
+                if (r <= 0) break;
+                got += (size_t) r;
+            }
+            donor_idx_.resize(got / 4);
+            ::close(ifd);
+        }
+        if (!alloc_pinned((void**) &hdpc_, T * (size_t) pca_d_ * 4, "the donor PCA rows (pinned)", err)) return false;
+        if (!alloc_zero((void**) &dpc_, T * (size_t) pca_d_ * 4, "the donor PCA rows", err)) return false;
+        count(T * (size_t) pca_d_, 4);
+    }
+
     // 5. the per-window scratch and the row buffers (max_t rows)
     if (!alloc_zero((void**) &routed_, T * (size_t) H * 4, "the routed rows", err) ||
         !alloc_zero((void**) &zero_, T * (size_t) H * 4, "the zero shared rows", err) ||
@@ -296,9 +447,10 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
         return false;
     }
 
-    // 7. the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.decode)
+    // 7. the dump: the first spec.dump_rows rows of this layer, when STRATA_QDH_ROW_DUMP is set (its file is <path>.L<layer>.decode:
+    // a spec's rows are on different layers, and one file per row keeps the loop rows' dumps apart; baby step 27)
     const char* dump_env = std::getenv("STRATA_QDH_ROW_DUMP");
-    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".decode" : std::string();
+    dump_path_ = dump_env != nullptr && dump_env[0] != '\0' ? std::string(dump_env) + ".L" + std::to_string(s.host_layer) + ".decode" : std::string();
     dump_slots_ = dump_path_.empty() ? 0 : s.dump_rows;
     dump_written_ = 0;
     if (!dump_path_.empty()) {
@@ -363,6 +515,8 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.dump_pick = dump_pick_;
     a.dump_w = dump_w_;
     a.dump_slots = (int) dump_slots_;
+    a.dpc = pca_d_ > 0 ? dpc_ + tb * (size_t) pca_d_ : nullptr;
+    a.pca_d = pca_d_;
     return a;
 }
 
@@ -380,10 +534,32 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
     return true;
 }
 
-void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, void* stream) {
+void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream) {
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t Q = (size_t) Q_, K = (size_t) K_, N = (size_t) n, t0 = (size_t) tb;
+    if (pca_d_ > 0) {
+        // baby step 27's supported map: gather the donor's own state at the window's positions and project it to the PCA basis
+        // (host, fp32), then copy the coordinates to the device before the row's launches read them.
+        const size_t D = (size_t) donor_n_embd_, P = (size_t) pca_d_;
+        for (size_t t = 0; t < N; ++t) {
+            const int64_t pos = pos0 + tb + (int64_t) t;
+            float* dst = hdpc_ + (t0 + t) * P;
+            const int32_t j = (pos >= 0 && pos < (int64_t) donor_idx_.size()) ? donor_idx_[(size_t) pos] : -1;
+            if (j < 0 || (size_t) j >= state_map_.size() / (D * 4)) {
+                std::fill(dst, dst + P, 0.0f);
+                continue;
+            }
+            const float* srow = (const float*) state_map_.data() + (size_t) j * D;
+            std::fill(dst, dst + P, 0.0f);
+            for (size_t d = 0; d < D; ++d) {
+                const float xs = srow[d] - pca_mu_[d];
+                const float* v = pca_V_ + d * P;
+                for (size_t p = 0; p < P; ++p) dst[p] += xs * v[p];
+            }
+        }
+        (void) cudaMemcpyAsync(dpc_ + t0 * P, hdpc_ + t0 * P, N * P * 4, cudaMemcpyHostToDevice, st);
+    }
     kernels::qdh_row_pre(args(x_tb, nullptr, nullptr, tb, n), stream);
     // the device part's results to the host, in stream order (the host reads them after the doorbell wait)
     (void) cudaMemcpyAsync(hq_ + t0 * Q, q_ + t0 * Q, N * Q * 4, cudaMemcpyDeviceToHost, st);

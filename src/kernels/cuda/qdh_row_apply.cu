@@ -200,6 +200,26 @@ inline void launch_map(const QdhMapDev& m, const float* in, float* out, const fl
 
 }  // namespace
 
+// The supported map's input (baby step 27): the host's state and the donor's own state (in PCA coordinates) side by side:
+// out[t][o] = sum_k (concat(x[t], dpc[t])[k] - in_mean[k]) * W[k][o] (+ out_mean[o]).  Grid as k_map.
+__global__ void k_smap(const float* x, const float* dpc, int H, int pca_d, const uint16_t* W, int dout, const float* in_mean,
+                       const float* out_mean, float* out, const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int o = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (o >= dout) return;
+    const float* xr = x + (size_t) t * H;
+    const float* dr = dpc + (size_t) t * pca_d;
+    const int din = H + pca_d;
+    float acc = 0.0f;
+    for (int k = 0; k < din; ++k) {
+        const float xk = (k < H ? xr[k] : dr[k - H]) - (in_mean != nullptr ? in_mean[k] : 0.0f);
+        acc += xk * f32_from_f16(W[(size_t) k * dout + o]);
+    }
+    if (out_mean != nullptr) acc += out_mean[o];
+    out[(size_t) t * dout + o] = acc;
+}
+
 void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     if (a.x == nullptr || a.bo == nullptr || a.routed == nullptr || a.g == nullptr || a.counters == nullptr || a.q == nullptr ||
         a.h == nullptr || a.ye == nullptr || a.yb == nullptr || a.pick == nullptr || a.wpick == nullptr || a.slot == nullptr ||
@@ -209,8 +229,11 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int n = a.n;
     k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
-    // map fwd: dense, or U then V through the rank
-    if (a.fwd.rank == 0) {
+    // map fwd: the supported map (the donor's state joins the input), dense, or U then V through the rank
+    if (a.pca_d > 0) {
+        k_smap<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.dpc, a.H, a.pca_d, a.fwd.W,
+                                                                                                       a.Q, a.fwd.in_mean, a.fwd.out_mean, a.q, a.g);
+    } else if (a.fwd.rank == 0) {
         launch_map(a.fwd, a.x, a.q, a.g, n, stream);
     } else {
         QdhMapDev u = a.fwd;
@@ -264,7 +287,10 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int n = a.n;
     k_row_begin<<<(unsigned) n, 1, 0, st>>>(a.g, a.counters, a.dump_n, a.dump_slots, a.slot);
-    if (a.fwd.rank == 0) {
+    if (a.pca_d > 0) {
+        k_smap<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.x, a.dpc, a.H, a.pca_d, a.fwd.W,
+                                                                                                       a.Q, a.fwd.in_mean, a.fwd.out_mean, a.q, a.g);
+    } else if (a.fwd.rank == 0) {
         launch_map(a.fwd, a.x, a.q, a.g, n, stream);
     } else {
         QdhMapDev u = a.fwd;

@@ -2349,6 +2349,24 @@ struct Model::Impl {
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
     std::FILE* dump_l = std::getenv("DS4_DUMP_L") ? std::fopen(std::getenv("DS4_DUMP_L"), "wb") : nullptr;
+    // STRATA_DONOR_STATE_OUT + STRATA_DONOR_STATE_LAYERS (baby step 27): the donor engine's per-token state dump for the
+    // host's supported-map rows: one record [layer, p0, T][T x dim f32] per (dumped layer, chunk), every position.
+    std::FILE* state_f = std::getenv("STRATA_DONOR_STATE_OUT") ? std::fopen(std::getenv("STRATA_DONOR_STATE_OUT"), "wb") : nullptr;
+    std::set<int> state_layers = [] {
+        std::set<int> s;
+        const char* e = std::getenv("STRATA_DONOR_STATE_LAYERS");
+        if (e != nullptr) {
+            std::string str = e;
+            size_t a = 0;
+            while (a < str.size()) {
+                size_t c = str.find(',', a);
+                if (c == std::string::npos) c = str.size();
+                s.insert(std::atoi(str.substr(a, c - a).c_str()));
+                a = c + 1;
+            }
+        }
+        return s;
+    }();
     // DS4_DUMP_S: the sub-steps inside the layers named by DS4_DUMP_S_LAYERS (default 0,1,2,3), records
     // [char name[16], int64 il, p0, T, nbytes][nbytes raw bytes] (window path, the same on CUDA and Metal)
     std::FILE* dump_s = std::getenv("DS4_DUMP_S") ? std::fopen(std::getenv("DS4_DUMP_S"), "wb") : nullptr;
@@ -16699,6 +16717,20 @@ struct Model::Impl {
                 }
                 std::fflush(rtr_f);
             }
+        }
+        if (mi == 0 && state_f != nullptr && state_layers.count(l.il)) {
+            // STRATA_DONOR_STATE_OUT (baby step 27): the router-input state of every token of the chunk at the dumped layers,
+            // records [layer i32, p0 i32, T i32][T x dim f32] - the donor engine's side of the host's supported-map rows
+            // (the same c.x the RTR2 trace records, at every position instead of every rtr_every).
+            std::vector<float> xs((size_t) T * D);
+            CK(cudaMemcpy(xs.data(), c.x, xs.size() * 4, cudaMemcpyDeviceToHost));
+            std::lock_guard<std::mutex> lk(dump_mu);
+            const int32_t lay = (int32_t) l.il, p0i = (int32_t) p0, Tn = (int32_t) T;
+            std::fwrite(&lay, 4, 1, state_f);
+            std::fwrite(&p0i, 4, 1, state_f);
+            std::fwrite(&Tn, 4, 1, state_f);
+            std::fwrite(xs.data(), 4, xs.size(), state_f);
+            std::fflush(state_f);
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;

@@ -267,7 +267,8 @@ bool known_key(const std::string& key) {
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate"};
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace",
+                                        "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
     for (const char* k : kKeys)
         if (key == k) return true;
     return false;
@@ -404,8 +405,13 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     if (!as_int("host_layer", r.host_layer) || !as_int("donor_layer", r.donor_layer) || !as_int("donor_expert", r.donor_expert) ||
         !as_int("donor_top_n", r.donor_top_n) || !as_int("donor_resident", r.donor_resident) ||
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
-        !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows))
+        !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows) ||
+        !as_int("loop_pass", r.loop_pass) || !as_int("replace", r.replace))
         return false;
+    if ((r.loop_pass != 0 && r.loop_pass != 1) || (r.replace != 0 && r.replace != 1)) {
+        err = "qdh row: loop_pass and replace are 0 or 1";
+        return false;
+    }
     if (r.dump_rows < 1) {
         err = "qdh row: dump_rows must be at least 1";
         return false;
@@ -485,6 +491,18 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     r.donor_pack = resolve(dir, kv.at("donor_pack"));
     r.donor_shard_dir = kv.count("donor_shard_dir") != 0 ? resolve(dir, kv.at("donor_shard_dir")) : std::string();
     r.donor_native = kv.count("donor_native") != 0 ? kv.at("donor_native") : std::string();   // a name beside the shard dir, as the pack names shards
+    r.supp_W = kv.count("supp_W") != 0 ? resolve(dir, kv.at("supp_W")) : std::string();
+    r.supp_in_mean = kv.count("supp_in_mean") != 0 ? resolve(dir, kv.at("supp_in_mean")) : std::string();
+    r.supp_out_mean = kv.count("supp_out_mean") != 0 ? resolve(dir, kv.at("supp_out_mean")) : std::string();
+    r.supp_pca_mu = kv.count("supp_pca_mu") != 0 ? resolve(dir, kv.at("supp_pca_mu")) : std::string();
+    r.supp_pca_V = kv.count("supp_pca_V") != 0 ? resolve(dir, kv.at("supp_pca_V")) : std::string();
+    r.donor_state_dir = kv.count("donor_state_dir") != 0 ? resolve(dir, kv.at("donor_state_dir")) : std::string();
+    if (kv.count("supp_W") != 0)
+        for (const char* k : {"supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"})
+            if (kv.count(k) == 0) {
+                err = std::string("qdh row: supp_W needs ") + k;
+                return false;
+            }
     auto path_of = [&](const char* k) { return kv.count(k) != 0 ? resolve(dir, kv.at(k)) : std::string(); };
     r.fwd_W = path_of("fwd_W");
     r.fwd_U = path_of("fwd_U");

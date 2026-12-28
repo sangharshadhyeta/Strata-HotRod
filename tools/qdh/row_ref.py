@@ -61,7 +61,9 @@ KEYS_CHECK = ("donor_n_embd", "donor_n_ff", "donor_n_expert")   # optional check
 KEYS_ROUTER = ("donor_top_n", "donor_renorm", "donor_experts", "donor_resident", "donor_profile")
 KEYS_PATH_REQ = ("donor_pack", "fwd_in_mean", "fwd_out_mean", "bwd_in_mean", "bwd_out_mean")
 KEYS_MAP = ("fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank")   # dense W, or U + V + rank (low rank)
-KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir", "donor_native") + KEYS_PATH_REQ + KEYS_MAP
+KEYS_LOOP = ("loop_pass", "replace")   # baby step 27: the loop row's keys (0/1, optional)
+KEYS_SUPP = ("supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir")   # baby step 27's supported map
+KEYS_ALL = KEYS_INT + ("donor_expert",) + KEYS_CHECK + KEYS_ROUTER + ("weight", "donor_shard_dir", "donor_native") + KEYS_PATH_REQ + KEYS_MAP + KEYS_LOOP + KEYS_SUPP
 
 
 def is_absolute(p: str) -> bool:
@@ -122,6 +124,10 @@ def load_spec(path: str) -> dict:
     for k in KEYS_CHECK:
         s[k] = int(kv[k]) if k in kv else 0
     s["weight"] = float(kv["weight"])
+    s["loop_pass"] = int(kv["loop_pass"]) if "loop_pass" in kv else 0
+    s["replace"] = int(kv["replace"]) if "replace" in kv else 0
+    if s["loop_pass"] not in (0, 1) or s["replace"] not in (0, 1):
+        raise ValueError("loop_pass and replace are 0 or 1")
     if not np.isfinite(s["weight"]) or not (0.0 <= s["weight"] <= 1.0):
         raise ValueError("weight must be a number in [0, 1]")
     if s["host_layer"] < 0 or s["donor_layer"] < 0 or s["donor_expert"] < -1 or s["donor_top_n"] < 0 or s["donor_resident"] < 0:
@@ -137,6 +143,8 @@ def load_spec(path: str) -> dict:
     for k in KEYS_PATH_REQ + KEYS_MAP[:1] + KEYS_MAP[1:3] + KEYS_MAP[4:7] + ("donor_shard_dir", "donor_profile"):
         if k in kv and not k.endswith("rank"):
             s[k] = resolve(kv[k])
+    for k in KEYS_SUPP:   # baby step 27's supported map (optional)
+        s[k] = resolve(kv[k]) if k in kv else ""
     s.update(s_rank)
     s.setdefault("donor_profile", "")
     s.setdefault("donor_shard_dir", "")
@@ -407,6 +415,20 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
     router = spec["donor_top_n"] > 0
     if router and spec["donor_top_n"] > D["top_k"]:
         raise ValueError("donor_top_n %d is above the donor's top-k %d" % (spec["donor_top_n"], D["top_k"]))
+    # baby step 27's supported map: the donor's own state (in PCA coordinates) joins the host's state at the row's input
+    supp = None
+    if spec["supp_W"]:
+        in_mean = np.load(spec["supp_in_mean"], allow_pickle=False).astype(np.float32)
+        din_s = in_mean.size
+        supp = {"W": np.load(spec["supp_W"], allow_pickle=False).astype(np.float32),
+                "in_mean": in_mean,
+                "out_mean": np.load(spec["supp_out_mean"], allow_pickle=False).astype(np.float32),
+                "mu": np.load(spec["supp_pca_mu"], allow_pickle=False).astype(np.float32),
+                "V": np.load(spec["supp_pca_V"], allow_pickle=False).astype(np.float32)}
+        if supp["W"].shape != (din_s, Q):
+            raise ValueError("supp_W is %s, want [%d, %d]" % (supp["W"].shape, din_s, Q))
+        if supp["V"].shape != (Q, din_s - H):
+            raise ValueError("supp_pca_V is %s, want [%d, %d]" % (supp["V"].shape, Q, din_s - H))
     if not router:
         cand = [spec["donor_expert"]]
     elif spec["donor_profile"]:
@@ -428,7 +450,7 @@ def load_row(spec: dict, host_n_embd: int) -> dict:
         "fwd_in": load_npy(spec["fwd_in_mean"], (H,)), "fwd_out": load_npy(spec["fwd_out_mean"], (Q,)),
         "bwd_in": load_npy(spec["bwd_in_mean"], (Q,)), "bwd_out": load_npy(spec["bwd_out_mean"], (H,)),
         "g": np.float32(spec["weight"]), "fixed_e": spec["donor_expert"],
-        "picks": 0, "missed": 0,
+        "supp": supp, "picks": 0, "missed": 0,
     }
 
 
@@ -477,10 +499,19 @@ def donor_ye(R: dict, q: np.ndarray) -> np.ndarray:
     return ye.astype(np.float32)
 
 
-def row_y(R: dict, x: np.ndarray) -> np.ndarray:
-    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights)."""
+def row_y(R: dict, x: np.ndarray, dstate: np.ndarray = None) -> np.ndarray:
+    """y (unweighted) for x [n, H] (float32): the map, the donor's expert(s), the map back.  R["log"] gets each row's (picks, weights).
+    With the supported map (R["supp"]), dstate [n, donor_n_embd] is the donor's own state at the token: it enters as its top
+    PCA components beside the host's state (the engine gathers them per position; the check passes them by position)."""
     x = np.asarray(x, dtype=np.float32).reshape(-1, R["H"])
-    q = map_apply(R["fwd"], x, R["fwd_in"], R["fwd_out"])
+    if R["supp"] is not None:
+        S = R["supp"]
+        if dstate is None:
+            raise ValueError("the spec has a supported map but no donor states were given")
+        dpc = ((np.asarray(dstate, dtype=np.float32).reshape(-1, S["mu"].size) - S["mu"]) @ S["V"]).astype(np.float32)
+        q = map_apply({"W": S["W"]}, np.hstack([x, dpc]), S["in_mean"], S["out_mean"])
+    else:
+        q = map_apply(R["fwd"], x, R["fwd_in"], R["fwd_out"])
     ye = np.stack([donor_ye(R, q[t]) for t in range(q.shape[0])])
     return map_apply(R["bwd"], ye, R["bwd_in"], R["bwd_out"])
 
@@ -834,7 +865,7 @@ def read_dump(path: str) -> dict:
     return out
 
 
-def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
+def check_dump(dump_path: str, spec_path: str, quiet: bool = False, state_dir: str = "", pos: list = None) -> dict:
     """The engine's dump against this reference: y recomputed from the dumped x with the spec's maps, candidates and router.  Per row:
     max |dy|, relative error (max |dy| against max |y| of the engine's row), cosine, and whether the picks and weights agree.  Pooled
     over all rows: the relative error of the whole block (||dy|| / ||y||) and the cosine of the flattened rows.  The engine's prompt
@@ -845,7 +876,27 @@ def check_dump(dump_path: str, spec_path: str, quiet: bool = False) -> dict:
     sp = load_spec(spec_path)
     R = load_row(sp, D["H"])
     R["log"] = []
-    y_ref = row_y(R, D["x"])
+    # baby step 27's supported map: the donor's own state at each dumped row's position (donor_idx.bin + state_L<L>.bin)
+    dstate = None
+    if R["supp"] is not None:
+        sdir = state_dir or sp["donor_state_dir"]
+        if not sdir:
+            raise ValueError("the spec has a supported map but no donor states (give --state-dir or donor_state_dir)")
+        if pos is None:
+            raise ValueError("the supported map needs --pos: the host position of each dumped row")
+        with open(os.path.join(sdir, "donor_idx.bin"), "rb") as f:
+            import struct
+            donor_idx = np.frombuffer(f.read(), dtype="<i4")
+        Dn = R["Q"]
+        with open(os.path.join(sdir, "state_L%d.bin" % sp["donor_layer"]), "rb") as f:
+            states = np.frombuffer(f.read(), dtype="<f4").reshape(-1, Dn)
+        dstate = np.zeros((D["n"], Dn), dtype=np.float32)
+        for t in range(D["n"]):
+            j = donor_idx[pos[t]] if pos[t] >= 0 and pos[t] < len(donor_idx) else -1
+            if 0 <= j < len(states):
+                dstate[t] = states[j]
+        print("donor states: %d rows gathered from %s (donor layer %d, %d states)" % (D["n"], sdir, sp["donor_layer"], len(states)))
+    y_ref = row_y(R, D["x"], dstate)
     worst = 0.0
     cos_min = 1.0
     picks_ok = 0
@@ -883,8 +934,11 @@ def main() -> int:
         cp.add_argument("--quiet", action="store_true", help="no per-row lines, only the summary")
         cp.add_argument("--tol", type=float, default=None,
                         help="a bar on the worst per-row relative error: exit 1 when it is above this. Default: report only, exit 0")
+        cp.add_argument("--state-dir", default="", help="baby step 27: the donor engine's state dump (donor_idx.bin + state_L<L>.bin)")
+        cp.add_argument("--pos", default="", help="baby step 27: the host position of each dumped row, comma separated (default 0..n-1)")
         ca = cp.parse_args(sys.argv[2:])
-        res = check_dump(ca.dump, ca.spec, ca.quiet)
+        pos = [int(t) for t in ca.pos.split(",")] if ca.pos else None
+        res = check_dump(ca.dump, ca.spec, ca.quiet, ca.state_dir, pos)
         if ca.tol is None:
             return 0
         verdict = res["worst_rel"] <= ca.tol

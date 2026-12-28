@@ -63,6 +63,9 @@ public:
     bool pool() const { return pool_; }
     int64_t host_layer() const { return host_layer_; }
     int64_t donor_layer() const { return donor_layer_; }
+    /// baby step 27: the row is a loop row (runs only on the extra passes of a looping window) and/or in replace mode
+    bool loop_pass() const { return loop_pass_; }
+    bool replace() const { return replace_; }
     int64_t n_embd() const { return H_; }
     float spec_weight() const { return weight_; }
     /// The device bytes this row holds (VRAM).
@@ -89,7 +92,8 @@ public:
     bool set_weights(const std::vector<float>& g, std::string& err);
 
     /// Pool rows, captured (see the header): the device part before the host compute, for window rows [tb, tb + n).  `x_tb` = mixed_ + tb * H.
-    void pre_launch(int64_t tb, int n, const float* x_tb, void* stream);
+    /// `pos0` = the window's first position in the segment (baby step 27: the supported map's donor state is gathered at pos0 + tb + t).
+    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream);
     /// Pool rows, captured: the device part after the host compute (after the combine that forms bo_tb).
     void post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream);
     /// Pool rows, host (not captured): the host compute of the picks of window rows [tb, tb + n), after pre_launch's copies have landed
@@ -122,6 +126,17 @@ private:
     DemandGate demand_gate_;                     ///< its state machine (demand_gate.hpp); the state is mirrored in g
     int64_t host_layer_ = -1, donor_layer_ = -1, H_ = 0, Q_ = 0, F_ = 0, NE_ = 0, K_ = 0, C_ = 0, max_t_ = 0, rmax_ = 0;
     float weight_ = 0.0f;
+    bool loop_pass_ = false, replace_ = false;   ///< baby step 27: the row's spec keys loop_pass / replace
+    // baby step 27's supported map: the donor's own state at the current token (donor_state_dir), gathered and projected on the host
+    int pca_d_ = 0;                        ///< the donor state's PCA width (0: no supported map, the plain fwd map)
+    int64_t donor_n_embd_ = 0;             ///< the donor state's width (the bwd map's output)
+    float* pca_mu_ = nullptr;              ///< [donor_n_embd] host: the donor state's PCA centre
+    float* pca_V_ = nullptr;               ///< [donor_n_embd][pca_d] host: the PCA basis
+    std::vector<float> pca_mu_v_, pca_V_v_;   ///< their storage (pca_mu_/pca_V_ point into these)
+    float* hdpc_ = nullptr;                ///< pinned [max_t][pca_d]: the projected donor states
+    float* dpc_ = nullptr;                 ///< device [max_t][pca_d]
+    std::vector<uint8_t> state_map_;       ///< the partner layer's donor states, mapped [n_tokens][donor_n_embd] float32
+    std::vector<int32_t> donor_idx_;       ///< [n_host] the donor token index of each host position (-1: none)
     size_t device_bytes_ = 0, host_bytes_ = 0;
     int renorm_ = 0;
     float min_prob_ = 0.0f;

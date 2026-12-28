@@ -61,6 +61,11 @@ struct QdhRowArgs {
     int32_t* pick = nullptr;         ///< [n][K] the picks (fixed mode: the expert, written by the host once)
     float* wpick = nullptr;          ///< [n][K] the weights (fixed mode: 1, written by the host once)
     int32_t* slot = nullptr;         ///< [n] the dump slot of the row (-1: none)
+    // baby step 27's supported map: the donor's own state at the current token, in PCA coordinates ([n][pca_d], device).  When pca_d > 0,
+    // the row's donor input q = (concat(x, dpc) - in_mean) @ W + out_mean with the fwd map's W (din = H + pca_d); the donor state itself
+    // is gathered and projected on the host (DecodeRow::pre_launch) and copied here.
+    const float* dpc = nullptr;
+    int pca_d = 0;
     // counters and dump (not offset)
     uint32_t* counters = nullptr;    ///< [8]: rows applied, rows seen, picks, picks missed, rows skipped by min_prob (accumulated); 5-7 unused
     uint32_t* dump_n = nullptr;      ///< the dump slot counter (null: no dump)

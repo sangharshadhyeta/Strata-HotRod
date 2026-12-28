@@ -178,6 +178,10 @@ def main():
         Dk = donor_stale_rows(recB, M, idxB[M], Y, b2a, posmap, common, ks)
         # the donor state's PCA basis (the owner's design: the donor state enters as its top components)
         mu, V = A.pca_basis(Y[tr], args.pca)
+        # baby step 27: save the basis, so the engine's supported-map row projects the LIVE donor state with the same coordinates
+        # the map was fitted with (the donor engine's dump is not this trace's rows)
+        np.save(os.path.join(args.out, "L%02d_M%02d_pca_mu.npy" % (L, M)), mu)
+        np.save(os.path.join(args.out, "L%02d_M%02d_pca_V.npy" % (L, M)), V)
         Yp = (Y - mu) @ V                                   # [n, p] the same-token donor state in PCA coordinates
 
         def fit(X, mask=None):

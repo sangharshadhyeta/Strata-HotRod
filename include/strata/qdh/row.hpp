@@ -56,6 +56,21 @@ struct RowSpec {
     int64_t donor_n_ff_req = 0;     ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_expert_req = 0; ///< optional check against the donor GGUF and the pack header (0: not given)
     float weight = 0.0f;            ///< g, in [0, 1]
+    /// baby step 27 (the donor row in the extra loop pass): 1 = the row is a LOOP row.  It runs only on the extra passes (pass > 0) of a
+    /// looping window - with STRATA_LOOP_SKIP=detector, only when the loop detector fired on the window (the plain window runs the plain
+    /// graph, whose steps are all pass 0, so the row never runs there).  The normal pass stays pure host.
+    int64_t loop_pass = 0;
+    /// baby step 27: 1 = REPLACE mode.  The row's share replaces the host's routed experts at the hooked layer for the window's tokens:
+    /// bo += g * (y - routed) with g = weight, so weight 1 overwrites the host's routed output with the donor's translated mixture (the
+    /// shared expert stays).  A replace row runs on every token of its window (no demand gate, no min_prob skip): the host's experts are
+    /// replaced, not added beside.
+    int64_t replace = 0;
+    /// baby step 27's supported map (step 26's same-token form): the row's donor input is the host's state AND the donor's own state at
+    /// the current token, projected to its top components: q = (concat(x, (donor_state - pca_mu) @ pca_V) - supp_in_mean) @ supp_W +
+    /// supp_out_mean.  The donor state comes from the donor engine's dump (donor_state_dir: donor_idx.json maps each host token position
+    /// to the donor's token index, state_L<L>.bin holds [n_tokens][donor_n_embd] float32 per dumped donor layer).  Given supp_W, the
+    /// row's fwd map is not used (the supported map replaces it); the bwd map still translates the donor experts' output back.
+    std::string supp_W, supp_in_mean, supp_out_mean, supp_pca_mu, supp_pca_V, donor_state_dir;
     /// demand gate (spec key `gate`, demand_gate.hpp): signal 0 = no gate (the row is always on); signal 1 = entropy, the row runs only while
     /// the gate is on (its weight is 0 otherwise, so the row adds nothing and computes nothing)
     DemandGateParams gate;
