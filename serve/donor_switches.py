@@ -194,6 +194,10 @@ def switches() -> dict:
                                  "help": "A missing DeepSeek expert may be replaced by one already in RAM. Off: one test answered wrongly with it on.",
                                  "write": "env", "on": "1", "off": "0", "topic": "quality", "group": GROUP_PREFIX + "quality",
                                  "block": BLOCK, "not_arch": "deepseek41"}
+    out["STRATA_QDH_STANDIN_RANK"] = {"kind": "toggle", "default": True, "title": "Stand-in rank from all experts", "restart": "reload",
+                                      "help": "On: rank a DeepSeek pick among all experts running. Off: among DeepSeek's own.",
+                                      "write": "env", "on": "1", "off": "0", "topic": "quality", "group": GROUP_PREFIX + "quality",
+                                      "block": BLOCK, "not_arch": "deepseek41"}
     return out
 
 
