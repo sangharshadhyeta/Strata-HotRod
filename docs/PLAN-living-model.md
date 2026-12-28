@@ -968,6 +968,11 @@ its own usual (running mean) level at that rank; a further donor pick comes in w
 at the first loss.  The donor's share of the layer is the host weight it displaces.  The loop detector brings all 6 in.
 No learner yet: later a learner replaces the comparison and learns from both sides.
 
+**Change (owner, 28 Dec, later): no forced donor expert.**  The first donor pick must also be surer than usual (measured
+against the host's weakest rank), so a layer can run none; the host still keeps at least one.  Run donor experts only when
+needed, and fit maps for all 40 host layers.  Written, not yet built or tested.  The text above and the results below are
+the earlier rule with one donor expert always running.
+
 **Built.** Branch `conf-share` (GitHub), worktree `Strata-share`; spec key `share_conf`.  Return maps refitted to the host's
 routed expert output (layer 14 R2 0.432, layer 18 0.245); the earlier ones translated into the router's input and did not
 measure the donor's contribution.
@@ -992,6 +997,14 @@ under the donor engine's rank rule (ranks 0-1 exact, rank 2 within 1 logit, lowe
 
 **Open.** Buttons for the share rule and stand-ins on the About page; per-slot correctness with two parallel requests; the
 loop-detector path.
+
+### Donor experts on the tiers (owner, 28 Dec; not built)
+
+There is NOTHING NEW to design: donor experts go through the host's existing tiered pipeline.  An expert the router asks for
+that is in VRAM is computed on the GPU; if it is not, it is computed on the CPU from RAM, read from SSD when needed; the same
+cache, swapping, look-ahead learner and settings.  Donor experts are more experts in that pipeline; the only donor-specific
+part is that their GPU/CPU kernels read their own format (they exist in the donor engine).  RAM-only donor compute is the
+wrong design.  At most 6 donor experts run per layer, with one spare GPU slot.
 
 ## The branch's purpose and the two signals (owner, 25 Dec)
 

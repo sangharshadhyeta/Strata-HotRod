@@ -647,7 +647,7 @@ def solve_direction(Gin, Cxy, tout, sout, n, ranks, lams, forced_rank: int = 0) 
     eigen-directions of the training Gram, B_r = (V_r' C) / (w_r + lam * mean(w_r)), W = V_r B_r.  forced_rank: only that rank."""
     dx = Gin.shape[1]
     w, V = np.linalg.eigh(Gin[TR])
-    w, V = np.maximum(w[::-1], 0.0), V[:, ::-1]
+    w, V = np.maximum(w[::-1], 0.0), np.ascontiguousarray(V[:, ::-1])   # contiguous: a reversed view keeps @ off BLAS (hours)
     Ct = V.T @ Cxy[TR]
     cand = [min(forced_rank, dx)] if forced_rank else sorted({min(r, dx) for r in ranks} | {dx})
     has_val = n[VA] > 0
