@@ -155,12 +155,28 @@ jobs:
           assert os.name == 'nt', 'Windows runner required'
           import subprocess
           root = Path('package'); root.mkdir()
-          # Ship the original project files, including its unmodified Windows setup scripts.
-          # git archive writes a temporary archive outside the deliverable; it is extracted, not nested.
-          subprocess.check_call(['git', 'archive', '--format=zip', '-o', 'source-snapshot.zip', 'HEAD'])
-          with zipfile.ZipFile('source-snapshot.zip') as source:
-              source.extractall(root)
-          Path('source-snapshot.zip').unlink()
+          # Export tracked project sources only. Keep the upstream installer and runtime data intact.
+          excludes = ('docs', 'doc', 'bench', 'benchmarks', 'tests', '.github', '.gitignore',
+                      '.gitattributes', '.gitmodules', 'third_party/llama.cpp')
+          snapshot = Path('source-snapshot.zip')
+          subprocess.check_call(['git', 'archive', '--format=zip', '-o', str(snapshot), 'HEAD', '--', '.',
+                                 *[':(exclude)' + name for name in excludes]])
+          with zipfile.ZipFile(snapshot) as source:
+              for entry in source.infolist():
+                  path = Path(entry.filename)
+                  if entry.is_dir() or path.suffix.lower() in ('.zip', '.md', '.rst', '.pyc'):
+                      if not path.name.upper().startswith(('LICENSE', 'NOTICE', 'COPYING')):
+                          continue
+                  source.extract(entry, root)
+          snapshot.unlink()
+
+          # setup.get_llama_cpp checks ggml as well as gguf-py. Use the pinned checkout from this build.
+          llama = Path('third_party/llama.cpp')
+          for part in ('ggml', 'gguf-py'):
+              shutil.copytree(llama / part, root / llama / part,
+                              ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.zip', 'tests', 'docs', 'bench'),
+                              dirs_exist_ok=True)
+          shutil.copy2(llama / 'LICENSE', root / llama / 'LICENSE')
           out = root / 'engine'; out.mkdir(exist_ok=True)
           ext = '.exe'
           for name in ('strata', 'strata-gguf', 'strata-dequant', 'strata-plan'):
@@ -205,14 +221,14 @@ jobs:
           archs = sorted({int(x.split('-')[0]) for x in os.environ['CUDA_ARCHS'].split(';')})
           metadata = dict(version=version, source='prebuilt', backend='cuda',
                           archs=archs, ptx=True, portable=True, cuda=os.environ['CUDA_VERSION'],
-                          commit=os.environ['GITHUB_SHA'], vision='cpu')
+                          commit=os.environ['GITHUB_SHA'], vision='cpu', vision_archs=[])
           (out / 'BUILD.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
           (root / 'PORTABLE-README.txt').write_text(
               'Strata-HotRod Windows x64 CUDA package\n'
-              'This archive contains the original project files and a prebuilt CUDA 13 engine in engine/.\n'
+              'This archive contains the project sources and a prebuilt CUDA 13 engine in engine/.\n'
               'Extract once and use the original START-HERE.bat exactly as in the project documentation.\n'
-              'It uses the original setup.py and can install Python and dependencies as usual.\n'
-              'No Git clone, CUDA Toolkit or local compiler is needed for supported GPUs.\n'
+              'START-HERE.bat uses system Python 3.10+ and creates .venv. Setup may download dependencies.\n'
+              'For the bundled engine use CUDA 13 on a compatible GPU. Do not select --build.\n'
               'Requires a compatible NVIDIA driver, AVX2 x64 CPU and model files.\n'
               'The original installer decides which models and workflows are supported.\n'
               'No model-specific launchers, defaults or setup changes are included.\n'
@@ -284,8 +300,11 @@ jobs:
               'engine/' + kq, 'engine/BUILD.json', 'engine/LICENSE-Strata.txt',
               'engine/LICENSE-llama.cpp.txt', 'PORTABLE-README.txt', 'MANIFEST.json',
               'START-HERE.bat', 'SETUP.bat', 'UPDATE.bat', 'setup.py', 'requirements.txt',
-              'CMakeLists.txt', 'serve/server.py', 'tools/iq_pack.py', 'tools/mtp_rt_any.py'}
+              'third_party/llama.cpp/ggml/CMakeLists.txt', 'third_party/llama.cpp/gguf-py/gguf/__init__.py',
+              'tools/_paths.py', 'tools/make_profile.py', 'CMakeLists.txt', 'serve/server.py', 'tools/iq_pack.py', 'tools/mtp_rt_any.py'}
           files = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+          assert not any(n.startswith(('docs/', 'bench/', 'benchmarks/', '.github/', 'python/', '.venv/'))
+                         or n.lower().endswith(('.zip', '.pyc')) for n in files)
           assert required <= files, f'Missing files: {required - files}'
           assert any(n.startswith('engine/LICENSE-NVIDIA.') for n in files), 'CUDA license missing'
           assert not any(Path(n).name.lower() in ('nvcuda.dll', 'libcuda.so', 'libcuda.so.1') for n in files)
@@ -309,12 +328,28 @@ jobs:
           sysdir = system / 'System32'
           env['PATH'] = os.pathsep.join(map(str, (engine, sysdir, system)))
           assert not (root / 'portable.py').exists(), 'Unexpected custom launcher'
-          # The unmodified installer must recognize this exact prebuilt engine without a download or build.
-          subprocess.run([sys.executable, 'setup.py', '--help'], cwd=root, env=env, check=True, timeout=90)
-          subprocess.run([sys.executable, '-c',
-              "import setup; assert setup.get_prebuilt(None, {'arch': 89}, 'none') == setup.ROOT / 'engine'"],
-              cwd=root, env=env, check=True, timeout=90)
-          print('PASS: original setup detects and reuses the packaged engine')
+          # Test the same lookup used by both packers in a clean venv, with no development checkout.
+          env.pop('STRATA_GGUF_PY', None)
+          subprocess.run([sys.executable, '-m', 'venv', '.venv'], cwd=root, check=True)
+          py = str(root / '.venv/Scripts/python.exe')
+          subprocess.run([py, '-m', 'pip', 'install', '--only-binary=:all:', '-r', 'requirements.txt'],
+                         cwd=root, check=True)
+          subprocess.run([py, 'setup.py', '--help'], cwd=root, env=env, check=True, timeout=90)
+          subprocess.run([py, '-c', """
+          import sys, setup
+          from unittest.mock import patch
+          from pathlib import Path
+          sys.path.insert(0, 'tools')
+          import _paths
+          with patch.object(setup, 'download', side_effect=AssertionError('Unexpected download')):
+              llama = setup.get_llama_cpp()
+              assert Path(_paths.gguf_py()) == llama / 'gguf-py'
+              _paths.add_gguf_py()
+              import gguf
+              assert Path(gguf.__file__).is_relative_to(llama / 'gguf-py')
+              assert setup.get_prebuilt(None, {'arch': 89}, 'none') == setup.ROOT / 'engine'
+          """], cwd=root, env=env, check=True, timeout=90)
+          print('PASS: clean venv finds packaged gguf-py and prebuilt engine')
           runtime = list(engine.glob('cudart64_*.dll'))
           assert runtime and (engine / 'cublas64_13.dll').is_file() and (engine / 'cublasLt64_13.dll').is_file()
           import pefile
