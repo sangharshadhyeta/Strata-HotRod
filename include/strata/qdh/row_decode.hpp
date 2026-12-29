@@ -93,7 +93,8 @@ public:
 
     /// Pool rows, captured (see the header): the device part before the host compute, for window rows [tb, tb + n).  `x_tb` = mixed_ + tb * H.
     /// `pos0` = the window's first position in the segment (baby step 27: the supported map's donor state is gathered at pos0 + tb + t).
-    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w = nullptr, int KH = 0);
+    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w = nullptr, int KH = 0,
+                    const float* ple_tb = nullptr);
     /// share_conf: the detector's verdict for the next window (queued on `stream` before the window's graph).
     void set_fired(bool fired, void* stream);
     /// Pool rows, captured: the device part after the host compute (after the combine that forms bo_tb).
@@ -143,7 +144,13 @@ private:
     int renorm_ = 0;
     float min_prob_ = 0.0f;
     // device: the maps and the experts (fp16, and fp32 means)
-    kernels::QdhMapDev fwd_dev_, bwd_dev_;
+    kernels::QdhMapDev fwd_dev_, bwd_dev_, fwd_ple_dev_;
+    float* fwd_ple_in_ = nullptr;
+    uint16_t* fwd_ple_W_ = nullptr;
+    kernels::QdhMapDev fwd_eng_dev_;
+    uint16_t* fwd_eng_W_ = nullptr;
+    float* eng_ = nullptr;   ///< [max_t][din] the window's Engram values
+    float map_score_ = 1.0f;
     float *fwd_in_ = nullptr, *fwd_out_ = nullptr, *bwd_in_ = nullptr, *bwd_out_ = nullptr;
     uint16_t *fwd_W_ = nullptr, *fwd_U_ = nullptr, *fwd_V_ = nullptr, *bwd_W_ = nullptr, *bwd_U_ = nullptr, *bwd_V_ = nullptr;
     uint16_t *gate_ = nullptr, *up_ = nullptr, *down_ = nullptr, *router_w_ = nullptr;   // gate/up/down: v2 only

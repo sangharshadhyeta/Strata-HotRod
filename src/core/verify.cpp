@@ -1,4 +1,5 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
+#include "strata/qdh/engram_feed.hpp"
 #include "strata/core/engine_scope.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/kernels/proj_lora.hpp"
@@ -2730,18 +2731,24 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         }
     }
 }
+// The donor's Engram rows of a window's tokens, filled where the table rows are gathered.  prev: the two tokens before tokens[0].
+static void engram_window(const int32_t* tokens, int T, const int32_t prev[2]) {
+    if (!strata::qdh::engram_feed_on()) return;
+    for (int t = 0; t < T; ++t)
+        strata::qdh::engram_feed_row(t, t >= 2 ? tokens[t - 2] : t == 1 ? prev[1] : prev[0], t >= 1 ? tokens[t - 1] : prev[1], tokens[t]);
+}
 // Between windows (before the window's graph is launched on `cs`): each row's dump poll, and the pool update (no-op for a v2 row).
 void qdh_between_windows() {
     for (auto& d : g_qdh_decs) d->poll_dump();
 }
 // Pool rows (v3): the device part before the host's expert compute, at the router stage of layer l (before the doorbell); and the host's
 // compute of the picks, after the layer's doorbell wait and before the pool call of the layer.  Unset or no pool row: nothing.
-void qdh_pre_stage(int64_t l, int64_t tb, int n, const float* x_tb, cudaStream_t cs, int pass, int64_t pos0, const float* host_w, int KH) {
+void qdh_pre_stage(int64_t l, int64_t tb, int n, const float* x_tb, cudaStream_t cs, int pass, int64_t pos0, const float* host_w, int KH, const float* ple_tb) {
     for (auto& d : g_qdh_decs)
         // Baby step 27: a loop row's device part runs with its pass (the post that fills the dump is skipped on pass 0, so the
         // slot-taking pre must be too - otherwise pass 0 takes the slots and the dump stays zero).  pos0: the window's first
         // position, for the supported map's donor-state gather.
-        if (d->pool() && d->host_layer() == l && n > 0 && !(d->loop_pass() && pass == 0)) d->pre_launch(tb, n, x_tb, pos0, cs, host_w, KH);
+        if (d->pool() && d->host_layer() == l && n > 0 && !(d->loop_pass() && pass == 0)) d->pre_launch(tb, n, x_tb, pos0, cs, host_w, KH, ple_tb);
 }
 void qdh_host_hop(int64_t l, int64_t tb, int n, int pass) {
     for (auto& d : g_qdh_decs)
@@ -6366,7 +6373,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    mixed_ + (size_t) tb * N, (int) l, K, N, sp_.x, sp_.w, sp_.flag, cs);
         }
         if (!stage_mark(cs, kStRouter, err)) return false;
-        qdh_pre_stage(l, tb, n, mixed_ + (size_t) tb * N, cs, pass, last_pos0_, w_ + tb * K, (int) K);   // QDH pool rows: the donor's device part before the doorbell (no-op unless a pool row)
+        qdh_pre_stage(l, tb, n, mixed_ + (size_t) tb * N, cs, pass, last_pos0_, w_ + tb * K, (int) K,
+                      (ss.ple.ready() && ple_stage()) ? ple_ + (size_t) tb * N : nullptr);   // QDH pool rows: the donor's device part before the doorbell (no-op unless a pool row)
         if (ar_on()) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
@@ -8489,6 +8497,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (ar_on() && !test_stall) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
+            engram_window(tokens, T, ss.ple_prev);
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 (void) release_gpu_waits(5000);   // the graph is launched and spins on *flag: let it finish, or nothing ever will
                 return false;
@@ -8635,6 +8644,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
             const Clock::time_point tp = Clock::now();
+            engram_window(tokens, T, ss.ple_prev);
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 (void) release_gpu_waits(5000);   // layer 0's flags are up, *flag is not: the launched graph would spin forever
                 return false;
@@ -11038,6 +11048,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
                 prev[1] = tokens[t - 1];
             }
             ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            strata::qdh::engram_feed_row(t, prev[0], prev[1], tokens[t]);
         }
         if (!ss_->ple.table->gather_batch(ple_rows, (size_t) S, h_ple_, err)) return false;
     }
@@ -11681,6 +11692,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        engram_window(h_tok_, T, pl_prev_);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
         ms_host += ms_since(tp);

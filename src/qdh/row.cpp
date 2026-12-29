@@ -268,7 +268,7 @@ bool known_key(const std::string& key) {
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
                                         "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf", "standin", "standin_floor", "standin_edge", "standin_budget", "standin_wmax",
-                                        "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
+                                        "fwd_ple_W", "fwd_ple_mean", "fwd_eng_W", "eng_lookup", "eng_pack", "eng_layer", "map_score", "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
     for (const char* k : kKeys)
         if (key == k) return true;
     return false;
@@ -505,6 +505,10 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
             r.donor_profile = resolve(dir, kv.at("donor_profile"));
         }
     }
+    if (kv.count("map_score") != 0 && (!parse_float(kv.at("map_score"), r.map_score) || r.map_score < 0.0f || r.map_score > 1.0f)) {
+        err = "qdh row: 'map_score' must be a number in [0, 1]: " + kv.at("map_score");
+        return false;
+    }
     if (!parse_float(kv.at("weight"), r.weight) || r.weight < 0.0f || r.weight > 1.0f) {
         err = "qdh row: 'weight' must be a number in [0, 1]: " + kv.at("weight");
         return false;
@@ -530,6 +534,22 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     r.fwd_V = path_of("fwd_V");
     r.fwd_in_mean = path_of("fwd_in_mean");
     r.fwd_out_mean = path_of("fwd_out_mean");
+    r.fwd_ple_W = path_of("fwd_ple_W");
+    r.fwd_ple_mean = path_of("fwd_ple_mean");
+    r.fwd_eng_W = path_of("fwd_eng_W");
+    r.eng_lookup = path_of("eng_lookup");
+    r.eng_pack = path_of("eng_pack");
+    int64_t eg = r.eng_layer;
+    if (!as_int("eng_layer", eg)) return false;
+    r.eng_layer = (int) eg;
+    if (!r.fwd_eng_W.empty() && (r.eng_lookup.empty() || r.eng_pack.empty() || kv.count("fwd_W") == 0 || kv.count("supp_W") != 0)) {
+        err = "qdh row: fwd_eng_W needs eng_lookup, eng_pack, a dense fwd_W and no supp_W";
+        return false;
+    }
+    if (r.fwd_ple_W.empty() != r.fwd_ple_mean.empty() || (!r.fwd_ple_W.empty() && (kv.count("fwd_W") == 0 || kv.count("supp_W") != 0))) {
+        err = "qdh row: fwd_ple_W and fwd_ple_mean come together, with a dense fwd_W and no supp_W";
+        return false;
+    }
     r.bwd_W = path_of("bwd_W");
     r.bwd_U = path_of("bwd_U");
     r.bwd_V = path_of("bwd_V");
@@ -904,6 +924,12 @@ bool QdhRow::open(const RowSpec& s, int64_t host_n_embd, std::string& err) {
     if (!load_map(fwd_, H, Q, s.fwd_rank, s.fwd_W, s.fwd_U, s.fwd_V, s.fwd_in_mean, s.fwd_out_mean) ||
         !load_map(bwd_, Q, H, s.bwd_rank, s.bwd_W, s.bwd_U, s.bwd_V, s.bwd_in_mean, s.bwd_out_mean))
         return false;
+    fwd_ple_ = Map{};
+    if (!s.fwd_ple_W.empty()) {
+        fwd_ple_.din = H;
+        fwd_ple_.dout = Q;
+        if (!load_npy_f32(s.fwd_ple_W, H * Q, fwd_ple_.W, err) || !load_npy_f32(s.fwd_ple_mean, H, fwd_ple_.in_mean, err)) return false;
+    }
 
     spec_ = s;
     H_ = H;

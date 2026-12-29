@@ -41,12 +41,17 @@ struct QdhRowArgs {
     int n = 0;                       ///< rows of this call
     // the maps and the experts (device, fixed for the life of the row)
     QdhMapDev fwd, bwd;
+    QdhMapDev fwd_eng;               ///< the Engram input of the fwd map (W null: none)
+    const float* eng = nullptr;      ///< [n][fwd_eng.din] the rows' Engram values
+    QdhMapDev fwd_ple;               ///< the table input of the fwd map (W null: none)
+    const float* ple = nullptr;      ///< [n][H] the host's n-gram table values of the rows' tokens
     const uint16_t* gate = nullptr;  ///< [C][F][Q] (C candidates)
     const uint16_t* up = nullptr;    ///< [C][F][Q]
     const uint16_t* down = nullptr;  ///< [C][Q][F]
     const int32_t* slot_of = nullptr;///< [NE] the candidate slot of each donor expert, -1 when not a candidate
     const uint16_t* router = nullptr;///< [NE][Q] (router mode; null in fixed mode)
     int renorm = 0;                  ///< 0: softmax weights p; 1: renormalised (donor_renorm 1); 2: unit weights w = 1 per pick (pool mode, no scale)
+    float map_score = 1.0f;          ///< share_conf: sqrt of the map score: scales the donor pick's "surer than usual" ratio
     float min_prob = 0.0f;           ///< router mode: a row whose top pick has p < min_prob is skipped (no weights, no add; counter 4); 0: never
     int32_t* skip = nullptr;         ///< [n] (router mode, pool): 1 when the row was skipped by min_prob; null: no skip flag
     uint32_t* hist = nullptr;        ///< [NE] (router mode): the picks of each donor expert, accumulated (null: none; unused by the pool)

@@ -13,7 +13,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include "strata/qdh/engram_feed.hpp"
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -86,7 +88,7 @@ void DecodeRow::release() {
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
                     (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
                     (void**) &dump_pick_, (void**) &dump_n_, (void**) &dpc_,
-                    (void**) &share_, (void**) &crank_, (void**) &cweight_, (void**) &usual_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
+                    (void**) &fwd_ple_in_, (void**) &fwd_ple_W_, (void**) &fwd_eng_W_, (void**) &eng_, (void**) &share_, (void**) &crank_, (void**) &cweight_, (void**) &usual_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
@@ -104,6 +106,8 @@ void DecodeRow::release() {
     pca_d_ = 0;
     donor_n_embd_ = 0;
     fwd_dev_ = kernels::QdhMapDev{};
+    fwd_ple_dev_ = kernels::QdhMapDev{};
+    fwd_eng_dev_ = kernels::QdhMapDev{};
     bwd_dev_ = kernels::QdhMapDev{};
     src_.reset();
     tier_.reset();
@@ -261,6 +265,40 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     if (!map_up(fm, &fwd_W_, &fwd_U_, &fwd_V_, &fwd_in_, &fwd_out_, fwd_dev_, "the host -> donor map") ||
         !map_up(bm, &bwd_W_, &bwd_U_, &bwd_V_, &bwd_in_, &bwd_out_, bwd_dev_, "the donor -> host map"))
         return false;
+
+    map_score_ = std::sqrt(row.spec().map_score);   // the multiplier: about how closely the translation tracks the real state
+    fwd_ple_dev_ = kernels::QdhMapDev{};
+    if (!row.fwd_ple().W.empty()) {   // the table input of the fwd map
+        const Map& pm = row.fwd_ple();
+        if (!upload_half(&fwd_ple_W_, pm.W, "the table input of the host -> donor map", err) ||
+            !upload<float>(&fwd_ple_in_, pm.in_mean.data(), pm.in_mean.size(), "the table input's mean", err))
+            return false;
+        fwd_ple_dev_.W = fwd_ple_W_;
+        fwd_ple_dev_.in_mean = fwd_ple_in_;
+        fwd_ple_dev_.din = (int) pm.din;
+        fwd_ple_dev_.dout = (int) pm.dout;
+        count((size_t) (pm.din * pm.dout), 2);
+        count((size_t) pm.din, 4);
+        std::fprintf(stderr, "strata qdh: the host -> donor map of layer %lld also reads the n-gram table values\n", (long long) row.spec().host_layer);
+    }
+
+    fwd_eng_dev_ = kernels::QdhMapDev{};
+    if (!row.spec().fwd_eng_W.empty()) {   // the Engram input of the fwd map
+        const RowSpec& sp = row.spec();
+        if (!engram_feed_open(sp.eng_lookup, sp.eng_pack, sp.donor_shard_dir, sp.eng_layer, (int) max_t, err)) return false;
+        const int64_t D = engram_feed_dim();
+        std::vector<float> Wf;
+        if (!load_npy_f32(sp.fwd_eng_W, D * Q, Wf, err) || !upload_half(&fwd_eng_W_, Wf, "the Engram input of the host -> donor map", err) ||
+            cudaMalloc(&eng_, (size_t) max_t * D * sizeof(float)) != cudaSuccess) {
+            if (err.empty()) err = "qdh row: no device memory for the Engram values";
+            return false;
+        }
+        fwd_eng_dev_.W = fwd_eng_W_;
+        fwd_eng_dev_.din = (int) D;
+        fwd_eng_dev_.dout = (int) Q;
+        count((size_t) (D * Q), 2);
+        count((size_t) (max_t * D), 4);
+    }
 
     // baby step 27's supported map: the fwd map is replaced by supp_W (the donor's own state joins the input: q =
     // (concat(x, pca(donor_state)) - in_mean) @ W + out_mean), and the donor state comes from donor_state_dir: state_L<L>.bin
@@ -510,6 +548,8 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.n = n;
     a.fwd = fwd_dev_;
     a.bwd = bwd_dev_;
+    a.fwd_ple = fwd_ple_dev_;
+    a.fwd_eng = fwd_eng_dev_;
     a.gate = gate_;
     a.up = up_;
     a.down = down_;
@@ -517,6 +557,7 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
     a.router = router_ ? router_w_ : nullptr;
     a.renorm = renorm_;
     a.min_prob = min_prob_;
+    a.map_score = map_score_;
     a.skip = skip_ != nullptr ? skip_ + tb : nullptr;
     a.hist = nullptr;
     a.H = (int) H_;
@@ -569,7 +610,7 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
     return true;
 }
 
-void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w, int KH) {
+void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w, int KH, const float* ple_tb) {
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t Q = (size_t) Q_, K = (size_t) K_, N = (size_t) n, t0 = (size_t) tb;
@@ -596,6 +637,16 @@ void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, v
         (void) cudaMemcpyAsync(dpc_ + t0 * P, hdpc_ + t0 * P, N * P * 4, cudaMemcpyHostToDevice, st);
     }
     kernels::QdhRowArgs pa = args(x_tb, nullptr, nullptr, tb, n);
+    if (fwd_ple_dev_.W != nullptr && ple_tb == nullptr) {   // the fit's means assume both inputs: never run it with one
+        std::fprintf(stderr, "strata qdh: the forward map needs the n-gram table values and this pass has none\n");
+        std::abort();
+    }
+    pa.ple = ple_tb;
+    if (fwd_eng_dev_.W != nullptr) {   // the pinned rows are filled before this point of the stream runs (with the table rows)
+        const size_t D = (size_t) fwd_eng_dev_.din;
+        (void) cudaMemcpyAsync(eng_ + t0 * D, engram_feed_rows() + t0 * D, N * D * sizeof(float), cudaMemcpyHostToDevice, st);
+        pa.eng = eng_ + t0 * D;
+    }
     pa.host_w = host_w;
     pa.KH = KH;
     kernels::qdh_row_pre(pa, stream);

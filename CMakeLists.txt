@@ -703,7 +703,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp src/core/subfit_samples.cpp src/core/subfit_learn.cpp src/core/subfit_shadow.cpp
     src/core/risk_concentration.cpp src/core/capture_writer.cpp src/core/capture_cold.cpp
     src/qdh/row.cpp src/qdh/row_decode.cpp src/qdh/donor_tier.cpp
-    src/qdh/donor_slots.cu src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp
+    src/qdh/donor_slots.cu src/qdh/engram_feed.cpp src/dsv41/ds4_iq.cu src/dsv41/ds4_iq_cpu.cpp src/dsv41/ds4_tq.cu src/dsv41/ds4_tq_cpu.cpp
     src/dsv41/ds4_gg_cpu.cpp)   # QDH M4/M5: the donor expert loader moved here from strata_prefill (verify.cpp calls it)
   # DFlash2 drafter parity (not built by default: cmake --build <dir> --target dflash2_parity): the drafter's rounds against a case file and its pack
   target_compile_definitions(strata_engine PRIVATE STRATA_DSV41_TQ_CPU=1)

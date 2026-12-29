@@ -30,6 +30,18 @@ __global__ void k_map(const float* in, const uint16_t* W, int din, int dout, con
     out[(size_t) t * dout + o] = acc;
 }
 
+// The fwd map's second input: out[t][o] += sum_k (in[t][k] - in_mean[k]) * W[k][o].  Same grid as k_map.
+__global__ void k_map_add(const float* in, const uint16_t* W, int din, int dout, const float* in_mean, float* out, const float* g) {
+    const int t = (int) blockIdx.y;
+    if (g[t] == 0.0f) return;
+    const int o = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    if (o >= dout) return;
+    const float* x = in + (size_t) t * din;
+    float acc = 0.0f;
+    for (int k = 0; k < din; ++k) acc += (x[k] - (in_mean != nullptr ? in_mean[k] : 0.0f)) * f32_from_f16(W[(size_t) k * dout + o]);
+    out[(size_t) t * dout + o] += acc;
+}
+
 // Per window row: the counters and the dump slot.  Grid n (one block per row, one thread).
 __global__ void k_row_begin(const float* g, uint32_t* counters, uint32_t* dump_n, int dump_slots, int32_t* slot) {
     const int t = (int) blockIdx.x;
@@ -124,10 +136,10 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
 // share_conf: the donor runs only when needed, the host always keeps at least one expert.  The donor's i-th pick comes in when it is surer
 // than the donor's rank i usually is by more than the host rank it is measured against is surer than usual (usual = the running mean of
 // that rank's weight): the host's weakest rank for the first pick, after that the strongest rank the step displaces.  The steps stop at the
-// first loss; with the detector's flag every pick comes in.  From 8 host + 0 donor to 1 host + all the donor's picks.  The row's share: for
+// first loss; with the detector's flag every pick comes in.  The donor's ratio is scaled by sqrt of the row's map_score.  From 8 host + 0 donor to 1 host + all the donor's picks.  The row's share: for
 // the first pick, a 9th pick weighted like the 8th (w8 / (1 + w8)); otherwise the host weight displaced.  Grid n, one thread.
 __global__ void k_share(const float* host_w, int KH, int K, float* wpick, const float* g, float* share, float* usual, int32_t* nbuf,
-                        const int32_t* force, int32_t* crank, float* cweight) {
+                        const int32_t* force, int32_t* crank, float* cweight, float map_score) {
     const int t = (int) blockIdx.x;
     if (g[t] == 0.0f) { nbuf[t] = -1; share[t] = 0.0f; return; }
     float q[16];
@@ -153,7 +165,7 @@ __global__ void k_share(const float* host_w, int KH, int K, float* wpick, const 
         for (int i = 0; i < top; ++i) {
             const int j = i == 0 ? KH - 1 : kept(i + 1);   // the first pick: against the host's weakest; then the strongest rank it displaces
             if (j >= KH || usual[16 + i] <= 0.0f || usual[j] <= 0.0f) break;
-            if (!(d[i] * cnt / usual[16 + i] > q[j] * cnt / usual[j])) break;
+            if (!(map_score * (d[i] * cnt / usual[16 + i]) > q[j] * cnt / usual[j])) break;
             ++m;
         }
     }
@@ -325,6 +337,12 @@ void qdh_row_apply(const QdhRowArgs& a, void* stream) {
         v.in_mean = nullptr;
         launch_map(v, a.lr, a.q, a.g, n, stream);
     }
+    if (a.fwd_eng.W != nullptr && a.eng != nullptr)
+        k_map_add<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.eng, a.fwd_eng.W, a.fwd_eng.din, a.Q,
+                                                                                                       nullptr, a.q, a.g);
+    if (a.fwd_ple.W != nullptr && a.ple != nullptr)
+        k_map_add<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.ple, a.fwd_ple.W, a.fwd_ple.din, a.Q,
+                                                                                                       a.fwd_ple.in_mean, a.q, a.g);
     if (a.router != nullptr) {   // router mode: the donor's router on q, then the picks
         if (a.logits == nullptr) return;
         k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
@@ -382,11 +400,17 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
         v.in_mean = nullptr;
         launch_map(v, a.lr, a.q, a.g, n, stream);
     }
+    if (a.fwd_eng.W != nullptr && a.eng != nullptr)
+        k_map_add<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.eng, a.fwd_eng.W, a.fwd_eng.din, a.Q,
+                                                                                                       nullptr, a.q, a.g);
+    if (a.fwd_ple.W != nullptr && a.ple != nullptr)
+        k_map_add<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.ple, a.fwd_ple.W, a.fwd_ple.din, a.Q,
+                                                                                                       a.fwd_ple.in_mean, a.q, a.g);
     k_logits<<<dim3((unsigned) ((a.NE + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.router, a.Q, a.NE, a.logits, a.g);
     k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick, a.counters,
                                                                     a.g, a.min_prob, a.skip, a.hist);
     if (a.share != nullptr && a.host_w != nullptr && a.KH > 0 && a.KH <= 16 && a.K <= 16) {
-        k_share<<<(unsigned) n, 1, 0, st>>>(a.host_w, a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force, a.crank, a.cweight);
+        k_share<<<(unsigned) n, 1, 0, st>>>(a.host_w, a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force, a.crank, a.cweight, a.map_score);
         k_share_trace<<<1, 1, 0, st>>>(a.nbuf, a.share, n, a.trace, a.force);
     }
 }

@@ -56,6 +56,7 @@ struct RowSpec {
     int64_t donor_n_ff_req = 0;     ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_expert_req = 0; ///< optional check against the donor GGUF and the pack header (0: not given)
     float weight = 0.0f;            ///< g, in [0, 1]
+    float map_score = 1.0f;         ///< share_conf: this row's map test R2 from the fit; scales how sure the donor counts
     /// baby step 27 (the donor row in the extra loop pass): 1 = the row is a LOOP row.  It runs only on the extra passes (pass > 0) of a
     /// looping window - with STRATA_LOOP_SKIP=detector, only when the loop detector fired on the window (the plain window runs the plain
     /// graph, whose steps are all pass 0, so the row never runs there).  The normal pass stays pure host.
@@ -92,6 +93,11 @@ struct RowSpec {
     /// host -> donor: either fwd_W [H, Q] (dense) or fwd_U [H, r] and fwd_V [r, Q] with fwd_rank r (low rank); plus the two means
     std::string fwd_W, fwd_U, fwd_V, fwd_in_mean, fwd_out_mean;
     int64_t fwd_rank = 0;
+    /// optional second input of a dense fwd map: the host's n-gram table values of the token, q += (ple - fwd_ple_mean) @ fwd_ple_W [H, Q]
+    std::string fwd_ple_W, fwd_ple_mean;
+    /// optional third input: the donor's Engram rows for the host's tokens (qdh/engram_feed.hpp), q += rows @ fwd_eng_W
+    std::string fwd_eng_W, eng_lookup, eng_pack;
+    int eng_layer = 14;
     /// donor -> host: bwd_W [Q, H], or bwd_U [Q, r] and bwd_V [r, H] with bwd_rank r; plus the two means
     std::string bwd_W, bwd_U, bwd_V, bwd_in_mean, bwd_out_mean;
     int64_t bwd_rank = 0;
@@ -185,6 +191,7 @@ public:
     uint64_t missed() const { return n_missed_; }
 
     const Map& fwd() const { return fwd_; }
+    const Map& fwd_ple() const { return fwd_ple_; }   ///< empty W: no table input
     const Map& bwd() const { return bwd_; }
 
 private:
@@ -204,7 +211,7 @@ private:
     uint64_t role_bytes_[3] = {0, 0, 0};
     uint64_t role_dst_[3] = {0, 0, 0};
     std::vector<float> router_f_;  ///< router mode: the donor router, [NE][Q] float (the GGUF tensor, to_float)
-    Map fwd_, bwd_;
+    Map fwd_, bwd_, fwd_ple_;
     std::vector<float> q_, h_, ye_, y_, acc_, tmp_;   ///< scratch: Q, F, Q, H, Q, rank (preallocated in open)
     std::vector<float> logits_, prob_, wpick_;      ///< router mode scratch: NE, NE, top_n
     std::vector<int64_t> pick_;                     ///< top_n expert ids (fixed mode: one)
