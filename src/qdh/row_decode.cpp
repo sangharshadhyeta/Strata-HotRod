@@ -88,7 +88,7 @@ void DecodeRow::release() {
                     (void**) &logits_, (void**) &h_, (void**) &ye_, (void**) &yb_, (void**) &wpick_, (void**) &pick_, (void**) &slot_,
                     (void**) &counters_, (void**) &skip_, (void**) &dump_x_, (void**) &dump_r_, (void**) &dump_y_, (void**) &dump_w_,
                     (void**) &dump_pick_, (void**) &dump_n_, (void**) &dpc_,
-                    (void**) &fwd_ple_in_, (void**) &fwd_ple_W_, (void**) &fwd_eng_W_, (void**) &eng_, (void**) &share_, (void**) &crank_, (void**) &cweight_, (void**) &usual_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
+                    (void**) &fwd_ple_in_, (void**) &fwd_ple_W_, (void**) &fwd_eng_W_, (void**) &eng_, (void**) &share_, (void**) &crank_, (void**) &cweight_, (void**) &usual_, (void**) &ring_, (void**) &ring_at_, (void**) &nbuf_, (void**) &trace_, (void**) &force_};
     for (void** p : all) {
         if (*p != nullptr) (void) cudaFree(*p);
         *p = nullptr;
@@ -484,6 +484,12 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     standins_ = standin_exact_ = 0;
     if (standin_ && !alloc_pinned(reinterpret_cast<void**>(&hlog_), T * (size_t) NE * 4, "the donor router logits (host)", err)) return false;
     share_conf_ = s.share_conf == 1;
+    min_donor_ = (int) s.min_donor;
+    lag_ = s.shuffle_lag > 0 ? (int) std::max<int64_t>(s.shuffle_lag, (int64_t) T) : 0;
+    if (lag_ > 0 && (!alloc_zero((void**) &ring_, (size_t) 2 * lag_ * (size_t) H_ * 4, "the shuffled control's ring", err) ||
+                     !alloc_zero((void**) &ring_at_, 4, "the shuffled control's position", err)))
+        return false;
+    if (min_donor_ > 0 || lag_ > 0) std::fprintf(stderr, "strata qdh: layer %lld: at least %d donor picks; shuffled control lag %d\n", (long long) host_layer_, min_donor_, lag_);
     if (share_conf_ && (!alloc_zero((void**) &share_, T * 4, "the row shares", err) || !alloc_zero((void**) &usual_, 33 * 4, "the usual weights", err) ||
                         !alloc_zero((void**) &nbuf_, T * 4, "the picks won", err) || !alloc_zero((void**) &trace_, 16 * 4, "the share trace", err) ||
                         !alloc_zero((void**) &force_, 4, "the detector flag", err)))
@@ -592,7 +598,11 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
         a.nbuf = nbuf_ + tb;
         a.trace = trace_;
         a.force = force_;
+        a.min_donor = min_donor_;
     }
+    a.ring = ring_;
+    a.ring_at = ring_at_;
+    a.lag = lag_;
     return a;
 }
 

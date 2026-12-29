@@ -267,7 +267,7 @@ bool known_key(const std::string& key) {
                                         "bwd_out_mean", "donor_expert", "donor_top_n", "donor_renorm", "donor_experts", "donor_resident",
                                         "donor_profile", "donor_n_embd", "donor_n_ff", "donor_n_expert", "donor_shard_dir", "donor_native",
                                         "dump_rows", "fwd_W", "fwd_U", "fwd_V", "fwd_rank", "bwd_W", "bwd_U", "bwd_V", "bwd_rank",
-                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf", "standin", "standin_floor", "standin_edge", "standin_budget", "standin_wmax",
+                                        "pick", "topk", "scale", "min_prob", "pool_ram_mib", "gate", "loop_pass", "replace", "share_conf", "min_donor", "shuffle_lag", "standin", "standin_floor", "standin_edge", "standin_budget", "standin_wmax",
                                         "fwd_ple_W", "fwd_ple_mean", "fwd_eng_W", "eng_lookup", "eng_pack", "eng_layer", "map_score", "supp_W", "supp_in_mean", "supp_out_mean", "supp_pca_mu", "supp_pca_V", "donor_state_dir"};
     for (const char* k : kKeys)
         if (key == k) return true;
@@ -407,6 +407,7 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
         !as_int("donor_n_embd", r.donor_n_embd_req) || !as_int("donor_n_ff", r.donor_n_ff_req) ||
         !as_int("donor_n_expert", r.donor_n_expert_req) || !as_int("dump_rows", r.dump_rows) ||
         !as_int("loop_pass", r.loop_pass) || !as_int("replace", r.replace) || !as_int("share_conf", r.share_conf) ||
+        !as_int("min_donor", r.min_donor) || !as_int("shuffle_lag", r.shuffle_lag) ||
         !as_int("standin", r.standin) || !as_int("standin_floor", r.standin_floor))
         return false;
     for (auto [k, out] : {std::pair<const char*, double*>{"standin_edge", &r.standin_edge}, {"standin_budget", &r.standin_budget},
@@ -431,6 +432,10 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
     }
     if ((r.share_conf != 0 && r.share_conf != 1) || (r.share_conf == 1 && !pool)) {
         err = "qdh row: share_conf is 0 or 1 and needs a pool row";
+        return false;
+    }
+    if (r.min_donor < 0 || (r.min_donor > 0 && r.share_conf != 1) || r.shuffle_lag < 0 || r.shuffle_lag > 4096 || (r.shuffle_lag > 0 && !pool)) {
+        err = "qdh row: min_donor is 0 or more and needs share_conf 1; shuffle_lag is 0..4096 and needs a pool row";
         return false;
     }
     if (r.dump_rows < 1) {

@@ -181,6 +181,9 @@ private:
     float *cweight_ = nullptr, *hcweight_ = nullptr;   ///< their weight in it
     bool standin_combined_ = true;   ///< stand-ins judge a pick by the combined list (STRATA_QDH_STANDIN_RANK=0: the donor's own)
     float* usual_ = nullptr;
+    int min_donor_ = 0, lag_ = 0;
+    float* ring_ = nullptr;
+    int32_t* ring_at_ = nullptr;
     int32_t* nbuf_ = nullptr;
     uint32_t* trace_ = nullptr;
     int32_t* force_ = nullptr;

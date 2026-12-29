@@ -69,6 +69,8 @@ struct RowSpec {
     /// pool rows: 1 = the donor picks and the row's share are decided per token by router confidence (k_share); `weight` then only
     /// switches the row on
     int64_t share_conf = 0;
+    int64_t min_donor = 0;          ///< share_conf: donor picks that always enter, whatever the confidence (0: none)
+    int64_t shuffle_lag = 0;        ///< a test control: the row adds the donor output of this many tokens back (0: off)
     /// pool router rows: 1 = a winning donor pick that is not in the RAM tier takes the best-scoring RAM-resident donor expert under the
     /// donor engine's stand-in rank rule (ds4_model.cu, STRATA_STANDIN): ranks below floor - 1 exact; rank floor - 1 within `edge` router
     /// logits; ranks from the floor on when weight x logit gap <= budget.  wmax > 0: a pick at or above that weight stays.  The values are

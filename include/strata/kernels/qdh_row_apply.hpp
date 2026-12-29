@@ -90,6 +90,11 @@ struct QdhRowArgs {
     int32_t* nbuf = nullptr;         ///< [n] donor picks that won (-1: row off)
     uint32_t* trace = nullptr;       ///< [16]: [0..8] rows by picks won, [9] up, [10] down, [11] same, [12] last+1, [13] detector rows, [14] share sum (1e-4)
     const int32_t* force = nullptr;  ///< [1] nonzero: the loop detector fired on this window, every donor pick wins
+    int min_donor = 0;               ///< donor picks that always enter
+    // the shuffled control (null / 0 when off): the row adds the donor output of `lag` tokens back
+    float* ring = nullptr;           ///< [2 lag][H]
+    int32_t* ring_at = nullptr;      ///< [1] tokens seen
+    int lag = 0;                     ///< at least the window's rows
 };
 
 /// Launches the row on `stream` (no host sync).  Null members that the mode needs, n <= 0 or a width <= 0: nothing is launched.
