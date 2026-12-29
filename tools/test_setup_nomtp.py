@@ -1,8 +1,8 @@
 """Tests for setup.py's --no-mtp (issue 21): the MTP draft layer is optional.  With the flag, setup downloads and converts
 no MTP tensors (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py, mtp_rt_any.py are never run), counts no MTP room in the disk
-estimate, and writes a start line with no --mtp and no --spec; the Qwen3.6 family (its own engine path, --mtp N = a
-draft count) gets no --mtp.  Without the flag the same install still prepares the draft layer, and a run again without
-the flag restores it.  Mocked - no downloads, no engine runs, nothing written outside a temp folder.
+estimate, and writes a start line with --spec 2 (the native pack's required window), --suffix-draft 0 and no --mtp;
+the Qwen3.6 family (its own engine path, --mtp N = a draft count) gets no --mtp.  Without the flag the same install
+still prepares the draft layer, and a run again without the flag restores it.  Mocked - no downloads, no engine runs, nothing written outside a temp folder.
 
     python -m unittest tools.test_setup_nomtp
 """
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import setup  # noqa: E402
+import test_setup_golden as golden  # noqa: E402
 import test_setup_qwen36 as q36  # noqa: E402
 from test_setup_unsloth import Base  # the installer harness (mocked disk, network, GPU and engine)
 
@@ -63,7 +64,9 @@ class NoMtpFlag(Base):
         code, out, cfg = self.go(["--no-mtp"])
         self.assertEqual(code, 0, out)
         args = cfg["args"]
-        self.assertEqual(draft_args(args), [], args)            # no --mtp, no --spec, no --spec-min-p
+        self.assertEqual(draft_args(args), ["--spec"], args)    # the engine needs a verify window, not a draft layer
+        self.assertEqual(args[args.index("--spec") + 1], "2")
+        self.assertEqual(args[args.index("--suffix-draft") + 1], "0")
         self.assertIn("--native", args)                         # the model itself is still the start
         self.assertIn("--max-context", args)
 
@@ -107,6 +110,29 @@ class NoMtpFlag(Base):
                          ["mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"], self.runs)
         self.assertIn("--mtp", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--spec") + 1], "4")
+        self.assertNotIn("--suffix-draft", cfg["args"])
+
+
+class NativeIQNoMtp(unittest.TestCase):
+    """Issue 33: the Qwen3.8 IQ3_S config satisfies the engine's native pack and serve startup requirements."""
+
+    def test_iq3_s_cpu_vision_config(self):
+        ram, cards = golden.PROFILES["64GB-1x32GB"]
+        code, out, cfg, _ = golden.install(
+            ram, cards, ["--setup", "--family", "qwen", "--model", "IQ3_S",
+                         "--backend", "cuda", "--cuda", "13", "--context", "32768",
+                         "--vision", "cpu", "--no-mtp", "--no-calibrate", "--no-start"])
+        self.assertEqual(code, 0, out)
+        args = cfg["args"]
+        self.assertIn("--native", args)
+        self.assertIn("--prefill", args)
+        self.assertIn("--spec", args)
+        self.assertEqual(args[args.index("--spec") + 1], "2")
+        self.assertEqual(args[args.index("--suffix-draft") + 1], "0")
+        self.assertNotIn("--mtp", args)
+        self.assertNotIn("--spec-min-p", args)
+        self.assertIn("--vision", args)
+        self.assertFalse(cfg["vision"]["gpu"])
 
 
 class Qwen36NoMtp(unittest.TestCase):
