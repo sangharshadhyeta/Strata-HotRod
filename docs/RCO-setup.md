@@ -18,8 +18,11 @@ On Windows:
 START-HERE.bat --setup --family qwen4 --model RCO-IQ3_XXS --context 32768 --vision cpu --yes
 ```
 
-Add `--no-start` to prepare everything without starting the server, or `--no-mtp` to skip converting the
-embedded draft block. `--vision no` skips downloading the vision encoder (as before, an existing encoder in the
+The interactive installer asks `Enable embedded MTP (speculative decoding)? [y]`. The default (`y`, also
+selected by `--yes`) converts the model's own block 40 locally; no separate MTP weights are downloaded.
+Choose `n` or pass `--no-mtp` to skip conversion and speculative decoding. The flag also skips the question.
+A complete prior conversion for the same quantization is reused. Add `--no-start` to prepare everything without
+starting the server. `--vision no` skips downloading the vision encoder (as before, an existing encoder in the
 model's `vision/` folder can enable images). Use `--gguf-dir /path/to/ggufs` to reuse the original files rather
 than downloading them again. If the n-gram Q8_0 file is still under its published name in that folder or its
 `ngram/` subfolder, setup creates a shard-2 link; it does not duplicate or rewrite the file.

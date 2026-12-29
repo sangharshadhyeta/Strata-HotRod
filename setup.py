@@ -1394,6 +1394,16 @@ def model_file(fam: dict, model: str, i: int) -> str:
     return MODELS.get(model, {}).get("file", fam["file"]).format(q=model, i=i)
 
 
+def embedded_mtp_ready(rt: Path) -> bool:
+    """The embedded converter writes the expert and dense data and their two indexes.
+    Do not reuse a partial conversion left by an interrupted setup."""
+    try:
+        return all((rt / name).is_file() and (rt / name).stat().st_size > 0
+                   for name in ("experts.bin", "experts.txt", "dense.bin", "dense.txt"))
+    except OSError:
+        return False
+
+
 def shard_source(fam: dict, filename: str) -> str:
     """The Hub stores Qwen4's shared n-gram table once, not under each build's second-shard name."""
     return fam["ngram"] if fam.get("ngram") and filename.endswith("00002-of-00002.gguf") else filename
@@ -6403,8 +6413,8 @@ def main() -> int:
                     help="do not tune the engine's settings for this PC after the install (the default tunes: about 15-30 minutes)")
     ap.add_argument("--no-mtp", action="store_true",
                     help="no MTP draft layer (speculative decoding, ~2x faster output): its ~5 GB of tensors are not "
-                         "downloaded or converted, and the start line has no drafts; a setup run again without it "
-                         "adds the layer (issue 21)")
+                         "downloaded or converted, and the start line has no drafts; for ISTA-DASLab Qwen4 the "
+                         "embedded MTP is converted locally with no separate download; this flag skips the prompt and conversion (issue 21)")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
@@ -6801,6 +6811,11 @@ def main() -> int:
              "the other families install as before; the steps for this one are in docs/RCO-setup.md")
     if family == "qwen4":
         warn("experimental Qwen4 setup: only RCO-IQ3_XXS has been measured; other sizes are unverified")
+        if not a.no_mtp:
+            say("  ISTA-DASLab Qwen4 GGUF includes its own MTP draft head (block 40).")
+            say("  It is converted locally once; no separate MTP weights are downloaded. It uses additional disk space and VRAM.")
+            a.no_mtp = ask("Enable embedded MTP (speculative decoding)?", ["y", "n"], "y", a.yes) == "n"
+        ok("embedded Qwen4 MTP: " + ("off" if a.no_mtp else "on (no separate download)"))
         if not hip and a.prebuilt == PREBUILT_URL:
             # The default prebuilt URL points to a different project; use the HotRod source with the Qwen4 fixes.
             a.build = True
@@ -7065,10 +7080,12 @@ def main() -> int:
     # conversion, or the low-RAM mode's copy) and an existing MTP draft layer need no new room
     pack_now = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     pack_bin = ready or ((pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists())   # ready: in the download
-    mtp_rel = f"mtp-{tag.lower()}/rt/experts.bin" if family == "qwen4" else "mtp/rt/experts.bin"
-    mtp_have = find_in(roots, mtp_rel) is not None
+    mtp_have = (embedded_mtp_ready(data / f"mtp-{tag.lower()}" / "rt") if fam.get("mtp_layout")
+                else find_in(roots, "mtp/rt/experts.bin") is not None)
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
-    need = to_fetch + (0 if a.no_mtp else (2 if mtp_have else 8)) + \
+    # For embedded MTP this is only a conservative local conversion allowance, not a download estimate.
+    mtp_space = (0 if mtp_have else 8) if fam.get("mtp_layout") else (2 if mtp_have else 8)
+    need = to_fetch + (0 if a.no_mtp else mtp_space) + \
         (40 if q2_avx and not pack_bin else 0) + (1 if vision != "none" else 0) + \
         (MODELS[model]["arena_gb"] + 1 if low_ram and not q2_avx and not pack_bin else 0)
     if free_gb(models_dir) < need:
@@ -7208,16 +7225,20 @@ def main() -> int:
     draft_vocab = None if family == "qwen4" else a.draft_vocab or saved_draft_vocab(ROOT / f"strata-{tag.lower()}.json")
     if a.no_mtp:                                       # --no-mtp: no draft layer; nothing is fetched or converted
         rt = None
-        say("  no MTP draft layer (--no-mtp): the start has no speculative decoding (a setup run again without "
-            "--no-mtp adds the layer)")
+        if fam.get("mtp_layout"):
+            say("  embedded MTP disabled: conversion skipped; no speculative decoding")
+        else:
+            say("  no MTP draft layer (--no-mtp): the start has no speculative decoding (a setup run again without "
+                "--no-mtp adds the layer)")
     else:
         corrupt = not fam.get("mtp_layout") and (rt / "experts.bin").exists() and mtp_corrupt(mtp, env)
         if corrupt:
             warn("some MTP tensors are not the checkpoint's (a download mirror that ignored range requests, #327): "
                  "fetching them again and rebuilding the draft layer")
-        if corrupt or not (rt / "experts.bin").exists():
+        mtp_ready = embedded_mtp_ready(rt) if fam.get("mtp_layout") else (rt / "experts.bin").exists()
+        if corrupt or not mtp_ready:
             if fam.get("mtp_layout"):
-                say("  The MTP draft layer (speculative decoding) is this file's own block 40, converted:")
+                say("  Converting embedded MTP block 40 from the local GGUF; no separate MTP download:")
                 run([sys.executable, str(ROOT / "tools" / "mtp_rt_any.py"), "--layout", fam["mtp_layout"],
                      "--gguf", str(shards[0]), "--out", str(rt)], env=env)
             else:
@@ -7230,6 +7251,8 @@ def main() -> int:
                      "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
                 run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
                      "--out", str(rt)], env=env)
+        elif fam.get("mtp_layout"):
+            ok("using the already converted embedded MTP (no download or conversion)")
         if family != "qwen4":
             refresh_draft_vocab(rt, draft_vocab or "cjk")
         ok(f"MTP draft layer: {rt}")

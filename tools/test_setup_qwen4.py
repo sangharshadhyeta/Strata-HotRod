@@ -109,13 +109,13 @@ class Profile(unittest.TestCase):
 
 
 class Install(Base):
-    def install(self, *args, version="0.1.45", model="RCO-IQ3_XXS"):
+    def install(self, *args, version="0.1.45", model="RCO-IQ3_XXS", answers=None):
         shape = dict(layers=40, experts=256, top_k=8, total_experts=10240)
         # The existing harness mocks network, GPU, shell commands and GGUF I/O.
         with mock.patch.object(setup, "model_shape", return_value=shape), \
              mock.patch.object(setup, "build_engine", return_value=self.t / "engine"):
             rc, out, _ = self.main(["--family", "qwen4", "--model", model, *args],
-                                   version=version, family=False, model=False)
+                                   version=version, family=False, model=False, answers=answers)
         cfg = self.t / f"strata-qwen4-{model.lower()}.json"
         return rc, out, json.loads(cfg.read_text()) if cfg.exists() else None
 
@@ -148,6 +148,54 @@ class Install(Base):
         self.assertEqual(setup.flag_value(cfg["args"], "--spec"), "2")
         self.assertEqual(setup.flag_value(cfg["args"], "--suffix-draft"), "0")
         self.assertFalse(any("mtp_rt_any.py" in r[1] for r in self.runs))
+
+    def test_interactive_enter_enables_embedded_mtp(self):
+        rc, out, cfg = self.install("--vision", "no", "--context", "32768", "--kv", "int8", answers={})
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(any("Enable embedded MTP" in prompt and "[y]" in prompt for prompt in self.asked))
+        self.assertIn("--mtp", cfg["args"])
+        self.assertIn("no separate MTP weights are downloaded", out)
+        self.assertTrue(any("mtp_rt_any.py" in r[1] for r in self.runs))
+        self.assertFalse(any("mtp_fetch.py" in r[1] for r in self.runs))
+        self.assertEqual(len(self.downloads), 2)
+
+    def test_interactive_no_skips_conversion(self):
+        rc, out, cfg = self.install("--vision", "no", "--context", "32768", "--kv", "int8",
+                                    answers={"Enable embedded MTP": "n"})
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(any("Enable embedded MTP" in prompt for prompt in self.asked))
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertEqual(setup.flag_value(cfg["args"], "--spec"), "2")
+        self.assertFalse(any("mtp_rt_any.py" in r[1] or "mtp_fetch.py" in r[1] for r in self.runs))
+        self.assertEqual(len(self.downloads), 2)
+
+    def test_explicit_no_mtp_does_not_ask(self):
+        rc, out, cfg = self.install("--vision", "no", "--context", "32768", "--kv", "int8", "--no-mtp",
+                                    answers={})
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(any("Enable embedded MTP" in prompt for prompt in self.asked))
+        self.assertNotIn("--mtp", cfg["args"])
+
+    def test_existing_embedded_runtime_is_reused(self):
+        rt = self.t / "data" / "mtp-qwen4-rco-iq3_xxs" / "rt"
+        rt.mkdir(parents=True)
+        for name in ("experts.bin", "experts.txt", "dense.bin", "dense.txt"):
+            (rt / name).write_bytes(b"test")
+        rc, out, cfg = self.install("--vision", "no")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(setup.flag_value(cfg["args"], "--mtp"), str(rt))
+        self.assertIn("already converted embedded MTP", out)
+        self.assertFalse(any("mtp_rt_any.py" in r[1] or "mtp_fetch.py" in r[1] for r in self.runs))
+
+    def test_incomplete_embedded_runtime_is_reconverted(self):
+        rt = self.t / "data" / "mtp-qwen4-rco-iq3_xxs" / "rt"
+        rt.mkdir(parents=True)
+        (rt / "experts.bin").write_bytes(b"partial")
+        rc, out, cfg = self.install("--vision", "no")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--mtp", cfg["args"])
+        self.assertTrue(any("mtp_rt_any.py" in r[1] for r in self.runs))
+        self.assertFalse(any("mtp_fetch.py" in r[1] for r in self.runs))
 
     def test_old_engine_refused_before_download(self):
         rc, out, _ = self.install(version="0.1.44")
