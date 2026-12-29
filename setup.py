@@ -68,6 +68,7 @@ HF_REVISIONS = {
     "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "b22d729eae29b5796f76fb70f91aef549b9fc52c",   # 2026-09-24
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",          # 2026-12-22
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
 }
 
@@ -441,19 +442,26 @@ FAMILIES = {
               "mmproj_sha256": (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")},
     # Qwen4-35B-A3B (ISTA-DASLab's GSQ-RCO builds, MODELS "RCO-*"): the layers in shard 1, the n-gram table in shard 2
     # (saved under the shard's name), the vision encoder beside them.  Packed with --compat-bf16 (the one tensor that
-    # narrows BF16 -> F16 otherwise); the expert profile is the identity order (a shape-only file); the draft head is
+    # narrows BF16 -> F16 otherwise); setup generates a per-pack identity-order profile; the draft head is
     # the file's own block 40, converted by tools/mtp_rt_any.py --layout qwen4 (mtp_layout) instead of the checkpoint's.
-    # "unavailable" refuses the install until both hold: the Hugging Face revision is pinned here (hf() needs a commit,
-    # and no commit is recorded yet) and an engine that runs Qwen4 is released.  docs/RCO-setup.md has the steps.
+    # Experimental opt-in; quad.v3.1 carries Qwen4 support. The pinned revision includes the embedded MTP fix.
     "qwen4": {"title": "Qwen4-35B-A3B", "by": "ISTA-DASLab's GSQ-RCO builds (the 40-layer model)",
               "about": "35B mixture of experts, 3B active; 2.75 to 3.5 bits per weight",
               "experimental": True,
-              "unavailable": "its Hugging Face revision is not pinned yet and no released engine runs Qwen4",
-              "hf": None, "mmproj_hf": None, "shards": 2,
+              "hf": hf("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"),
+              "mmproj_hf": hf("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"), "shards": 2,
               "ngram": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
               "file": "Qwen4-35B-A3B-GSQ-RCO-{q}-0000{i}-of-00002.gguf", "tag": "qwen4-",
               "mmproj": "mmproj-Qwen4-35B-A3B-BF16.gguf", "name": "qwen4-35b-a3b", "vision": True,
-              "pack_args": ["--compat-bf16"], "profile": "profile-empty.bin", "mtp_layout": "qwen4"},
+              "pack_args": ["--compat-bf16"], "mtp_layout": "qwen4",
+              "sha256": {
+                  "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": (13386391840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
+                  "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": (14462927136, "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"),
+                  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": (15537914144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
+                  "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": (16613949728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
+                  "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf": (21760487616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"),
+              },
+              "mmproj_sha256": (902822048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a")},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -1386,6 +1394,34 @@ def model_file(fam: dict, model: str, i: int) -> str:
     return MODELS.get(model, {}).get("file", fam["file"]).format(q=model, i=i)
 
 
+def shard_source(fam: dict, filename: str) -> str:
+    """The Hub stores Qwen4's shared n-gram table once, not under each build's second-shard name."""
+    return fam["ngram"] if fam.get("ngram") and filename.endswith("00002-of-00002.gguf") else filename
+
+
+def qwen4_profile(pack: Path, shape: dict) -> Path:
+    """Initial STRP v1 ranking, interleaved by expert across layers (issue #16).
+    Keep a compatible existing profile; never seed Qwen4 from the 48x512 Qwen3.8 profile."""
+    nl, ne = shape["layers"], shape["experts"]
+    if (nl, ne, shape["top_k"]) != (40, 256, 8):
+        fail(f"unexpected Qwen4 model shape: {nl} layers, {ne} experts, top-{shape['top_k']}; expected 40x256, top-8")
+    path = pack / "expert-profile.bin"
+    count = nl * ne
+    if path.exists():
+        with path.open("rb") as f:
+            header = f.read(24)
+        if len(header) != 24 or header[:4] != b"STRP" or struct.unpack_from("<2I", header, 8) != (nl, ne):
+            fail(f"{path} is not a compatible Qwen4 expert profile", "move it aside and run setup again")
+        return path
+    pack.mkdir(parents=True, exist_ok=True)
+    ranks = b"".join(struct.pack("<HH", layer, expert) for expert in range(ne) for layer in range(nl))
+    slots = b"".join(struct.pack("<i", expert * nl + layer) for layer in range(nl) for expert in range(ne))
+    tmp = path.with_suffix(".bin.tmp")
+    tmp.write_bytes(b"STRP" + struct.pack("<5I", 1, nl, ne, count, count) + ranks + slots)
+    os.replace(tmp, path)
+    return path
+
+
 def model_shards(fam: dict, model: str) -> int:
     return MODELS.get(model, {}).get("shards", fam.get("shards", 2))
 
@@ -1800,7 +1836,7 @@ def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple 
     Strata cannot run (Unsloth's UD-IQ3_XXS taken for IQ3_XXS by its name), or it is missing and the folder holds
     other GGUFs - then the hint names the --family/--model of the usable ones.  None otherwise (a missing shard in a
     folder without GGUFs stays check_shards' "missing")."""
-    bad = gguf_unsupported(first.name) if first.exists() else None
+    bad = gguf_unsupported(first.name) if first.exists() and not (fam.get("ngram") and gguf_choice(first.name)) else None
     if bad:
         return f"{first.name} is {bad}, a GGUF Strata cannot run", SUPPORTED_GGUFS
     if first.exists():
@@ -2361,7 +2397,8 @@ STRIX_HALO_FAMILY, STRIX_HALO_MODEL = "unsloth", "UD-IQ4_XS"    # the model docs
 STRIX_HALO_MIN_GB = 80         # UD-IQ4_XS keeps all of its experts in memory from ~80 GB (its menu line says so)
 
 
-RECOMMENDED_SIZES = {"qwen": ("IQ3_S",), "swift": ("IQ3_S",), "unsloth": ("UD-Q4_K_XL", "UD-IQ4_XS")}   # owner's pick, 0.1.44
+RECOMMENDED_SIZES = {"qwen": ("IQ3_S",), "swift": ("IQ3_S",), "unsloth": ("UD-Q4_K_XL", "UD-IQ4_XS"),
+                     "qwen4": ("RCO-IQ3_XXS",)}   # owner's pick, 0.1.44
 
 
 def recommended_size(family: str, names: list, ram: float) -> str:
@@ -5304,7 +5341,7 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
             "api key" if k == "api_key" else ("the browser opens" if v else "no browser") if k == "open_browser"
             else f"{k.replace('_', ' ')} {v}" for k, v in keep.items()))
     cfg_path.touch()                                     # the most recently used model
-    if "--mtp" in cfg["args"][:-1] and not own_path_config(cfg):
+    if "--mtp" in cfg["args"][:-1] and not own_path_config(cfg) and not str(cfg.get("model_name", "")).startswith("qwen4-35b-a3b-"):
         refresh_draft_vocab(Path(cfg["args"][cfg["args"].index("--mtp") + 1]), cfg.get("draft_vocab", "cjk"))
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
            "--port", str(port or cfg.get("port", 8080))]
@@ -5714,7 +5751,7 @@ def refresh_shared_draft_vocab(cfg: dict, done: set) -> None:
     The folder takes the subset of the most recently used config that names it; a start still installs its own
     config's."""
     args = cfg.get("args") or []
-    if "--mtp" not in args[:-1]:
+    if "--mtp" not in args[:-1] or str(cfg.get("model_name", "")).startswith("qwen4-35b-a3b-"):
         return
     rt = Path(args[args.index("--mtp") + 1])
     key = os.path.normcase(os.path.abspath(rt))
@@ -6277,7 +6314,7 @@ def main() -> int:
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), qwen4 = Qwen4-35B-A3B GSQ-RCO "
-                         "(listed; not installable yet: docs/RCO-setup.md)")
+                         "(experimental automated setup: docs/RCO-setup.md)")
     ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"])])))
     ap.add_argument("--context", type=int)
@@ -6762,6 +6799,14 @@ def main() -> int:
         # the sizes are listed (so the builds are visible); nothing is downloaded for a family this setup cannot fetch
         fail(f"{fam['title']} {model} cannot be installed yet: {fam['unavailable']}",
              "the other families install as before; the steps for this one are in docs/RCO-setup.md")
+    if family == "qwen4":
+        warn("experimental Qwen4 setup: only RCO-IQ3_XXS has been measured; other sizes are unverified")
+        if not hip and a.prebuilt == PREBUILT_URL:
+            # The default prebuilt URL points to a different project; use the HotRod source with the Qwen4 fixes.
+            a.build = True
+        if a.draft_vocab:
+            warn("the shipped Qwen3.8 draft vocabularies are not for Qwen4; using its full vocabulary or its own existing subset")
+            a.draft_vocab = None
     budget, q4_split = None, False
     in_budget = bool(MODELS[model].get("budget")) and unsloth_budget(model, ram, gpu, a.resident_budget_gib)
     if MODELS[model].get("budget"):
@@ -6981,6 +7026,19 @@ def main() -> int:
         models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
         shards = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
             [models_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
+    if family == "qwen4" and a.gguf_dir and shards[0].name != model_file(fam, model, 1):
+        fail("the selected Qwen4 quantization does not match the first shard name", "choose the matching RCO-* model")
+    if family == "qwen4" and a.gguf_dir and len(shards) == 2 and shards[0].exists() and not shards[1].exists():
+        table = next((p for p in (models_dir / fam["ngram"], models_dir / Path(fam["ngram"]).name)
+                      if p.is_file()), None)
+        if table is not None:
+            try:
+                os.link(table, shards[1])
+            except OSError:
+                try:
+                    shards[1].symlink_to(table.resolve())
+                except OSError as e:
+                    fail(f"cannot link {table} as {shards[1].name}: {e}", "place the table under the shard-2 name")
     problem = gguf_dir_problem(models_dir, shards[0], fam, model) if a.gguf_dir else None
     if problem:                                        # #444: files Strata cannot run, or another choice's files
         fail(*problem)
@@ -7007,7 +7065,8 @@ def main() -> int:
     # conversion, or the low-RAM mode's copy) and an existing MTP draft layer need no new room
     pack_now = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     pack_bin = ready or ((pack_now / "experts.bin").exists() and (pack_now / "index.txt").exists())   # ready: in the download
-    mtp_have = find_in(roots, "mtp/rt/experts.bin") is not None
+    mtp_rel = f"mtp-{tag.lower()}/rt/experts.bin" if family == "qwen4" else "mtp/rt/experts.bin"
+    mtp_have = find_in(roots, mtp_rel) is not None
     q2_avx = model == "Q2_0" and avx512 and family == "qwen"
     need = to_fetch + (0 if a.no_mtp else (2 if mtp_have else 8)) + \
         (40 if q2_avx and not pack_bin else 0) + (1 if vision != "none" else 0) + \
@@ -7033,6 +7092,8 @@ def main() -> int:
         meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
         lib_dirs = meta.get("lib_dirs") or meta.get("cuda_dirs") or cuda_lib_dirs(cuda_tk)
     engine_ver = tuple(int(x) for x in str(meta.get("version", "0")).split(".")[:4] if x.isdigit())
+    if family == "qwen4" and engine_ver < (0, 1, 45):
+        fail("Qwen4 requires the HotRod engine 0.1.45 or newer", "run setup with --build or supply a compatible HotRod prebuilt")
     need_engine = MODELS[model].get("engine", UNSLOTH_ENGINE)
     # checked before the 94-188 GB download
     if MODELS[model].get("budget") and engine_ver < need_engine:
@@ -7075,13 +7136,14 @@ def main() -> int:
                 except OSError:
                     pass
             # Qwen4's shard 2 is the n-gram table, a file of its own in the repository (saved under the shard's name)
-            src = fam["ngram"] if fam.get("ngram") and s.name.endswith("00002-of-00002.gguf") else s.name
+            src = shard_source(fam, s.name)
             download(fam["hf"].format(q=model) + src, s)
     if not ready:
         check_shards(shards)
     for s in ([] if ready else shards):                # the Unsloth files: pinned sizes and SHA-256
-        if s.name in fam.get("sha256", {}):
-            verify_sha256(s, *fam["sha256"][s.name], own=bool(a.gguf_dir))   # (--gguf-dir: the user's own copies)
+        key = shard_source(fam, s.name)
+        if key in fam.get("sha256", {}):
+            verify_sha256(s, *fam["sha256"][key], own=bool(a.gguf_dir))   # (--gguf-dir: the user's own copies)
     ok("model files present")
     mmproj = Path(a.models_dir) / fam.get("mmproj", MMPROJ)
     if not mmproj.exists():                            # an earlier install's copy (the same file for every family)
@@ -7099,9 +7161,9 @@ def main() -> int:
             mmproj = Path(a.gguf_dir) / fam["mmproj"]
         else:
             download(fam["mmproj_hf"] + fam["mmproj"], mmproj, "vision encoder")
-        if fam.get("mmproj_sha256") and own_mm is None:   # the NVFP4 family pins it by size and SHA-256 too
+        if fam.get("mmproj_sha256") and (own_mm is None or family == "qwen4"):   # the NVFP4 family pins it by size and SHA-256 too
             verify_sha256(mmproj, *fam["mmproj_sha256"],
-                          own=bool(a.gguf_dir) and mmproj.parent.resolve() == Path(a.gguf_dir).resolve())
+                          own=bool((family == "qwen4" and own_mm is not None) or (a.gguf_dir and (family == "qwen4" or mmproj.parent.resolve() == Path(a.gguf_dir).resolve()))))
         ok(f"vision encoder: {mmproj}")
         if vision == "cpu" and "BF16" in mmproj.name:       # a tip only (recommend, never force; #625)
             say("       tip: on the CPU a Q8_0 copy of this encoder is a third smaller and about as exact (embedding "
@@ -7131,15 +7193,19 @@ def main() -> int:
     if low_ram and not ready and not (pack / "experts.bin").exists():
         say(f"  Writing the experts into one file for the low-RAM mode (one time, {MODELS[model]['arena_gb']:.0f} GB) ...")
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-             "--experts-bin"], env=env)
+             "--experts-bin", *(fam.get("pack_args", []) if family == "qwen4" else [])], env=env)
     ok(f"model prepared: {pack}")
+    if family == "qwen4":
+        sys.path.insert(0, str(ROOT / "tools"))
+        from gguf_reader import GGUFFile
+        profile = qwen4_profile(pack, model_shape(GGUFFile(shards[0]).metadata))
     mtp = (find_in(roots, "mtp/rt/experts.bin") or data / "mtp/rt/experts.bin").parent.parent
     if fam.get("mtp_layout"):
         # the file's own draft block (blk.40), in a folder of its own: the checkpoint's MTP tensors are Qwen3.8's
         mtp = data / f"mtp-{tag.lower()}"
     rt = mtp / "rt"
     # a setup run again without --draft-vocab keeps the subset this model's config chose before (cyrillic, fr, en)
-    draft_vocab = a.draft_vocab or saved_draft_vocab(ROOT / f"strata-{tag.lower()}.json")
+    draft_vocab = None if family == "qwen4" else a.draft_vocab or saved_draft_vocab(ROOT / f"strata-{tag.lower()}.json")
     if a.no_mtp:                                       # --no-mtp: no draft layer; nothing is fetched or converted
         rt = None
         say("  no MTP draft layer (--no-mtp): the start has no speculative decoding (a setup run again without "
@@ -7164,10 +7230,12 @@ def main() -> int:
                      "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
                 run([sys.executable, str(ROOT / "tools" / "mtp_rt.py"), "--gguf", str(mtp / "mtp-q2_0.gguf"),
                      "--out", str(rt)], env=env)
-        refresh_draft_vocab(rt, draft_vocab or "cjk")
+        if family != "qwen4":
+            refresh_draft_vocab(rt, draft_vocab or "cjk")
         ok(f"MTP draft layer: {rt}")
-        for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
-            say("  " + line)
+        if family != "qwen4":
+            for line in draft_vocab_note(gpu.get("vram_gb", 0.0), draft_vocab):   # #474: a recommendation, nothing changes
+                say("  " + line)
     # --expert-predictor (opt-in): the look-ahead's next-layer guess from the published predictors (LA_MODEL above)
     la_model = None
     la_choice = expert_predictor_choice(a.expert_predictor, ROOT / f"strata-{tag.lower()}.json")
@@ -7208,8 +7276,10 @@ def main() -> int:
     # Disable prompt lookup too, so --no-mtp still means no speculative decoding, just one token per window.
     draft_args = (["--spec", "2", "--suffix-draft", "0"] if rt is None
                   else ["--spec", "4", "--spec-min-p", "0.5", "--mtp", str(rt)])
+    if family != "qwen4":
+        profile = ROOT / "data" / fam.get("profile", "expert-profile.bin")
     args = [*model_args,
-            "--expert-profile", str(ROOT / "data" / fam.get("profile", "expert-profile.bin")), "--expert-cache", "auto",
+            "--expert-profile", str(profile), "--expert-cache", "auto",
             "--prefill", "auto", *draft_args, "--max-context", str(ctx)]
     if scaling is not None:     # the resolved config: explicit flags as given, or the automatic yarn+factor
         args += ["--rope-scaling", scaling, "--rope-scale", f"{rope_scale:g}"]
@@ -7348,7 +7418,7 @@ def main() -> int:
                      "--vram-reserve-mib 0, which leaves nothing for other programs).")
         for line in unsloth_small_card_lines(model, vg, plan, fits):
             warn(line)
-    if not multi and 0 < gpu.get("vram_gb", 0.0) < SMALL_CARD_GB:
+    if family != "qwen4" and not multi and 0 < gpu.get("vram_gb", 0.0) < SMALL_CARD_GB:
         # #496: on a 6 GB card the expert cache can get no room at all; the engine lowers its own reserve when that
         # is what it takes, and says what is short when even that is not enough.  Setup only says what helps.
         for line in small_card_note(ctx, draft_vocab):   # a recommendation: nothing changes
@@ -7372,6 +7442,8 @@ def main() -> int:
     cfg = {"exe": str(eng / EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "log": str(ROOT / f"strata-{tag.lower()}.log"),
            "lib_dirs": lib_dirs, "port": port}
+    if family == "qwen4":
+        cfg["arch"] = "qwen4exp"
     if cuda_tk == 12:                                  # the experimental CUDA 12 engine (engine-cuda12/)
         cfg["cuda"] = 12
     if (uenv := unsloth_default_env(family, model, hip, in_budget)):
@@ -7477,7 +7549,7 @@ def main() -> int:
     if a.images:                                       # only when given: else an earlier "images" is carried over
         cfg["images"] = setup_images(a, gpu, hip, Path(a.models_dir))
     cfg_path = ROOT / f"strata-{tag.lower()}.json"
-    cal = setup_calibration(cfg, hip)                  # #566: Linux HIP too; the tuning is offered on NVIDIA only
+    cal = None if family == "qwen4" else setup_calibration(cfg, hip)  # Qwen4 tuning is not validated
     if cal is not None:
         sys.path.insert(0, str(ROOT / "tools"))
         import calibrate as CAL
@@ -7496,7 +7568,7 @@ def main() -> int:
     # 21 Nov (owner decision): the tuning runs by default - the defaults were measured on one PC, and the video of a 24 GB card
     # showed what a feature built for a 12 GB one costs there.  --no-calibrate skips it; a PC already tuned (cal) is not tuned again;
     # --yes runs it too (it only asks when someone can answer, and the answer defaults to yes)
-    if cal is None and not hip and not a.no_start and not getattr(a, "no_calibrate", False) and (a.yes or ask(
+    if family != "qwen4" and cal is None and not hip and not a.no_start and not getattr(a, "no_calibrate", False) and (a.yes or ask(
             "Tune Strata for this PC now? It measures a few engine settings and trains the learners on this PC (about 15-30 minutes, "
             "longer on a slow card; the PC is busy meanwhile; --no-calibrate skips it, START-HERE --calibrate does it later)",
             ["y", "n"], "y", a.yes) == "y"):

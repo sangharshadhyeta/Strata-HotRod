@@ -1,9 +1,31 @@
 # Qwen4-35B-A3B GSQ-RCO in setup
 
-`setup.py` lists the Qwen4-35B-A3B family (ISTA-DASLab's GSQ-RCO builds) with its four sizes. Choosing a size stops
-the install with a message: the family is not installable yet. Two things are missing: the Hugging Face revision is
-not pinned in `setup.py` (`FAMILIES["qwen4"]`, `hf` is `None`; every other family pins a commit), and no released
-engine runs Qwen4. This page is the manual route in the meantime, and the steps the pinned install will follow.
+The Qwen4-35B-A3B family is an experimental, opt-in automated setup for ISTA-DASLab's GSQ-RCO builds
+(issues #16 and #31). It uses the engine fixes merged into main and described in the quad.v3.1 release.
+The Hub files are pinned to revision `5b8788d17dd22efd7ba0b78c05ac2d02ce35a121` and checked against their
+published sizes and SHA-256 digests. The default model is still Qwen3.8; within Qwen4, IQ3_XXS is recommended
+where RAM allows because it is the measured build.
+
+On Linux:
+
+```bash
+./setup.sh --setup --family qwen4 --model RCO-IQ3_XXS --context 32768 --vision cpu --yes
+```
+
+On Windows:
+
+```bat
+START-HERE.bat --setup --family qwen4 --model RCO-IQ3_XXS --context 32768 --vision cpu --yes
+```
+
+Add `--no-start` to prepare everything without starting the server, or `--no-mtp` to skip converting the
+embedded draft block. `--vision no` skips downloading the vision encoder (as before, an existing encoder in the
+model's `vision/` folder can enable images). Use `--gguf-dir /path/to/ggufs` to reuse the original files rather
+than downloading them again. If the n-gram Q8_0 file is still under its published name in that folder or its
+`ngram/` subfolder, setup creates a shard-2 link; it does not duplicate or rewrite the file.
+For NVIDIA, setup builds or reuses the engine from this HotRod checkout by default instead of downloading
+an engine from another project. With `--prebuilt` you may supply a compatible HotRod engine (0.1.45 or newer).
+The source build includes the llama.cpp tokenizer fix for Qwen4 Vision from issue #16.
 
 ## The builds
 
@@ -23,42 +45,28 @@ The download is two files plus the vision encoder (`mmproj-Qwen4-35B-A3B-BF16.gg
 
 The sizes above are the file sizes. RAM use is not measured for these builds.
 
-## Steps
+## What setup does
 
-Names: `<file1>` is shard 1 and `<file2>` the n-gram table under its shard name.
+1. Downloads the pinned files (or checks existing GGUFs), verifies both shards by size and SHA-256, and writes the
+   n-gram table under the expected split-file name. When selected, the BF16 vision projector is checked too.
+2. Packs the model with `tools/iq_pack.py --compat-bf16`. Do not use `--hc-q8`: that path was not working in the
+   maintainer's tests (issue #16 / quad.v3.1).
+3. Builds the embedded MTP draft head with `tools/mtp_rt_any.py --layout qwen4` from the first shard (unless
+   `--no-mtp` is set). The draft folder belongs to the Qwen4 quantization; no Qwen3.8 MTP checkpoint is fetched.
+   Qwen3.8's shipped draft vocabulary subsets are not copied into it. A model-specific subset already present
+   in that folder is left alone; otherwise the engine uses the full head.
+4. Generates an initial interleaved 40-layer × 256-expert STRP profile in the model's own pack. This is a
+   synthetic ranking, not a measured profile. An existing profile with matching dimensions is retained.
+5. Writes the config and launch script with `--pack`, `--native`, `--ple-gguf`, expert profile, and (if enabled)
+   the embedded `--mtp`. Native packs use a verify window of at least two; with `--no-mtp` setup uses
+   `--spec 2 --suffix-draft 0` (see issue #33 / PR #36).
+6. Starts the normal server unless `--no-start` was requested. Automatic calibration is skipped for this
+   experimental family because its calibration settings have not been validated; the other families are unchanged.
 
-1. Pack the layers. Use `--compat-bf16` (one tensor, `blk.1.ple_conv1d.weight`, narrows from BF16 to F16). Do not add
-   `--hc-q8`: that path is under repair.
+## Validation and limitations
 
-   ```
-   python tools/iq_pack.py --gguf <file1> --out <pack> --compat-bf16
-   ```
-
-2. Make the draft head from the file's own block 40 (the speculative drafter; no checkpoint download):
-
-   ```
-   python tools/mtp_rt_any.py --layout qwen4 --gguf <file1> --out <dir>
-   ```
-
-   The `--out` folder is the `--mtp` directory. The project measured 112 tokens/s with 89% acceptance.
-
-3. The expert profile: an identity-order profile for 40 layers x 256 experts (shape only, not learned). The Unsloth
-   35B serving path does not have one in this tree either; it still has to be made (the setup family names
-   `data/profile-empty.bin`, which is not in the repository yet).
-
-4. Start the engine with the pack and the draft head:
-
-   ```
-   --pack <pack> --native <file1> --ple-gguf <file2> --expert-profile data/profile-empty.bin
-   --expert-cache auto --prefill auto --spec 4 --spec-min-p 0.5 --mtp <dir> --max-context 262144
-   ```
-
-   `--spec 4` is required for a native pack (the engine refuses `--spec` below 2).
-
-## Not verified here
-
-- The Hugging Face repository layout (whether the shards sit at the root or in one folder per size) and its revision.
-  The family's `hf` is `None` until both are pinned; the `mmproj` and `ngram` paths follow the release's file names.
-- The setup download, the pack step, the start script and the refusal path have not been run against the network or
-  an engine. The unit tests (`tools/test_setup_qwen4.py`) check names, sizes and the settings only.
-- The profile file in step 3 does not exist yet.
+Only IQ3_XXS has been measured by the maintainer; the remaining three quantizations are experimental.
+The installer uses the same pack and embedded MTP route as the previously tested manual setup. The automated
+path is covered by GPU-free tests, not a new inference benchmark: run `python -m unittest tools.test_setup_qwen4`.
+A live test with the actual GGUFs and engine is still required, especially on AMD, Windows, and for Vision.
+Local GGUFs must match the pinned original files; setup does not overwrite a user's files if the hashes differ.
