@@ -243,3 +243,35 @@ build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
 Report the timing, slot hit rate, admissions and drain time. A workload-dependent speedup is
 expected, not guaranteed: this 95B/A7B model has different active weights from the Qwen A3B
 families and does not yet have speculative decode or tensor-core prompt MMQ.
+
+### Long-context GPU attention and host memory
+
+The native DSA path now splits attention into eight 256-cell tiles, followed by a stable
+softmax merge. With 16 heads this permits up to 128 active CTAs per decode token instead of
+16. The selected IDs and KV storage formats are unchanged; the floating-point reduction
+order changes. The indexer uses one warp per score and batches the query projections and
+causal position scans during prefill. This is not yet a tensor-core MMQ prefill engine.
+Use `--dsa-attn legacy` to compare against the old attention reduction (both modes use
+the new batched indexer).
+
+```bash
+build-hotrod-nano/strata --native "$MODEL" --test-dsa-topk
+build-hotrod-nano/strata --native "$MODEL" --test-dsa-attn
+for attn in legacy split; do
+  build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+    --pool-workers 9 --dsa-attn "$attn" --bench-prefix 4096 --bench-warmup 32 --bench-tg 256
+done
+build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+  --pool-workers 9 --bench-pp 4096 --bench-pp-varied
+```
+
+`--bench-prefix` prefills a prefix before decode timing; graph counts now report the actual
+short/long segment graph executables rather than the unused older pre-graph counters.
+
+Host expert weights default to `--expert-host mmap`, backed by the OS file page cache.
+On Linux, Cached and RssFile can be large even when the monitor's non-cache RAM metric is
+low. Optional `--expert-host ram` copies the routed expert tensor bytes into process-owned
+anonymous RAM (not pinned, not a promise of higher speed). It requires the total expert
+bytes plus a 4 GiB available RAM margin and may take longer to start. Compare with mmap
+using the same prefix, warm-up, cache policy and KV. The default remains mmap. No other
+model's loader or server config is changed.

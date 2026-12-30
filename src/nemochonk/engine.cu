@@ -70,6 +70,8 @@ constexpr int DSA_HD = 256;
 constexpr int IDX_H = 4;
 constexpr int IDX_D = 128;
 constexpr int IDX_TOPK = 2048;
+constexpr int DSA_TILE = 256;
+constexpr int DSA_TILES = IDX_TOPK / DSA_TILE;
 constexpr int TMAX = 8;        // prompt chunk rows (iq_mmvq's multi-column kernels take up to 8)
 constexpr int EOS = 2;         // </s>
 constexpr int kHistMax = 512;
@@ -584,6 +586,8 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
 // LayerNorm (mean subtract, RMS of the centred values) with weight and bias; in place is safe.
 __global__ void k_ln(const float* x, const float* w, const float* b, float* y, int n, float eps) {
     __shared__ float sh[256];
+    x += (size_t)blockIdx.x * n;
+    y += (size_t)blockIdx.x * n;
     const int tid = threadIdx.x;
     float s = 0.f;
     for (int i = tid; i < n; i += blockDim.x) s += x[i];
@@ -788,24 +792,36 @@ __global__ void k_ln_append(const float* x, const float* w, const float* b, floa
     idx_write_row128(mode, idxc, (size_t)pos, ln, d);
 }
 
-// Indexer scores for every position s in [0, S): sum_j mix[j] * relu(dot(iq[j], idx[s])). One block per s.
-__global__ void k_idx_scores(const float* iq, const float* mix, const void* idxc, float* scores, int S, int mode) {
-    const int s = blockIdx.x;
-    const int d = threadIdx.x;
-    const float kv = idx_read(mode, idxc, (size_t)s, d);
-    __shared__ float sh[IDX_H][128];
-    for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
-    __syncthreads();
-    for (int off = 64; off > 0; off >>= 1) {
-        if (d < off)
-            for (int j = 0; j < IDX_H; ++j) sh[j][d] += sh[j][d + off];
-        __syncthreads();
+// Four independent positions per block, one warp per position. The reduction tree matches
+// the original 128-thread score calculation (64, 32, 16, ..., 1), without block barriers.
+__device__ __forceinline__ float idx_score_warp(const float* iq, const float* mix, const void* idxc, int pos,
+                                                int mode) {
+    const int lane = threadIdx.x & 31;
+    float kv[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) kv[k] = idx_read(mode, idxc, (size_t)pos, lane + k * 32);
+    float sc = 0.f;
+#pragma unroll
+    for (int j = 0; j < IDX_H; ++j) {
+        const float* q = iq + j * IDX_D + lane;
+        float z = __fadd_rn(__fadd_rn(__fmul_rn(q[0], kv[0]), __fmul_rn(q[64], kv[2])),
+                            __fadd_rn(__fmul_rn(q[32], kv[1]), __fmul_rn(q[96], kv[3])));
+        for (int off = 16; off > 0; off >>= 1) z += __shfl_down_sync(0xffffffffu, z, off);
+        if (lane == 0) sc += mix[j] * fmaxf(0.f, z);
     }
-    if (d == 0) {
-        float sc = 0.f;
-        for (int j = 0; j < IDX_H; ++j) sc += mix[j] * fmaxf(0.f, sh[j][0]);
-        scores[s] = sc;
-    }
+    return sc;
+}
+
+// Batched queries: each row has its own causal prefix, even when the chunk crosses 2048.
+__global__ void k_idx_scores_batch(const float* iq, const float* mix, const void* idxc, float* scores,
+                                    int pos0, int stride, int mode) {
+    const int t = blockIdx.y;
+    const int S = pos0 + t + 1;
+    if (S <= IDX_TOPK) return;
+    const int pos = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (pos >= S) return;
+    float sc = idx_score_warp(iq + (size_t)t * IDX_D * IDX_H, mix + (size_t)t * IDX_H, idxc, pos, mode);
+    if ((threadIdx.x & 31) == 0) scores[(size_t)t * stride + pos] = sc;
 }
 
 // Sparse attention over the selected cells: 16 heads x T tokens, one block (8 warps) each.
@@ -875,6 +891,99 @@ __global__ void k_dsa_attn(const float* q, const void* kc, const void* vc, const
 #pragma unroll
     for (int w = 0; w < 8; ++w) s += red[w][tid];
     o[tid] = s;
+}
+
+// Split the sparse softmax across independent 256-position tiles. Each CTA produces an
+// unnormalized weighted sum and its local max/sum; the merge rescales all tiles to one softmax.
+// This gives decode 128 CTAs instead of only 16 for 2048 selected cells.
+__global__ void k_dsa_tile(const float* q, const void* kc, const void* vc, const int32_t* ids,
+                           const int32_t* counts, float* partial, float* stats, int mode) {
+    const int h = blockIdx.x, t = blockIdx.y, tile = blockIdx.z;
+    const int start = tile * DSA_TILE;
+    const int remaining = counts[t] - start;
+    const int count = remaining < DSA_TILE ? remaining : DSA_TILE;
+    const size_t slot = ((size_t)t * DSA_HEAD + h) * DSA_TILES + tile;
+    if (count <= 0) {
+        if (threadIdx.x == 0) { stats[2 * slot] = -INFINITY; stats[2 * slot + 1] = 0.f; }
+        return;
+    }
+    const int32_t* idt = ids + (size_t)t * IDX_TOPK + start;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    __shared__ float sc[DSA_TILE], sh[128], red[4][DSA_HD];
+    const float* qh = q + (size_t)t * DSA_HEAD * DSA_HD + h * DSA_HD;
+    float qr[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) qr[d] = qh[lane * 8 + d];
+    for (int i = warp; i < count; i += 4) {
+        float k8[8];
+        load8_kv(mode, false, kc, (size_t)idt[i], lane * 8, k8);
+        float z = 0.f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) z += qr[d] * k8[d];
+        for (int m = 16; m > 0; m >>= 1) z += __shfl_xor_sync(0xffffffffu, z, m);
+        if (lane == 0) sc[i] = z * 0.0625f;
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int i = tid; i < count; i += 128) mx = fmaxf(mx, sc[i]);
+    sh[tid] = mx;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] = fmaxf(sh[tid], sh[tid + off]);
+        __syncthreads();
+    }
+    mx = sh[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = tid; i < count; i += 128) {
+        float e = expf(sc[i] - mx);
+        sc[i] = e;
+        sum += e;
+    }
+    sh[tid] = sum;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0) { stats[2 * slot] = mx; stats[2 * slot + 1] = sh[0]; }
+    float acc[8] = {};
+    for (int i = warp; i < count; i += 4) {
+        float v8[8];
+        load8_kv(mode, true, vc, (size_t)idt[i], lane * 8, v8);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) acc[d] += sc[i] * v8[d];
+    }
+#pragma unroll
+    for (int d = 0; d < 8; ++d) red[warp][lane * 8 + d] = acc[d];
+    __syncthreads();
+    for (int d = tid; d < DSA_HD; d += 128) {
+        float z = 0.f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) z += red[w][d];
+        partial[slot * DSA_HD + d] = z;
+    }
+}
+
+__global__ void k_dsa_merge(const float* partial, const float* stats, float* out) {
+    const size_t base = ((size_t)blockIdx.y * DSA_HEAD + blockIdx.x) * DSA_TILES;
+    const int d = threadIdx.x;
+    __shared__ float weight[DSA_TILES];
+    if (d == 0) {
+        float mx = -INFINITY, sum = 0.f;
+        for (int i = 0; i < DSA_TILES; ++i) mx = fmaxf(mx, stats[2 * (base + i)]);
+        for (int i = 0; i < DSA_TILES; ++i) {
+            const float n = stats[2 * (base + i) + 1];
+            weight[i] = n > 0.f ? expf(stats[2 * (base + i)] - mx) : 0.f;
+            sum += n * weight[i];
+        }
+        for (int i = 0; i < DSA_TILES; ++i) weight[i] = sum > 0.f ? weight[i] / sum : 0.f;
+    }
+    __syncthreads();
+    float z = 0.f;
+    for (int i = 0; i < DSA_TILES; ++i)
+        if (weight[i] != 0.f) z += weight[i] * partial[(base + i) * DSA_HD + d];
+    out[((size_t)blockIdx.y * DSA_HEAD + blockIdx.x) * DSA_HD + d] = z;
 }
 
 // Identity ids (0..count-1) and the count for one prompt token t (pos = pos0 + t, count = min(pos + 1, IDX_TOPK)):
@@ -992,23 +1101,9 @@ __global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __r
 __global__ void k_idx_scores_dev(const float* iq, const float* mix, const void* idxc, float* scores,
                                  const int32_t* pos0_dev, int mode) {
     const int S = *pos0_dev + 1;
-    const int d = threadIdx.x;  // 0..127
-    __shared__ float sh[IDX_H][128];
-    for (int s = blockIdx.x; s < S; s += gridDim.x) {
-        const float kv = idx_read(mode, idxc, (size_t)s, d);
-        for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
-        __syncthreads();
-        for (int off = 64; off > 0; off >>= 1) {
-            if (d < off)
-                for (int j = 0; j < IDX_H; ++j) sh[j][d] += sh[j][d + off];
-            __syncthreads();
-        }
-        if (d == 0) {
-            float sc = 0.f;
-            for (int j = 0; j < IDX_H; ++j) sc += mix[j] * fmaxf(0.f, sh[j][0]);
-            scores[s] = sc;
-        }
-        __syncthreads();
+    for (int pos = blockIdx.x * 4 + (threadIdx.x >> 5); pos < S; pos += gridDim.x * 4) {
+        float sc = idx_score_warp(iq, mix, idxc, pos, mode);
+        if ((threadIdx.x & 31) == 0) scores[pos] = sc;
     }
 }
 
@@ -1055,6 +1150,7 @@ struct Layer {
 struct Model {
     std::shared_ptr<strata::GgufModel> file;
     std::vector<Layer> layers;
+    std::vector<std::unique_ptr<uint8_t[]>> host_experts;
     const uint8_t* embd = nullptr;
     size_t embd_row = 0;
     const float *out_norm = nullptr, *hc_head_read = nullptr;
@@ -1286,6 +1382,51 @@ bool load_model(const std::string& path, Model& m, std::string& err) {
     }
 }
 
+// Optional anonymous RAM backing. The default mmap already benefits from the OS file cache.
+// Do not duplicate all model weights unless explicitly requested and there is sufficient available RAM.
+uint64_t available_host_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+#elif defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return std::stoull(line.substr(13)) * 1024ull;
+        }
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+void configure_host_experts(Model& m, bool ram) {
+    uint64_t bytes = 0;
+    for (const Layer& l : m.layers)
+        if (l.ffn == 2) bytes += (uint64_t)NE * (l.up_exps.stride + l.down_exps.stride);
+    std::fprintf(stderr, "nemochonk: host experts %.2f GiB (%s)\n", (double)bytes / (1ull << 30),
+                 ram ? "anonymous RAM" : "file mmap / OS page cache");
+    if (!ram) return;
+    const uint64_t avail = available_host_bytes(), reserve = 4ull << 30;
+    if (avail < bytes || avail - bytes < reserve)
+        throw std::runtime_error("--expert-host ram requires expert bytes plus 4 GiB of available system RAM; use mmap");
+    const auto start = Clock::now();
+    for (Layer& l : m.layers) {
+        if (l.ffn != 2) continue;
+        for (ExpMat* e : {&l.up_exps, &l.down_exps}) {
+            const size_t n = (size_t)NE * e->stride;
+            std::unique_ptr<uint8_t[]> copy(new uint8_t[n]);
+            std::memcpy(copy.get(), e->h, n);
+            e->h = copy.get();
+            m.host_experts.push_back(std::move(copy));
+        }
+    }
+    std::fprintf(stderr, "nemochonk: host experts loaded to RAM in %.2f s\n", ms_since(start) / 1000.);
+}
+
 // ------------------------------------------------------------------------------------------------ engine
 
 template <class T>
@@ -1355,6 +1496,68 @@ int test_dsa_topk() {
     return ok ? 0 : 2;
 }
 
+// Compare the two attention implementations on identical stored cache bytes, including
+// partial/empty tiles, causal subsets, permuted sparse IDs and every supported KV format.
+int test_dsa_attention() {
+    constexpr int R = IDX_TOPK, T = 2, Q = DSA_HEAD * DSA_HD;
+    std::vector<float> hk((size_t)R * DSA_HD), hv(hk.size()), hi((size_t)R * IDX_D), hq(T * Q);
+    uint32_t rng = 12345;
+    auto sample = [&]() { rng = rng * 1664525u + 1013904223u; return ((int)(rng >> 16) - 32768) / 32768.f; };
+    for (float& z : hk) z = sample();
+    for (float& z : hv) z = sample();
+    for (float& z : hi) z = sample();
+    for (float& z : hq) z = sample();
+    float *dk = dalloc_t<float>(hk.size()), *dv = dalloc_t<float>(hv.size()), *dx = dalloc_t<float>(hi.size());
+    float *dq = dalloc_t<float>(hq.size()), *old = dalloc_t<float>(hq.size()), *out = dalloc_t<float>(hq.size());
+    float *part = dalloc_t<float>((size_t)T * DSA_HEAD * DSA_TILES * DSA_HD);
+    float *stats = dalloc_t<float>((size_t)T * DSA_HEAD * DSA_TILES * 2);
+    uint8_t *kc = dalloc_t<uint8_t>(hk.size() * sizeof(float));
+    uint8_t *vc = dalloc_t<uint8_t>(hv.size() * sizeof(float));
+    uint8_t *ic = dalloc_t<uint8_t>(hi.size() * sizeof(float));
+    int32_t *ids = dalloc_t<int32_t>(T * R), *counts = dalloc_t<int32_t>(T), *pos = dalloc_t<int32_t>(1);
+    CK(cudaMemcpy(dk, hk.data(), hk.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dv, hv.data(), hv.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dq, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice));
+    std::vector<int32_t> hids(T * R);
+    for (int i = 0; i < R; ++i) { hids[i] = i; hids[R + i] = (i * 13) % R; }
+    CK(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice));
+    std::vector<float> a(hq.size()), b(hq.size());
+    bool ok = true;
+    float worst = 0.f;
+    int cases = 0;
+    for (int mode = 0; mode < 5; ++mode) {
+        k_dsa_append<<<R, 128>>>(dk, dv, dx, kc, vc, ic, pos, mode);
+        CK(cudaGetLastError());
+        for (int n : {1, 127, 256, 257, 1025, 2048}) {
+            const int32_t cs[T] = {n, std::min(R, n + 1)};
+            CK(cudaMemcpy(counts, cs, sizeof(cs), cudaMemcpyHostToDevice));
+            k_dsa_attn<<<dim3(DSA_HEAD,T),256>>>(dq,kc,vc,ids,counts,old,mode);
+            k_dsa_tile<<<dim3(DSA_HEAD,T,DSA_TILES),128>>>(dq,kc,vc,ids,counts,part,stats,mode);
+            k_dsa_merge<<<dim3(DSA_HEAD,T),DSA_HD>>>(part,stats,out);
+            CK(cudaGetLastError());
+            CK(cudaMemcpy(a.data(), old, a.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(b.data(), out, b.size() * 4, cudaMemcpyDeviceToHost));
+            float err = 0.f;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { err = INFINITY; break; }
+                err = std::max(err, std::fabs(a[i] - b[i]));
+            }
+            worst = std::max(worst, err);
+            ++cases;
+            if (err > 1e-4f) {
+                std::fprintf(stderr, "nemochonk: DSA attention FAIL mode=%d count=%d max_abs=%g\n", mode, n, err);
+                ok = false;
+            }
+        }
+    }
+    for (void* p : {(void*)dk, (void*)dv, (void*)dx, (void*)dq, (void*)old, (void*)out,
+                    (void*)part, (void*)stats, (void*)kc, (void*)vc, (void*)ic, (void*)ids, (void*)counts, (void*)pos})
+        CK(cudaFree(p));
+    std::fprintf(stderr, "nemochonk: DSA attention %s (%d cases, max_abs=%g)\n", ok ? "PASS" : "FAIL", cases, worst);
+    return ok ? 0 : 2;
+}
+
 struct Sampling {
     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
     int top_k = 0, last_n = 0;
@@ -1382,6 +1585,8 @@ struct Engine {
     float *d_iqb = nullptr, *d_iproj = nullptr, *d_router = nullptr;
     float *d_latent = nullptr, *d_combine = nullptr, *d_y = nullptr, *d_logits = nullptr, *d_q8 = nullptr;
     float* d_scores = nullptr;
+    float *d_dsa_partial = nullptr, *d_dsa_stats = nullptr;
+    bool split_dsa = true;
     int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
 
     // host scratch
@@ -1523,7 +1728,7 @@ struct Engine {
         d_rx = dalloc_t<float>((size_t)TMAX * H);
         d_u = dalloc_t<float>((size_t)TMAX * H);
         d_u2 = dalloc_t<float>((size_t)TMAX * H);
-        d_tmp = dalloc_t<float>(H);
+        d_tmp = dalloc_t<float>((size_t)TMAX * H);
         d_q = dalloc_t<float>((size_t)TMAX * H);
         d_k = dalloc_t<float>((size_t)TMAX * 9216);
         d_v = dalloc_t<float>((size_t)TMAX * 4608);
@@ -1538,15 +1743,19 @@ struct Engine {
         d_dsav = dalloc_t<float>((size_t)TMAX * DSA_HD);
         d_dsaout = dalloc_t<float>((size_t)TMAX * 4096);
         d_idx = dalloc_t<float>((size_t)TMAX * IDX_D);
-        d_iqb = dalloc_t<float>(IDX_D * IDX_H);
-        d_iproj = dalloc_t<float>(IDX_H);
+        d_iqb = dalloc_t<float>((size_t)TMAX * IDX_D * IDX_H);
+        d_iproj = dalloc_t<float>((size_t)TMAX * IDX_H);
         d_router = dalloc_t<float>((size_t)TMAX * NE);
         d_latent = dalloc_t<float>((size_t)TMAX * LAT);
         d_combine = dalloc_t<float>((size_t)TMAX * LAT);
         d_y = dalloc_t<float>((size_t)TMAX * FFD);
         d_logits = dalloc_t<float>(VOCAB);
         d_q8 = dalloc_t<float>(kQ8Bytes / 4);
-        d_scores = dalloc_t<float>(ctx);
+        d_scores = dalloc_t<float>((size_t)TMAX * ctx);
+        if (split_dsa) {
+            d_dsa_partial = dalloc_t<float>((size_t)TMAX * DSA_HEAD * DSA_TILES * DSA_HD);
+            d_dsa_stats = dalloc_t<float>((size_t)TMAX * DSA_HEAD * DSA_TILES * 2);
+        }
         d_ids = dalloc_t<int32_t>((size_t)TMAX * IDX_TOPK);
         d_counts = dalloc_t<int32_t>(TMAX);
         d_samp_out = dalloc_t<int32_t>(1);
@@ -2156,6 +2365,17 @@ struct Engine {
         mm(L.wo, d_gdp, T, d_u);
     }
 
+    void dsa_attention(int li, int T, const int32_t* ids) {
+        if (split_dsa) {
+            k_dsa_tile<<<dim3(DSA_HEAD, T, DSA_TILES), 128, 0, stream>>>(
+                d_dsaq, dsa[li].kc, dsa[li].vc, ids, d_counts, d_dsa_partial, d_dsa_stats, kv_mode);
+            k_dsa_merge<<<dim3(DSA_HEAD, T), DSA_HD, 0, stream>>>(d_dsa_partial, d_dsa_stats, d_dsaout);
+        } else {
+            k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(
+                d_dsaq, dsa[li].kc, dsa[li].vc, ids, d_counts, d_dsaout, kv_mode);
+        }
+    }
+
     void dsa_layer(const Layer& L, int li, int T, int pos0, bool x_q8_ready = false) {
         if (!x_q8_ready) quant(d_x, H, T, d_q8h);
         if (!attn_proj_merged(li, T)) {
@@ -2164,31 +2384,31 @@ struct Engine {
             mm_q(L.av, d_x, d_q8h, T, d_dsav);
             mm_q(L.iq_k, d_x, d_q8h, T, d_idx);
         }
-        for (int t = 0; t < T; ++t)
-            k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
-                                        m->eps_ln);
+        k_ln<<<T, 256, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, IDX_D, m->eps_ln);
         if (kv_rot_k()) K::fwht256_cuda(d_dsak, d_dsak, T, stream);
         if (kv_rot_v()) K::fwht256_cuda(d_dsav, d_dsav, T, stream);
         k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0,
                                             kv_mode);
         // the selected cells of every token are chosen on the device (no host sync): the cached positions while
         // pos < IDX_TOPK, the indexer's top-IDX_TOPK by score above it
+        if (pos0 + T > IDX_TOPK) {
+            k_ln<<<T, 256, 0, stream>>>(d_x, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
+            mm(L.iq_b, d_tmp, T, d_iqb);
+            mm(L.iproj, d_x, T, d_iproj);
+            k_idx_scores_batch<<<dim3((pos0 + T + 3) / 4, T), 128, 0, stream>>>(
+                d_iqb, d_iproj, dsa[li].idxc, d_scores, pos0, ctx, kv_mode);
+        }
         for (int t = 0; t < T; ++t) {
             const int pos = pos0 + t;
             if (pos < IDX_TOPK) {
                 k_dsa_ids_ident<<<1, 256, 0, stream>>>(d_pos0, t, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             } else {
-                k_ln<<<1, 256, 0, stream>>>(d_x + (size_t)t * H, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
-                mm(L.iq_b, d_tmp, 1, d_iqb);
-                mm(L.iproj, d_x + (size_t)t * H, 1, d_iproj);
-                const int S = pos + 1;
-                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S, kv_mode);
-                k_idx_topk<<<1, 256, 0, stream>>>(d_scores, S, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
+                k_idx_topk<<<1, 256, 0, stream>>>(d_scores + (size_t)t * ctx, pos + 1,
+                    d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             }
         }
         if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, T * DSA_HEAD, stream);
-        k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
-                                                         kv_mode);
+        dsa_attention(li, T, d_ids);
         if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, T * DSA_HEAD, stream);
         quant(d_dsaout, 4096, T, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, T, d_u);
@@ -2209,8 +2429,7 @@ struct Engine {
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
                                            dsa[li].idxc, d_pos0, m->eps_ln, kv_mode);
         if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, DSA_HEAD, stream);
-        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts,
-                                                         d_dsaout, kv_mode);
+        dsa_attention(li, 1, d_ids_ident);
         if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, DSA_HEAD, stream);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
@@ -2237,8 +2456,7 @@ struct Engine {
         k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0, kv_mode);
         k_idx_topk_dev<<<1, 256, 0, stream>>>(d_scores, d_pos0, d_ids, d_counts);
         if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, DSA_HEAD, stream);
-        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
-                                                         kv_mode);
+        dsa_attention(li, 1, d_ids);
         if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, DSA_HEAD, stream);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
@@ -3286,7 +3504,9 @@ int strata::nemochonk::run(int argc, char** argv) {
         double expert_vram_gib = -1.0, profile_save_every = 10.0;
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
         int kv_mode = 0;
-        bool adaptive_cache = true, test_dsa = false;
+        bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
+        bool ram_experts = false;
+        int bench_prefix = 0;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -3312,6 +3532,20 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
+            else if (a == "--test-dsa-attn") test_attention = true;
+            else if (a == "--dsa-attn") {
+                const std::string v = val();
+                if (v == "split") split_dsa = true;
+                else if (v == "legacy") split_dsa = false;
+                else throw std::runtime_error("--dsa-attn must be split or legacy");
+            }
+            else if (a == "--expert-host") {
+                const std::string v = val();
+                if (v == "ram") ram_experts = true;
+                else if (v == "mmap") ram_experts = false;
+                else throw std::runtime_error("--expert-host must be mmap or ram");
+            }
+            else if (a == "--bench-prefix") bench_prefix = std::stoi(val());
             else if (a == "--expert-cache-policy") {
                 const std::string v = val();
                 if (v == "adaptive") adaptive_cache = true;
@@ -3360,12 +3594,15 @@ int strata::nemochonk::run(int argc, char** argv) {
         }
         if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
         if (test_dsa) return test_dsa_topk();
+        if (test_attention) return test_dsa_attention();
         if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
         if (chunk < 1 || threads < 1 || expert_slots < -1 || reserve_mib < 0 ||
             predict < 1 || bench_tg < 0 || bench_pp < 0 || bench_warmup < 0 || bench_gpu < 0)
             throw std::runtime_error("invalid negative or zero engine option");
-        if (bench_pp > ctx || (bench_tg > 0 && (int64_t)bench_tg + bench_warmup > ctx))
+        if (bench_prefix < 0 || (bench_prefix > 0 && bench_tg == 0))
+            throw std::runtime_error("--bench-prefix requires --bench-tg and a non-negative prefix length");
+        if (bench_pp > ctx || (bench_tg > 0 && (int64_t)bench_tg + bench_warmup + bench_prefix > ctx))
             throw std::runtime_error("benchmark exceeds --max-context");
         if (no_cpu && !bench_gpu && !bench_tg && !bench_pp)
             throw std::runtime_error("--bench-no-cpu is diagnostic only");
@@ -3383,9 +3620,11 @@ int strata::nemochonk::run(int argc, char** argv) {
                                         [](const Layer& l) { return l.attn == 0; }),
                      (int)std::count_if(model.layers.begin(), model.layers.end(),
                                         [](const Layer& l) { return l.attn == 1; }));
+        if (!check) configure_host_experts(model, ram_experts);
         Engine E;
         E.kv_mode = kv_mode;
         E.adaptive_cache = adaptive_cache;
+        E.split_dsa = split_dsa;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -3405,7 +3644,8 @@ int strata::nemochonk::run(int argc, char** argv) {
                      "nemochonk: KV %.0f MiB %s (context %d, %d B/token), threads %d, %d GPU expert slots per MoE layer%s\n",
                      (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, threads, E.n_slots,
                      profile.empty() ? " (first use)" : " (from profile)");
-        std::fprintf(stderr, "nemochonk: expert cache policy %s\n", adaptive_cache ? "adaptive" : "lru");
+        std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s\n",
+                     adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -3464,6 +3704,12 @@ int strata::nemochonk::run(int argc, char** argv) {
         }
         if (bench_tg > 0) {
             E.reset();
+            if (bench_prefix > 0) {
+                std::vector<int32_t> prefix((size_t)bench_prefix);
+                for (int i = 0; i < bench_prefix; ++i) prefix[i] = 1 + (int32_t)(((int64_t)i * 37) % 997);
+                E.process(prefix.data(), bench_prefix, nullptr);
+                E.finish_admissions();
+            }
             // warm-up tokens fill the GPU expert slots (their admission copies are not part of the timing)
             for (int i = 0; i < bench_warmup; ++i) {
                 int32_t tk = 1 + (int32_t)((i * 37) % 997);
@@ -3486,20 +3732,20 @@ int strata::nemochonk::run(int argc, char** argv) {
             CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
             const uint64_t tot = E.stat_hit + E.stat_miss;
-            int ngraphs = 0;
-            for (const auto& g : E.g_pre)
-                if (g.ex) ++ngraphs;
+            int short_graphs = 0, long_graphs = 0;
+            for (const auto& g : E.g_seg) if (g.ex) ++short_graphs;
+            for (const auto& g : E.g_seg_long) if (g.ex) ++long_graphs;
             std::fprintf(stderr,
                          "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
                          "ms, rest %.1f ms; route %.1f ms, admit %.1f ms / %llu, drain %.1f ms; expert slots "
-                         "%llu/%llu = %.0f%%; pre graphs %d; warmup %d)\n",
+                         "%llu/%llu = %.0f%%; graphs short=%d long=%d; prefix %d; warmup %d)\n",
                          bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
                          E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg,
                          E.stat_route_ms / bench_tg, E.stat_admit_ms.load() / bench_tg,
                          (unsigned long long)E.stat_admits.load(), E.stat_drain_ms / bench_tg,
                          (unsigned long long)E.stat_hit,
-                         (unsigned long long)tot, tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, ngraphs,
-                         bench_warmup);
+                         (unsigned long long)tot, tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, short_graphs, long_graphs,
+                         bench_prefix, bench_warmup);
             finish();
             return 0;
         }
