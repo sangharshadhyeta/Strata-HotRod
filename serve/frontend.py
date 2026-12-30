@@ -57,7 +57,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, special: dict | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -69,6 +69,9 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self.template = env.from_string(self.source)
+        # the tokenizer's own special-token strings (bos_token / eos_token / unk_token): a template that names
+        # them (Mistral/Tekken templates start with {{ bos_token }}) gets the real strings instead of ""
+        self.special = dict(special or {})
         self.caps = self._detect_caps()
         self.efforts = self._detect_efforts()
 
@@ -86,7 +89,7 @@ class ChatTemplate:
             # render with the closest level it does take, rather than failing the request.
             kwargs["reasoning_effort"] = self._nearest_effort(level)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+                                    **{**self.special, **kwargs})
 
     def _detect_efforts(self) -> set[str]:
         """The reasoning-effort levels this template renders without raising, probed at load like the caps."""

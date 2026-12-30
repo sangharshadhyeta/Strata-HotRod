@@ -65,6 +65,33 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# Tekken (Mistral's tokenizer, used by NemoChonk): transcribed from llama.cpp b13804 src/llama-vocab.cpp
+# LLAMA_VOCAB_PRE_TYPE_TEKKEN / LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3 (the GGUF declares `tokenizer.ggml.pre` =
+# "tekken" or "tekken-num3"; the newer Tekken splits numbers into right-aligned groups of 3 digits).
+TEKKEN_WORDS = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+)
+TEKKEN_PATTERN = (
+    TEKKEN_WORDS
+    + r"|\p{N}"
+    + r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    + r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+TEKKEN_NUM3_PATTERN = (
+    TEKKEN_WORDS
+    + r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    + r"|\p{N}{1,2}"
+    + r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    + r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+PRE_PATTERNS = {
+    "qwen35": (QWEN35_PATTERN, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
+    "tekken": (TEKKEN_PATTERN, "llama.cpp b13804 src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN"),
+    "tekken-num3": (TEKKEN_NUM3_PATTERN, "llama.cpp b13804 src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3"),
+    "nemochonk": (TEKKEN_NUM3_PATTERN, "NemoChonk's Tekken pre-tokenizer (alias of tekken-num3)"),
+}
+
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
@@ -88,7 +115,9 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(QWEN35_PATTERN)
+        if pre not in PRE_PATTERNS:
+            raise ValueError("unknown pre-tokenizer %r (known: %s)" % (pre, ", ".join(sorted(PRE_PATTERNS))))
+        self._re = regex.compile(PRE_PATTERNS[pre][0])
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -428,6 +457,7 @@ def extract(gguf_path, out_dir) -> dict:
     out = pathlib.Path(out_dir) / "tokenizer"
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
+    pattern, source = PRE_PATTERNS.get(tk.pre, (QWEN35_PATTERN, PRE_PATTERNS["qwen35"][1]))
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
@@ -437,8 +467,8 @@ def extract(gguf_path, out_dir) -> dict:
         "add_bos_token": False,
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": QWEN35_PATTERN,
-        "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": pattern,
+        "pre_pattern_source": source,
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in

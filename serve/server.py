@@ -3677,7 +3677,10 @@ def end_token_ids(tokenizer) -> set[int]:
     of the first "|", ">", "end", "of", "text" or "im" it wrote, so "Nerazim" came out as "Neraz" (#4576, and a table's first
     "|" in #4137).  Those ids are left out, and the end token the tokenizer names (special_ids "eos") ends the reply instead."""
     ids: set[int] = set()
-    for marker in (IM_END, "<|endoftext|>", "<|content_model_end_sampling|>"):
+    markers = [IM_END, "<|endoftext|>", "<|content_model_end_sampling|>"]
+    if str(getattr(tokenizer, "pre", "")).startswith(("tekken", "nemochonk")):
+        markers.append("</s>")            # Mistral's Tekken (NemoChonk) ends a reply with </s>
+    for marker in markers:
         got = tokenizer.encode(marker, parse_special=True)
         if len(got) == 1:
             ids.add(int(got[0]))
@@ -8050,7 +8053,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
+                      "nemochonk": "nemochonk-nano-95b-a7b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -8063,6 +8067,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # NemoChonk Nano 95B-A7B: the card's recommended sampling (temperature 1.0, top-p 1.0, min-p 0.005, top-k off)
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
 }
 
 
@@ -8185,7 +8192,18 @@ def main() -> int:
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        # the pre-tokenizer the GGUF declared (tools/strata_tokenizer.py wrote it to tokenizer.json):
+        # "qwen35" for Flash-Next / Qwen3.6, "tekken" / "tekken-num3" for NemoChonk
+        pre, special_ids = "qwen35", None
+        meta_path = tpath / "tokenizer.json"
+        if meta_path.exists():
+            try:
+                tmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+                pre = tmeta.get("pre") or pre
+                special_ids = tmeta.get("special_ids") or None
+            except (ValueError, OSError):
+                pass
+        tok = ST.Tokenizer(tokens, merges, types, pre, special_ids)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
@@ -8260,8 +8278,14 @@ def main() -> int:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
+    special = {}
+    for key in ("bos", "eos", "unk"):
+        idx = (getattr(tok, "special_ids", None) or {}).get(key)
+        toks = getattr(tok, "tokens", None)
+        if isinstance(idx, int) and toks and 0 <= idx < len(toks):
+            special[key + "_token"] = toks[idx]
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja", special),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)

@@ -62,7 +62,9 @@ inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp
 /// The refusal for a recognised family the engine does not run (empty when it runs it).
 inline std::string model_family_not_supported(ModelFamily f) {
     if (model_family_runs(f)) return {};
-    if (f == ModelFamily::NemoChonk) return "NemoChonk requires the opt-in strata nemo command";
+    if (f == ModelFamily::NemoChonk)
+        return "NemoChonk runs on its own engine path (build with STRATA_NEMOCHONK and start strata --native "
+               "MODEL.gguf); the Flash-Next path does not run it";
     if (f == ModelFamily::Unknown) return "this is not a model family Strata knows";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "

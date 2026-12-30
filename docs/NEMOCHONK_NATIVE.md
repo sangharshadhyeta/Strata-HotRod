@@ -1,59 +1,105 @@
-# Experimental HotRod Nano decoder
+# NemoChonk Nano: the native engine path
 
-This branch starts from HotRod main ac67d5ca. It has no NCX submodule or NCX executable dependency.
-Enable STRATA_NEMOCHONK to build the decoder into the regular CUDA strata target.
-The explicit nemo subcommand avoids Qwen's geometry, three-matrix experts and tokenizer.
-The ordinary server and --families remain unchanged until model and protocol parity are verified.
+This branch (from HotRod main ac67d5ca) runs [NemoChonk-Nano-95B-A7B](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+inside HotRod's own `strata` binary: HotRod's GGUF reader, HotRod's i-quant kernels, HotRod's serve protocol.
+There is no NCX/Strata submodule and no second runtime.
 
-## First run (Linux x86-64, AVX2, CUDA)
+Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64, CUDA, `STRATA_NATIVE_EXPERTS`):
 
-Use a separate worktree. Point HOTROD_ROOT at the original checkout containing third_party/llama.cpp.
-The script defaults to SM 89 and four build jobs. Override CUDA_ARCH and JOBS as needed.
-The script refuses to fetch missing ggml sources. The regular HotRod CUDA target needs its own build.
+| Entry | What it is |
+| --- | --- |
+| `strata nemo MODEL.gguf --tokens ...` | the CPU reference decoder (`src/nemochonk/native.cpp`): one token at a time, every matrix on the host, exact oracle for parity checks |
+| `strata --native MODEL.gguf ...` | the native engine (`src/nemochonk/engine.cu`): picked automatically from the GGUF's `general.architecture = nemochonk` (the same family switch Qwen3.6 uses), speaks `--serve` |
+
+## How the engine runs it
+
+* **Dense weights on the GPU.** Every projection, the shared experts and the head (~2.5 GiB for IQ3_S) are
+  uploaded at load; the token embedding (BF16, 1.6 GiB) stays in the mapped GGUF and is read on the host.
+* **Routed experts on the CPU.** The 512 experts per MoE layer stay in the mapped GGUF; the 10 the router picks
+  are computed with HotRod's AVX2 i-quant rows (`iq256_rows`, Q8_K activations) on an OpenMP pool, while the
+  shared expert runs on the GPU.  A GPU expert cache is the next step.
+* **GPU kernels** (in `engine.cu`): the hyper-connection read/write, GDP (4-tap conv + SiLU, 3 Householder
+  updates per group, decay, gate, RMSNorm), DSA (K/V/indexer append, indexer scores, sparse attention over the
+  selected cells), MoE routing and combine, dense FFN, head.  Quantized matvecs go through `iq_mmvq`
+  (IQ3_S/IQ3_XXS/IQ2_S/IQ2_XXS/IQ4_XS/Q4_K/Q8_0), BF16 ones through `bf16_gemv_fp32_mmvf_multi`, F32 ones
+  (router, indexer.proj) through a small GEMV kernel.
+* **Arithmetic** follows llama.cpp b13804 `src/models/nemochonk.cpp` and the reference decoder (the two were
+  compared when this engine was written: same GDP, DSA, MoE, relu-clamp-tanh activation, diagonal hc mix, no RoPE).
+* **Sampling** runs on the GPU with `sample_tokens` (temperature, top-p, top-k, min-p, penalties, seed, greedy),
+  the same sampler chain the Flash-Next path uses.
+* **Serve protocol** (`--serve`): `INFO context=N`, `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>`,
+  `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
+  `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
+* **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` multi-column kernels); decode is one token.
+
+## Build
 
 ```bash
 export MODEL="$HOME/nemo/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf"
+export STRATA_GGML_DIR="$HOME/Strata-HotRod/build/_deps/strata_llamacpp-src"
+export CUDA_ARCH=89 JOBS=8
 bash tools/build_nemo_native.sh "$MODEL"
-build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 1 --pool-workers 8
-build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 1 --pool-workers 8 --gpu-mib 4096
 ```
 
-Compare the printed top five logits and IDs on a fixed prefix before trying chat.
-CPU uses HotRod AVX2 IQ rows with Q8_K activations. CUDA uses HotRod IQ MMVQ
-with Q8_1 activations. Expect numerical differences. Report any divergent first-token results.
-For a single user message, use a local converted Nano Tekken directory (vocab.json,
-merges.txt, token_type.json and tokenizer.json) and Python with regex installed.
+The script configures `build-hotrod-nano` with `STRATA_NEMOCHONK=ON`, builds `strata` and then runs the
+reference `--check` on the model.  After an incremental edit only `engine.cu` changes:
 
 ```bash
-python3 tools/nemo_native.py "$MODEL" 'What is 27 + 19?' \
-  --exe build-hotrod-nano/strata --tokenizer /path/to/tokenizer-dir \
-  --gpu-mib 4096 --kv int8 --predict 64 --trace
+cmake --build build-hotrod-nano --target strata --parallel 8
 ```
 
---gpu-mib bounds the resident weight bytes, excluding runtime and scratch. Default 0 uses CPU.
-Placement is static, first use until full. --expert-profile-save NEW_FILE writes a Nano
-40x512 STRP v1 profile. --expert-profile FILE stages ranked expert matrices first on CUDA.
---pool-workers sets OpenMP threads. --kv int8 stores block-scaled K/V on the host,
-with FP32 index keys. Default f32 keeps all cache elements in FP32.
---max-context limits input plus decode positions. Large prompts can exceed OS argv limits.
-
-## Validation scope
+## First runs
 
 ```bash
-cmake -S . -B build-ref -DSTRATA_NEMO_REFERENCE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-ref -j4
-python3 tools/check_nemo_native.py build-ref/nemo-reference "$MODEL"
+# 1. header / metadata / tensor-layout validation (no compute)
+build-hotrod-nano/strata --native "$MODEL" --check
+
+# 2. parity: the same prompt through the reference (CPU) and the native engine (GPU dense + CPU experts)
+build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 8 --pool-workers 9
+build-hotrod-nano/strata --native "$MODEL" --tokens 1 --predict 8 --pool-workers 9 --max-context 4096
+
+# 3. speed: decode and prompt
+build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --max-context 8192
+build-hotrod-nano/strata --native "$MODEL" --bench-pp 256 --pool-workers 9 --max-context 8192
 ```
 
-The CPU test uses the real IQ3_S header and creates a temporary sparse GGUF on a
-sparse-capable filesystem. It verifies a synthetic identity residual path, BF16 embedding,
-Q4_K head, greedy EOS, logits, routing counts and truncation rejection.
-It does not establish real checkpoint correctness. The GPU host code was compiled
-against CUDA 12.9 headers. Full CUDA link and execution, model outputs, long-context
-index selection and throughput remain unverified.
+The top-5 logits of the two runs differ a little (Q8_K on the CPU against Q8_1 on the GPU, different summation
+orders); the greedy tokens should agree.  Report any divergent first token.
 
-The reference loop uses serial token processing, host GDP, DSA, routing and residuals,
-and synchronous device transfers. It is intended for correctness work and is expected
-to be slow. No batched prefill, adaptive eviction, predictive prefetch, CUDA graphs,
-MTP, DFlash, LoRA, vision, HTTP service, tool parser or concurrent slots yet.
-Do not use the NCX JSON config with this command.
+## Server / web UI
+
+1. Extract the tokenizer (the GGUF carries Tekken: `tokenizer.ggml.pre` = `tekken-num3`, plus the chat template):
+
+   ```bash
+   python3 tools/strata_tokenizer.py --gguf "$MODEL" --out "$HOME/Strata-data/nemo" --check
+   ls "$HOME/Strata-data/nemo/tokenizer"   # vocab.json merges.txt token_type.json tokenizer.json chat_template.jinja
+   ```
+
+2. Write `strata-nemochonk.json` in the repository root:
+
+   ```json
+   {
+     "exe": "build-hotrod-nano/strata",
+     "args": ["--native", "/home/lombalo/nemo/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+              "--max-context", "8192", "--prefill", "auto"],
+     "cwd": "/home/lombalo/Strata-HotRod",
+     "tokenizer": "/home/lombalo/Strata-data/nemo/tokenizer",
+     "model_name": "nemochonk-nano-95b-a7b-iq3_s",
+     "arch": "nemochonk",
+     "log": "/home/lombalo/Strata-HotRod/strata-nemochonk.log",
+     "port": 8080
+   }
+   ```
+
+3. Start the server with that config (`python3 serve/server.py --config strata-nemochonk.json ...`; the usual
+   `setup.py` flow does not know this family yet).
+
+## Not done yet
+
+* No GPU expert cache yet (every routed expert is computed on the CPU; dense weights take ~2.5 GiB of the 8 GiB,
+  the rest is free for expert slots) and no profile/look-ahead.
+* No CUDA graph, no multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only),
+  no vision (`GENI` refused), f32 KV only (`--kv f32`), no quantized KV.
+* Prompt chunk is fixed at 8 tokens (no tensor-core MMQ prompt path yet).
+* `setup.py` does not offer the family; the config is written by hand as above.
+* The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).

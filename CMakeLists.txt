@@ -861,7 +861,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       message(FATAL_ERROR "Nano requires Linux x86-64, CUDA and STRATA_NATIVE_EXPERTS")
     endif()
     find_package(OpenMP REQUIRED COMPONENTS CXX)
-    add_library(strata_nemo STATIC src/nemochonk/native.cpp)
+    # native.cpp is the CPU reference decoder (`strata nemo`); engine.cu is the native engine path `strata`
+    # switches to for a nemochonk file (dense on the GPU, routed experts on the CPU pool, serve protocol).
+    add_library(strata_nemo STATIC src/nemochonk/native.cpp src/nemochonk/engine.cu)
     target_include_directories(strata_nemo PRIVATE include ${_strata_gpu_include_directories})
     target_compile_features(strata_nemo PRIVATE cxx_std_17)
     target_compile_definitions(strata_nemo PRIVATE HOTROD_NEMO_CUDA=1)

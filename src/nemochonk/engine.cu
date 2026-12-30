@@ -1,0 +1,1364 @@
+// src/nemochonk/engine.cu - the NemoChonk Nano engine path of `strata`.
+//
+// Dense weights (every projection, the shared experts, the head: ~2.5 GiB for the IQ3_S build) stay on the
+// GPU; the routed experts stay in the mapped GGUF and are computed by the CPU pool with HotRod's AVX2
+// i-quant rows, overlapped with the shared expert on the GPU.  Arithmetic follows llama.cpp's
+// src/models/nemochonk.cpp (b13804) and the reference decoder in native.cpp, which this file replaces for
+// the `--native` / `--serve` path (`strata nemo` still runs the reference).
+#include "strata/nemochonk/engine.hpp"
+
+#include "strata/artifact/dequant.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/model_family.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/sampler.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <cuda_runtime.h>
+#include <omp.h>
+
+namespace K = strata::kernels;
+namespace KC = strata::kernels::cpu;
+
+namespace {
+
+constexpr int H = 3072;        // n_embd
+constexpr int LAT = 768;       // moe_latent_size
+constexpr int NE = 512;        // expert_count
+constexpr int TOPK = 10;       // expert_used_count
+constexpr int VOCAB = 262144;
+constexpr int NL = 40;         // block_count
+constexpr int FF = 4096;       // expert feed-forward width
+constexpr int FFD = 12288;     // dense FFN width (blocks 0, 1, 38, 39)
+constexpr int GDP_G = 24;      // ssm.group_count
+constexpr int GDP_D = 128;     // ssm.state_size
+constexpr int GDP_V = 64;      // ssm.inner_size / group_count
+constexpr int GDP_R = 3;       // Householder updates
+constexpr int GDP_CH = 16896;  // GDP_G * (GDP_D + GDP_R * (GDP_D + GDP_V))
+constexpr int DSA_HEAD = 16;
+constexpr int DSA_HD = 256;
+constexpr int IDX_H = 4;
+constexpr int IDX_D = 128;
+constexpr int IDX_TOPK = 2048;
+constexpr int TMAX = 8;        // prompt chunk rows (iq_mmvq's multi-column kernels take up to 8)
+constexpr int EOS = 2;         // </s>
+constexpr int kHistMax = 512;
+constexpr size_t kQ8Bytes = 256 * 1024;
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "nemochonk: CUDA error at %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+#define CK(x) ck((x), #x)
+
+float bf16_to_f32(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+    const uint32_t exponent = (h >> 10) & 0x1f;
+    const uint32_t mantissa = h & 0x3ff;
+    uint32_t u;
+    if (exponent == 0) {
+        if (mantissa == 0) {
+            u = sign;
+        } else {
+            uint32_t m = mantissa, shift = 0;
+            while ((m & 0x400) == 0) {
+                m <<= 1;
+                ++shift;
+            }
+            u = sign | ((uint32_t)(127 - 14 - shift) << 23) | ((m & 0x3ff) << 13);
+        }
+    } else if (exponent == 0x1f) {
+        u = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        u = sign | ((exponent + (127 - 15)) << 23) | (mantissa << 13);
+    }
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+std::vector<int32_t> parse_ids(const char* s) {
+    std::vector<int32_t> v;
+    while (*s) {
+        while (*s == ',' || *s == ' ') ++s;
+        if (!*s) break;
+        char* e = nullptr;
+        const long x = std::strtol(s, &e, 10);
+        if (e == s) break;
+        v.push_back((int32_t)x);
+        s = e;
+    }
+    return v;
+}
+
+// ------------------------------------------------------------------------------------------------ device kernels
+
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if ((int)threadIdx.x < off) sh[threadIdx.x] += sh[threadIdx.x + off];
+        __syncthreads();
+    }
+    return sh[0];
+}
+
+// One block per token row: x = sum_i r[i] * streams[i]; RMSNorm with w.
+__global__ void k_hc_read(const float* streams, const float* r, const float* w, float* out, int n, float eps) {
+    __shared__ float sh[256];
+    const int t = blockIdx.x;
+    const float* s = streams + (size_t)t * 3 * n;
+    float* o = out + (size_t)t * n;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = r[0] * s[i] + r[1] * s[n + i] + r[2] * s[2 * n + i];
+        o[i] = v;
+        sum += v * v;
+    }
+    sum = block_sum(sum, sh);
+    const float scale = rsqrtf(sum / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) o[i] = o[i] * scale * w[i];
+}
+
+// One block per token row: streams'[i] = sum_j mix[i*3+j] * streams[j] + w[i] * u.
+__global__ void k_hc_write(float* streams, const float* mix, const float* w, const float* u, int n) {
+    const int t = blockIdx.x;
+    float* s = streams + (size_t)t * 3 * n;
+    const float* ut = u + (size_t)t * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float s0 = s[i], s1 = s[n + i], s2 = s[2 * n + i];
+        const float ui = ut[i];
+        s[i] = mix[0] * s0 + mix[1] * s1 + mix[2] * s2 + w[0] * ui;
+        s[n + i] = mix[3] * s0 + mix[4] * s1 + mix[5] * s2 + w[1] * ui;
+        s[2 * n + i] = mix[6] * s0 + mix[7] * s1 + mix[8] * s2 + w[2] * ui;
+    }
+}
+
+// F32 weights: y[c][r] = W[r] . x[c], one block per output row.
+__global__ void k_f32mm(const float* w, const float* x, float* y, int n_in, int n_out, int ncols) {
+    __shared__ float sh[8][256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const float* wr = w + (size_t)r * n_in;
+    for (int i = tid; i < n_in; i += blockDim.x) {
+        const float wv = wr[i];
+        for (int c = 0; c < ncols; ++c) acc[c] += wv * x[(size_t)c * n_in + i];
+    }
+    for (int c = 0; c < ncols; ++c) sh[c][tid] = acc[c];
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off)
+            for (int c = 0; c < ncols; ++c) sh[c][tid] += sh[c][tid + off];
+        __syncthreads();
+    }
+    if (tid == 0)
+        for (int c = 0; c < ncols; ++c) y[(size_t)c * n_out + r] = sh[c][0];
+}
+
+// relu(16 * tanh(x / 16))^2, in place.
+__global__ void k_relu2(float* x, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i] > 0.f ? x[i] : 0.f;
+        const float c = 16.f * tanhf(v * 0.0625f);
+        x[i] = c * c;
+    }
+}
+
+__global__ void k_add(float* a, const float* b, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] += b[i];
+}
+
+// beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt) (clamped to [decay_min, 0] when the model sets one).
+__global__ void k_gdp_gb(float* alpha, float* beta, const float* dt, const float* ssm_a, float* g, int T, float dmin,
+                         int has_dmin) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < T * 72) beta[i] = 1.f / (1.f + expf(-beta[i]));
+    if (i < T * GDP_G) {
+        const int h = i % GDP_G;
+        const float a = alpha[i] + dt[h];
+        const float sp = a > 0.f ? a + log1pf(expf(-a)) : log1pf(expf(a));
+        float gv = sp * ssm_a[h];
+        if (has_dmin) gv = fminf(fmaxf(gv, dmin), 0.f);
+        g[i] = gv;
+    }
+}
+
+// 4-tap depthwise conv + SiLU over the 16896 qkv channels (q | k | v, step-major), state [ch][3].
+__global__ void k_conv_silu(const float* q, const float* k, const float* v, const float* convw, float* state,
+                            float* out, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= GDP_CH) return;
+    float s0 = state[c * 3 + 0], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2];
+    const float w0 = convw[c * 4 + 0], w1 = convw[c * 4 + 1], w2 = convw[c * 4 + 2], w3 = convw[c * 4 + 3];
+    for (int t = 0; t < T; ++t) {
+        float u;
+        if (c < H) u = q[(size_t)t * H + c];
+        else if (c < 12288) u = k[(size_t)t * 9216 + (c - H)];
+        else u = v[(size_t)t * 4608 + (c - 12288)];
+        const float y = s0 * w0 + s1 * w1 + s2 * w2 + u * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = u;
+        out[(size_t)t * GDP_CH + c] = y / (1.f + expf(-y));
+    }
+    state[c * 3 + 0] = s0;
+    state[c * 3 + 1] = s1;
+    state[c * 3 + 2] = s2;
+}
+
+// The gated delta-product step for one token and one group: decay, 3 Householder updates, read, gate, RMSNorm.
+// Grid (24 groups, T tokens), 64 threads (one per state row); the state lives in shared memory ([128][64],
+// dim-major so the 64 lanes read consecutive banks) and is written back once.
+__global__ void k_gdp(const float* mixed, const float* g, const float* beta, const float* gate, const float* ssm_norm,
+                      float* state, float* out, int T, float eps) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;  // 0..63
+    __shared__ float st[128][64];
+    __shared__ float key[128];
+    __shared__ float qv[128];
+    __shared__ float red[64];
+    float* gst = state + (size_t)h * 64 * 128;
+    for (int j = 0; j < 128; ++j) st[j][i] = gst[(size_t)i * 128 + j];
+    const float* mix = mixed + (size_t)t * GDP_CH;
+    const float d = expf(g[(size_t)t * GDP_G + h]);
+    for (int j = 0; j < 128; ++j) st[j][i] *= d;
+    for (int step = 0; step < GDP_R; ++step) {
+        const float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
+        float s = 0.f;
+        for (int j = i; j < 128; j += 64) {
+            const float kv = ks[j];
+            key[j] = kv;
+            s += kv * kv;
+        }
+        red[i] = s;
+        __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if (i < off) red[i] += red[i + off];
+            __syncthreads();
+        }
+        const float kn = rsqrtf(red[0] + 1e-6f);
+        for (int j = i; j < 128; j += 64) key[j] *= kn;
+        __syncthreads();
+        const float* vs = mix + 12288 + ((size_t)step * GDP_G + h) * 64;
+        const float b = beta[(size_t)t * 72 + (size_t)step * GDP_G + h];
+        float dot = 0.f;
+        for (int j = 0; j < 128; ++j) dot += st[j][i] * key[j];
+        const float delta = b * (vs[i] - dot);
+        for (int j = 0; j < 128; ++j) st[j][i] += delta * key[j];
+        __syncthreads();
+    }
+    const float* qs = mix + h * 128;
+    float s = 0.f;
+    for (int j = i; j < 128; j += 64) {
+        const float qx = qs[j];
+        qv[j] = qx;
+        s += qx * qx;
+    }
+    red[i] = s;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (i < off) red[i] += red[i + off];
+        __syncthreads();
+    }
+    const float qn = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)128);
+    float o = 0.f;
+    for (int j = 0; j < 128; ++j) o += st[j][i] * qv[j];
+    o *= qn;
+    const float gt = gate[(size_t)t * 1536 + h * 64 + i];
+    o *= gt / (1.f + expf(-gt));
+    __syncthreads();
+    red[i] = o * o;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (i < off) red[i] += red[i + off];
+        __syncthreads();
+    }
+    const float rn = rsqrtf(red[0] / 64.f + eps);
+    out[(size_t)t * 1536 + h * 64 + i] = o * rn * ssm_norm[h * 64 + i];
+    for (int j = 0; j < 128; ++j) gst[(size_t)i * 128 + j] = st[j][i];
+}
+
+// LayerNorm (mean subtract, RMS of the centred values) with weight and bias; in place is safe.
+__global__ void k_ln(const float* x, const float* w, const float* b, float* y, int n, float eps) {
+    __shared__ float sh[256];
+    const int tid = threadIdx.x;
+    float s = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) s += x[i];
+    s = block_sum(s, sh);
+    const float mean = s / (float)n;
+    __syncthreads();
+    float v = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float c = x[i] - mean;
+        v += c * c;
+    }
+    v = block_sum(v, sh);
+    const float inv = rsqrtf(v / (float)n + eps);
+    for (int i = tid; i < n; i += blockDim.x) y[i] = (x[i] - mean) * inv * w[i] + b[i];
+}
+
+// Append the K/V/indexer rows of a chunk to the layer's caches.
+__global__ void k_dsa_append(const float* k, const float* v, const float* idx, float* kc, float* vc, float* idxc,
+                             int pos0) {
+    const int t = blockIdx.x;
+    const int pos = pos0 + t;
+    const int d = threadIdx.x;  // 0..127
+    kc[(size_t)pos * 256 + d] = k[(size_t)t * 256 + d];
+    kc[(size_t)pos * 256 + 128 + d] = k[(size_t)t * 256 + 128 + d];
+    vc[(size_t)pos * 256 + d] = v[(size_t)t * 256 + d];
+    vc[(size_t)pos * 256 + 128 + d] = v[(size_t)t * 256 + 128 + d];
+    idxc[(size_t)pos * 128 + d] = idx[(size_t)t * 128 + d];
+}
+
+// Indexer scores for every position s in [0, S): sum_j mix[j] * relu(dot(iq[j], idx[s])). One block per s.
+__global__ void k_idx_scores(const float* iq, const float* mix, const float* idxc, float* scores, int S) {
+    const int s = blockIdx.x;
+    const int d = threadIdx.x;
+    const float kv = idxc[(size_t)s * 128 + d];
+    __shared__ float sh[IDX_H][128];
+    for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (d < off)
+            for (int j = 0; j < IDX_H; ++j) sh[j][d] += sh[j][d + off];
+        __syncthreads();
+    }
+    if (d == 0) {
+        float sc = 0.f;
+        for (int j = 0; j < IDX_H; ++j) sc += mix[j] * fmaxf(0.f, sh[j][0]);
+        scores[s] = sc;
+    }
+}
+
+// Sparse attention over the selected cells: 16 heads x T tokens, one block (8 warps) each.
+__global__ void k_dsa_attn(const float* q, const float* kc, const float* vc, const int32_t* ids,
+                           const int32_t* counts, float* out) {
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int count = counts[t];
+    const int32_t* idt = ids + (size_t)t * IDX_TOPK;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    __shared__ float sc[IDX_TOPK];
+    __shared__ float sh[256];
+    __shared__ float red[8][256];
+    const float* qh = q + (size_t)t * 4096 + h * DSA_HD;
+    float qr[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) qr[d] = qh[lane * 8 + d];
+    for (int i = warp; i < count; i += 8) {
+        const float* kp = kc + (size_t)idt[i] * 256 + lane * 8;
+        float s = 0.f;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) s += qr[d] * kp[d];
+        for (int m = 16; m > 0; m >>= 1) s += __shfl_xor_sync(0xffffffffu, s, m);
+        if (lane == 0) sc[i] = s * 0.0625f;
+    }
+    __syncthreads();
+    const int tid = threadIdx.x;
+    float m = -INFINITY;
+    for (int i = tid; i < count; i += 256) m = fmaxf(m, sc[i]);
+    sh[tid] = m;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] = fmaxf(sh[tid], sh[tid + off]);
+        __syncthreads();
+    }
+    const float mx = sh[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = tid; i < count; i += 256) {
+        const float e = expf(sc[i] - mx);
+        sc[i] = e;
+        sum += e;
+    }
+    sh[tid] = sum;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) sh[tid] += sh[tid + off];
+        __syncthreads();
+    }
+    const float inv = 1.f / sh[0];
+    __syncthreads();
+    for (int i = tid; i < count; i += 256) sc[i] *= inv;
+    __syncthreads();
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = warp; i < count; i += 8) {
+        const float p = sc[i];
+        const float* vp = vc + (size_t)idt[i] * 256 + lane * 8;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) acc[d] += p * vp[d];
+    }
+#pragma unroll
+    for (int d = 0; d < 8; ++d) red[warp][lane * 8 + d] = acc[d];
+    __syncthreads();
+    float* o = out + (size_t)t * 4096 + h * DSA_HD;
+    float s = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += red[w][tid];
+    o[tid] = s;
+}
+
+// ------------------------------------------------------------------------------------------------ model
+
+struct Mat {
+    const uint8_t* d = nullptr;  // device, GGUF blocks (or raw F32 / BF16)
+    int type = -1;
+    int n_in = 0, n_out = 0;
+};
+
+struct ExpMat {
+    const uint8_t* h = nullptr;  // mapped host memory, `stride` bytes per expert
+    int type = -1;
+    size_t row_bytes = 0, stride = 0;
+};
+
+struct Layer {
+    int attn = 0;  // 0 = GDP, 1 = DSA
+    int ffn = 0;   // 0 = none, 1 = dense, 2 = MoE
+    const float *hc_attn_read = nullptr, *hc_attn_write = nullptr, *hc_attn_mix = nullptr, *attn_norm = nullptr;
+    // GDP
+    Mat wq, wk, wv, wg, wo, walpha, wbeta;
+    const float *ssm_a = nullptr, *ssm_dt = nullptr, *ssm_norm = nullptr, *conv = nullptr;
+    // DSA
+    Mat aq, ak, av, ao, iq_k, iq_b, iproj;
+    const float *ikn_w = nullptr, *ikn_b = nullptr, *iqn_w = nullptr, *iqn_b = nullptr;
+    // FFN
+    const float *hc_ffn_read = nullptr, *hc_ffn_write = nullptr, *hc_ffn_mix = nullptr, *ffn_norm = nullptr;
+    Mat ffn_up, ffn_down;
+    // MoE
+    const float *hc_moe_read = nullptr, *pre_exp_norm = nullptr, *routed_norm = nullptr;
+    Mat gate_inp, latent_down, latent_up, up_shexp, down_shexp;
+    ExpMat up_exps, down_exps;
+    std::vector<float> bias_host;  // exp_probs_b, 512 per layer
+};
+
+struct Model {
+    std::shared_ptr<strata::GgufModel> file;
+    std::vector<Layer> layers;
+    const uint8_t* embd = nullptr;
+    size_t embd_row = 0;
+    const float *out_norm = nullptr, *hc_head_read = nullptr;
+    Mat head;
+    float eps_rms = 1e-5f, eps_ln = 1e-6f, decay_min = 0.f, expert_scale = 3.16f;
+    bool has_dmin = false;
+    size_t dense_bytes = 0;
+};
+
+float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
+    std::vector<float> h((size_t)t.elements());
+    if (t.type == 0) {
+        std::memcpy(h.data(), src, h.size() * 4);
+    } else if (t.type == 30) {
+        for (size_t i = 0; i < h.size(); ++i) h[i] = bf16_to_f32((uint16_t)(src[2 * i] | (src[2 * i + 1] << 8)));
+    } else if (t.type == 1) {
+        for (size_t i = 0; i < h.size(); ++i) h[i] = f16_to_f32((uint16_t)(src[2 * i] | (src[2 * i + 1] << 8)));
+    } else if (t.type == 8 && h.size() % 32 == 0) {
+        for (size_t b = 0; b < h.size() / 32; ++b) {
+            const uint8_t* q = src + b * 34;
+            const float d = f16_to_f32((uint16_t)(q[0] | (q[1] << 8)));
+            for (int j = 0; j < 32; ++j) h[b * 32 + j] = d * (float)(int8_t)q[2 + j];
+        }
+    } else {
+        std::fprintf(stderr, "nemochonk: %s is %s, expected F32, BF16, F16 or Q8_0\n", t.name.c_str(), t.type_name());
+        std::exit(1);
+    }
+    float* d = nullptr;
+    CK(cudaMalloc(&d, h.size() * 4));
+    CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
+    return d;
+}
+
+bool load_model(const std::string& path, Model& m, std::string& err) {
+    try {
+        m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+        const strata::GgufModel& gm = *m.file;
+        const strata::GgufFile& meta = gm.meta();
+        const strata::MetaValue* arch = meta.get("general.architecture");
+        if (!arch || strata::model_family_from_arch(arch->s) != strata::ModelFamily::NemoChonk) {
+            err = "not a nemochonk GGUF";
+            return false;
+        }
+        auto eq = [&](const char* key, double want) {
+            const strata::MetaValue* v = meta.get(std::string("nemochonk.") + key);
+            if (!v || !v->is_num() || v->num() != want)
+                throw std::runtime_error(std::string("unexpected ") + key);
+        };
+        eq("embedding_length", H);
+        eq("expert_count", NE);
+        eq("expert_used_count", TOPK);
+        eq("moe_latent_size", LAT);
+        eq("block_count", NL);
+        eq("hyper_connection.count", 3);
+        eq("attention.indexer.top_k", IDX_TOPK);
+        eq("vocab_size", VOCAB);
+        eq("attention.head_count", DSA_HEAD);
+        eq("ssm.group_count", GDP_G);
+        eq("ssm.state_size", GDP_D);
+        eq("ssm.conv_kernel", 4);
+        if (const strata::MetaValue* v = meta.get("nemochonk.attention.layer_norm_rms_epsilon")) m.eps_rms = (float)v->num();
+        if (const strata::MetaValue* v = meta.get("nemochonk.attention.layer_norm_epsilon")) m.eps_ln = (float)v->num();
+        if (const strata::MetaValue* v = meta.get("nemochonk.ssm.decay_min")) {
+            m.decay_min = (float)v->num();
+            m.has_dmin = m.decay_min < 0.f;
+        }
+        if (const strata::MetaValue* v = meta.get("nemochonk.expert_weights_scale")) m.expert_scale = (float)v->num();
+
+        auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+            const strata::TensorInfo* t = gm.find(name, &s);
+            if (!t) throw std::runtime_error("missing tensor: " + name);
+            return t;
+        };
+        auto vec = [&](const std::string& name) -> const float* {
+            size_t s = 0;
+            const strata::TensorInfo* t = find(name, s);
+            m.dense_bytes += (size_t)t->elements() * 4;
+            return upload_f32(*t, gm.shard(s).tensor_data(*t));
+        };
+        auto mat = [&](const std::string& name) -> Mat {
+            size_t s = 0;
+            const strata::TensorInfo* t = find(name, s);
+            Mat w;
+            w.type = (int)t->type;
+            w.n_in = (int)t->shape[0];
+            w.n_out = (int)t->shape[1];
+            if (w.type != 0 && w.type != 30 && !K::iq_supported(w.type))
+                throw std::runtime_error(name + ": type " + t->type_name() + " is not supported");
+            const uint64_t nb = strata::tensor_payload_bytes(*t);
+            uint8_t* d = nullptr;
+            CK(cudaMalloc(&d, nb));
+            CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+            m.dense_bytes += nb;
+            w.d = d;
+            return w;
+        };
+        auto expmat = [&](const std::string& name, int64_t rows, int64_t cols) -> ExpMat {
+            size_t s = 0;
+            const strata::TensorInfo* t = find(name, s);
+            ExpMat e;
+            e.type = (int)t->type;
+            e.h = gm.shard(s).tensor_data(*t);
+            if (!KC::iq256_supported(e.type))
+                throw std::runtime_error(name + ": the CPU expert kernel does not take " + t->type_name());
+            e.row_bytes = K::iq_row_bytes(e.type, cols);
+            if (!e.row_bytes) throw std::runtime_error(name + ": bad row size");
+            e.stride = (size_t)rows * e.row_bytes;
+            if (t->shape.size() != 3 || (int64_t)t->shape[2] != NE)
+                throw std::runtime_error(name + ": expected 512 experts");
+            return e;
+        };
+        auto need = [&](const Mat& w, int n_in, int n_out, const char* what) {
+            if (w.n_in != n_in || w.n_out != n_out)
+                throw std::runtime_error(std::string("bad shape: ") + what);
+        };
+
+        m.layers.resize(NL);
+        for (int i = 0; i < NL; ++i) {
+            Layer& y = m.layers[i];
+            const std::string p = "blk." + std::to_string(i) + ".";
+            y.attn = gm.find(p + "ssm_a.weight") ? 0 : 1;
+            y.ffn = !gm.find(p + "ffn_norm.weight") ? 0 : (gm.find(p + "ffn_up.weight") ? 1 : 2);
+            y.hc_attn_read = vec(p + "hc_attn_read.weight");
+            y.hc_attn_write = vec(p + "hc_attn_write.weight");
+            y.hc_attn_mix = vec(p + "hc_attn_mix.weight");
+            y.attn_norm = vec(p + "attn_norm.weight");
+            if (y.attn == 0) {
+                y.wq = mat(p + "attn_q.weight");
+                y.wk = mat(p + "attn_k.weight");
+                y.wv = mat(p + "attn_v.weight");
+                y.wg = mat(p + "attn_gate.weight");
+                y.wo = mat(p + "attn_output.weight");
+                y.walpha = mat(p + "ssm_alpha.weight");
+                y.wbeta = mat(p + "ssm_beta.weight");
+                need(y.wq, H, 3072, "attn_q");
+                need(y.wk, H, 9216, "attn_k");
+                need(y.wv, H, 4608, "attn_v");
+                need(y.wg, H, 1536, "attn_gate");
+                need(y.wo, 1536, H, "attn_output");
+                need(y.walpha, H, GDP_G, "ssm_alpha");
+                need(y.wbeta, H, 72, "ssm_beta");
+                y.ssm_a = vec(p + "ssm_a.weight");
+                y.ssm_dt = vec(p + "ssm_dt.bias");
+                y.ssm_norm = vec(p + "ssm_norm.weight");
+                y.conv = vec(p + "ssm_conv1d.weight");
+            } else {
+                y.aq = mat(p + "attn_q.weight");
+                y.ak = mat(p + "attn_k.weight");
+                y.av = mat(p + "attn_v.weight");
+                y.ao = mat(p + "attn_output.weight");
+                y.iq_k = mat(p + "indexer.attn_k.weight");
+                y.iq_b = mat(p + "indexer.attn_q_b.weight");
+                y.iproj = mat(p + "indexer.proj.weight");
+                need(y.aq, H, 4096, "attn_q");
+                need(y.ak, H, DSA_HD, "attn_k");
+                need(y.av, H, DSA_HD, "attn_v");
+                need(y.ao, 4096, H, "attn_output");
+                need(y.iq_k, H, IDX_D, "indexer.attn_k");
+                need(y.iq_b, H, IDX_D * IDX_H, "indexer.attn_q_b");
+                need(y.iproj, H, IDX_H, "indexer.proj");
+                y.ikn_w = vec(p + "indexer.k_norm.weight");
+                y.ikn_b = vec(p + "indexer.k_norm.bias");
+                y.iqn_w = vec(p + "indexer.q_norm.weight");
+                y.iqn_b = vec(p + "indexer.q_norm.bias");
+            }
+            if (y.ffn != 0) {
+                y.hc_ffn_read = vec(p + "hc_ffn_read.weight");
+                y.hc_ffn_write = vec(p + "hc_ffn_write.weight");
+                y.hc_ffn_mix = vec(p + "hc_ffn_mix.weight");
+                y.ffn_norm = vec(p + "ffn_norm.weight");
+                if (y.ffn == 1) {
+                    y.ffn_up = mat(p + "ffn_up.weight");
+                    y.ffn_down = mat(p + "ffn_down.weight");
+                    need(y.ffn_up, H, FFD, "ffn_up");
+                    need(y.ffn_down, FFD, H, "ffn_down");
+                } else {
+                    y.hc_moe_read = vec(p + "hc_moe_read.weight");
+                    y.pre_exp_norm = vec(p + "ffn_pre_exp_norm.weight");
+                    y.routed_norm = vec(p + "ffn_routed_norm.weight");
+                    y.gate_inp = mat(p + "ffn_gate_inp.weight");
+                    y.latent_down = mat(p + "ffn_latent_down.weight");
+                    y.latent_up = mat(p + "ffn_latent_up.weight");
+                    y.up_shexp = mat(p + "ffn_up_shexp.weight");
+                    y.down_shexp = mat(p + "ffn_down_shexp.weight");
+                    need(y.gate_inp, H, NE, "ffn_gate_inp");
+                    need(y.latent_down, H, LAT, "ffn_latent_down");
+                    need(y.latent_up, LAT, H, "ffn_latent_up");
+                    need(y.up_shexp, H, FF, "ffn_up_shexp");
+                    need(y.down_shexp, FF, H, "ffn_down_shexp");
+                    y.up_exps = expmat(p + "ffn_up_exps.weight", FF, LAT);
+                    y.down_exps = expmat(p + "ffn_down_exps.weight", LAT, FF);
+                    size_t s = 0;
+                    const strata::TensorInfo* bt = find(p + "exp_probs_b.bias", s);
+                    if (bt->elements() != (uint64_t)NE || bt->type != 0)
+                        throw std::runtime_error("bad exp_probs_b");
+                    const uint8_t* bp = gm.shard(s).tensor_data(*bt);
+                    y.bias_host.resize(NE);
+                    std::memcpy(y.bias_host.data(), bp, (size_t)NE * 4);
+                }
+            }
+        }
+        m.out_norm = vec("output_norm.weight");
+        m.hc_head_read = vec("hc_head_read.weight");
+        m.head = mat("output.weight");
+        need(m.head, H, VOCAB, "output");
+        {
+            size_t s = 0;
+            const strata::TensorInfo* t = find("token_embd.weight", s);
+            if (t->type != 30) throw std::runtime_error("expected a BF16 token_embd");
+            m.embd = gm.shard(s).tensor_data(*t);
+            m.embd_row = K::iq_row_bytes(30, H);
+        }
+        size_t ntensors = 0;
+        for (size_t i = 0; i < gm.size(); ++i) ntensors += gm.shard(i).tensors().size();
+        if (ntensors != 1048) throw std::runtime_error("expected the 1048-tensor Nano layout");
+        return true;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ engine
+
+template <class T>
+T* dalloc_t(size_t n) {
+    T* p = nullptr;
+    CK(cudaMalloc(&p, n * sizeof(T)));
+    CK(cudaMemset(p, 0, n * sizeof(T)));
+    return p;
+}
+
+struct Sampling {
+    float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
+    int top_k = 0, last_n = 0;
+    unsigned long long seed = 0;
+};
+
+struct Engine {
+    const Model* m = nullptr;
+    int ctx = 8192;
+    cudaStream_t stream = nullptr;
+
+    // device scratch
+    float *d_streams = nullptr, *d_x = nullptr, *d_u = nullptr, *d_u2 = nullptr, *d_tmp = nullptr;
+    float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_mix = nullptr, *d_gate = nullptr, *d_gdp = nullptr;
+    float *d_alpha = nullptr, *d_beta = nullptr, *d_g = nullptr;
+    float *d_dsaq = nullptr, *d_dsak = nullptr, *d_dsav = nullptr, *d_dsaout = nullptr, *d_idx = nullptr;
+    float *d_iqb = nullptr, *d_iproj = nullptr, *d_router = nullptr;
+    float *d_latent = nullptr, *d_combine = nullptr, *d_y = nullptr, *d_logits = nullptr, *d_q8 = nullptr;
+    float* d_scores = nullptr;
+    int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
+
+    // host scratch
+    std::vector<float> h_streams, h_router, h_latent, h_combine, h_parts, h_scores, h_logits, h_route_w;
+    std::vector<int32_t> h_ids, h_counts, h_route_ids, h_hist;
+
+    struct GdpState {
+        float *conv = nullptr, *state = nullptr;
+    };
+    struct DsaState {
+        float *kc = nullptr, *vc = nullptr, *idxc = nullptr;
+    };
+    std::vector<GdpState> gdp;
+    std::vector<DsaState> dsa;
+
+    std::vector<int32_t> live;  // the tokens whose state the engine holds
+    int pos = 0;
+
+    void init(const Model& model, int ctx_, int threads) {
+        m = &model;
+        ctx = ctx_;
+        CK(cudaStreamCreate(&stream));
+        omp_set_num_threads(threads);
+        d_streams = dalloc_t<float>((size_t)TMAX * 3 * H);
+        d_x = dalloc_t<float>((size_t)TMAX * H);
+        d_u = dalloc_t<float>((size_t)TMAX * H);
+        d_u2 = dalloc_t<float>((size_t)TMAX * H);
+        d_tmp = dalloc_t<float>(H);
+        d_q = dalloc_t<float>((size_t)TMAX * H);
+        d_k = dalloc_t<float>((size_t)TMAX * 9216);
+        d_v = dalloc_t<float>((size_t)TMAX * 4608);
+        d_mix = dalloc_t<float>((size_t)TMAX * GDP_CH);
+        d_gate = dalloc_t<float>((size_t)TMAX * 1536);
+        d_gdp = dalloc_t<float>((size_t)TMAX * 1536);
+        d_alpha = dalloc_t<float>((size_t)TMAX * GDP_G);
+        d_beta = dalloc_t<float>((size_t)TMAX * 72);
+        d_g = dalloc_t<float>((size_t)TMAX * GDP_G);
+        d_dsaq = dalloc_t<float>((size_t)TMAX * 4096);
+        d_dsak = dalloc_t<float>((size_t)TMAX * DSA_HD);
+        d_dsav = dalloc_t<float>((size_t)TMAX * DSA_HD);
+        d_dsaout = dalloc_t<float>((size_t)TMAX * 4096);
+        d_idx = dalloc_t<float>((size_t)TMAX * IDX_D);
+        d_iqb = dalloc_t<float>(IDX_D * IDX_H);
+        d_iproj = dalloc_t<float>(IDX_H);
+        d_router = dalloc_t<float>((size_t)TMAX * NE);
+        d_latent = dalloc_t<float>((size_t)TMAX * LAT);
+        d_combine = dalloc_t<float>((size_t)TMAX * LAT);
+        d_y = dalloc_t<float>((size_t)TMAX * FFD);
+        d_logits = dalloc_t<float>(VOCAB);
+        d_q8 = dalloc_t<float>(kQ8Bytes / 4);
+        d_scores = dalloc_t<float>(ctx);
+        d_ids = dalloc_t<int32_t>((size_t)TMAX * IDX_TOPK);
+        d_counts = dalloc_t<int32_t>(TMAX);
+        d_samp_out = dalloc_t<int32_t>(1);
+        d_hist = dalloc_t<int32_t>(kHistMax);
+
+        h_streams.resize((size_t)TMAX * 3 * H);
+        h_router.resize((size_t)TMAX * NE);
+        h_latent.resize((size_t)TMAX * LAT);
+        h_combine.resize((size_t)TMAX * LAT);
+        h_parts.resize((size_t)TMAX * TOPK * LAT);
+        h_scores.resize(ctx);
+        h_logits.resize(VOCAB);
+        h_route_w.resize((size_t)TMAX * TOPK);
+        h_ids.resize((size_t)TMAX * IDX_TOPK);
+        h_counts.resize(TMAX);
+        h_route_ids.resize((size_t)TMAX * TOPK);
+        h_hist.resize(kHistMax);
+
+        gdp.resize(NL);
+        dsa.resize(NL);
+        for (int i = 0; i < NL; ++i) {
+            if (m->layers[i].attn == 0) {
+                gdp[i].conv = dalloc_t<float>(GDP_CH * 3);
+                gdp[i].state = dalloc_t<float>((size_t)GDP_G * 64 * GDP_D);
+            } else {
+                dsa[i].kc = dalloc_t<float>((size_t)ctx * DSA_HD);
+                dsa[i].vc = dalloc_t<float>((size_t)ctx * DSA_HD);
+                dsa[i].idxc = dalloc_t<float>((size_t)ctx * IDX_D);
+            }
+        }
+    }
+
+    void reset() {
+        for (int i = 0; i < NL; ++i) {
+            if (gdp[i].conv) {
+                CK(cudaMemsetAsync(gdp[i].conv, 0, GDP_CH * 3 * 4, stream));
+                CK(cudaMemsetAsync(gdp[i].state, 0, (size_t)GDP_G * 64 * GDP_D * 4, stream));
+            }
+        }
+        CK(cudaStreamSynchronize(stream));
+        pos = 0;
+        live.clear();
+    }
+
+    // y[c][r] = W[r] . x[c]
+    void mm(const Mat& w, const float* x, int ncols, float* y) {
+        if (w.type == 0) {
+            k_f32mm<<<w.n_out, 256, 0, stream>>>(reinterpret_cast<const float*>(w.d), x, y, w.n_in, w.n_out, ncols);
+        } else if (w.type == 30) {
+            K::bf16_gemv_fp32_mmvf_multi(x, w.n_in, reinterpret_cast<const uint16_t*>(w.d), y, w.n_out, w.n_in, w.n_out,
+                                         ncols, stream);
+        } else {
+            K::quantize_q8_1_rows(x, ncols, w.n_in, d_q8, stream);
+            K::iq_mmvq(w.type, w.d, d_q8, y, w.n_in, w.n_out, ncols, stream);
+        }
+    }
+
+    void hc_read(const float* r, const float* w, float* out, int T) {
+        k_hc_read<<<T, 256, 0, stream>>>(d_streams, r, w, out, H, m->eps_rms);
+    }
+
+    void hc_write(const float* mix, const float* w, const float* u, int T) {
+        k_hc_write<<<T, 256, 0, stream>>>(d_streams, mix, w, u, H);
+    }
+
+    void gdp_layer(const Layer& L, int li, int T) {
+        mm(L.wq, d_x, T, d_q);
+        mm(L.wk, d_x, T, d_k);
+        mm(L.wv, d_x, T, d_v);
+        mm(L.wg, d_x, T, d_gate);
+        mm(L.walpha, d_x, T, d_alpha);
+        mm(L.wbeta, d_x, T, d_beta);
+        k_gdp_gb<<<(T * 72 + 255) / 256, 256, 0, stream>>>(d_alpha, d_beta, L.ssm_dt, L.ssm_a, d_g, T, m->decay_min,
+                                                           m->has_dmin ? 1 : 0);
+        k_conv_silu<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, T);
+        k_gdp<<<dim3(GDP_G, T), 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm, gdp[li].state, d_gdp, T,
+                                                 m->eps_rms);
+        mm(L.wo, d_gdp, T, d_u);
+    }
+
+    void dsa_layer(const Layer& L, int li, int T, int pos0) {
+        mm(L.aq, d_x, T, d_dsaq);
+        mm(L.ak, d_x, T, d_dsak);
+        mm(L.av, d_x, T, d_dsav);
+        mm(L.iq_k, d_x, T, d_idx);
+        for (int t = 0; t < T; ++t)
+            k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
+                                        m->eps_ln);
+        k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, pos0);
+        for (int t = 0; t < T; ++t) {
+            const int pos = pos0 + t;
+            if (pos < IDX_TOPK) {
+                const int count = pos + 1;
+                for (int i = 0; i < count; ++i) h_ids[(size_t)t * IDX_TOPK + i] = i;
+                h_counts[t] = count;
+            } else {
+                k_ln<<<1, 256, 0, stream>>>(d_x + (size_t)t * H, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
+                mm(L.iq_b, d_tmp, 1, d_iqb);
+                mm(L.iproj, d_x + (size_t)t * H, 1, d_iproj);
+                const int S = pos + 1;
+                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S);
+                CK(cudaMemcpyAsync(h_scores.data(), d_scores, (size_t)S * 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaStreamSynchronize(stream));
+                std::vector<int32_t> cand((size_t)S);
+                std::iota(cand.begin(), cand.end(), 0);
+                std::nth_element(cand.begin(), cand.begin() + IDX_TOPK, cand.end(), [&](int32_t a, int32_t b) {
+                    return h_scores[(size_t)a] > h_scores[(size_t)b] ||
+                           (h_scores[(size_t)a] == h_scores[(size_t)b] && a < b);
+                });
+                cand.resize(IDX_TOPK);
+                std::memcpy(h_ids.data() + (size_t)t * IDX_TOPK, cand.data(), (size_t)IDX_TOPK * 4);
+                h_counts[t] = IDX_TOPK;
+            }
+            const int cnt = h_counts[t];
+            CK(cudaMemcpyAsync(d_ids + (size_t)t * IDX_TOPK, h_ids.data() + (size_t)t * IDX_TOPK, (size_t)cnt * 4,
+                               cudaMemcpyHostToDevice, stream));
+        }
+        CK(cudaMemcpyAsync(d_counts, h_counts.data(), (size_t)T * 4, cudaMemcpyHostToDevice, stream));
+        k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
+        mm(L.ao, d_dsaout, T, d_u);
+    }
+
+    void experts_cpu(const Layer& L, int T) {
+        const int tasks = T * TOPK;
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int task = 0; task < tasks; ++task) {
+            const int t = task / TOPK;
+            const int e = h_route_ids[(size_t)task];
+            const float w = h_route_w[(size_t)task];
+            static thread_local std::vector<uint32_t> aq, fq;
+            static thread_local std::vector<float> ff, dout;
+            aq.resize((size_t)(LAT / 256) * 73);
+            fq.resize((size_t)(FF / 256) * 73);
+            ff.resize(FF);
+            dout.resize(LAT);
+            KC::q8k_quant_avx2(h_latent.data() + (size_t)t * LAT, aq.data(), LAT);
+            const void* act = aq.data();
+            float* ffo = ff.data();
+            KC::iq256_rows(L.up_exps.type, L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.row_bytes, LAT, &act, 1,
+                           &ffo, 0, FF);
+            for (int j = 0; j < FF; ++j) {
+                const float v = ff[j] > 0.f ? ff[j] : 0.f;
+                const float c = 16.f * std::tanh(v * 0.0625f);
+                ff[j] = c * c;
+            }
+            KC::q8k_quant_avx2(ff.data(), fq.data(), FF);
+            const void* act2 = fq.data();
+            float* doutp = dout.data();
+            KC::iq256_rows(L.down_exps.type, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.row_bytes, FF,
+                           &act2, 1, &doutp, 0, LAT);
+            float* dst = h_parts.data() + (size_t)task * LAT;
+            for (int j = 0; j < LAT; ++j) dst[j] = w * dout[j];
+        }
+        std::fill(h_combine.begin(), h_combine.begin() + (size_t)T * LAT, 0.f);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < TOPK; ++k) {
+                const float* src = h_parts.data() + ((size_t)t * TOPK + k) * LAT;
+                float* dst = h_combine.data() + (size_t)t * LAT;
+                for (int j = 0; j < LAT; ++j) dst[j] += src[j];
+            }
+    }
+
+    void moe_layer(const Layer& L, int T) {
+        mm(L.gate_inp, d_x, T, d_router);
+        mm(L.latent_down, d_x, T, d_latent);
+        CK(cudaMemcpyAsync(h_router.data(), d_router, (size_t)T * NE * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaMemcpyAsync(h_latent.data(), d_latent, (size_t)T * LAT * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        // the shared expert on the GPU while the host computes the routed experts
+        mm(L.up_shexp, d_x, T, d_y);
+        k_relu2<<<(unsigned)(((int64_t)T * FF + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FF);
+        mm(L.down_shexp, d_y, T, d_u);
+        // routing on the host: sigmoid, + bias, top-10, weights / sum * scale
+        for (int t = 0; t < T; ++t) {
+            const float* rl = h_router.data() + (size_t)t * NE;
+            float prob[NE], score[NE];
+            int ids[NE];
+            for (int e = 0; e < NE; ++e) {
+                prob[e] = 1.f / (1.f + std::exp(-rl[e]));
+                score[e] = prob[e] + L.bias_host[(size_t)e];
+                ids[e] = e;
+            }
+            std::partial_sort(ids, ids + TOPK, ids + NE, [&](int a, int b) {
+                return score[a] > score[b] || (score[a] == score[b] && a < b);
+            });
+            float sum = 0.f;
+            for (int k = 0; k < TOPK; ++k) sum += prob[ids[k]];
+            sum = std::max(sum, 6.103515625e-5f);
+            for (int k = 0; k < TOPK; ++k) {
+                h_route_ids[(size_t)t * TOPK + k] = ids[k];
+                h_route_w[(size_t)t * TOPK + k] = prob[ids[k]] / sum * m->expert_scale;
+            }
+        }
+        experts_cpu(L, T);
+        CK(cudaMemcpyAsync(d_combine, h_combine.data(), (size_t)T * LAT * 4, cudaMemcpyHostToDevice, stream));
+        K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
+        mm(L.latent_up, d_combine, T, d_u2);
+        k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
+    }
+
+    void dense_ffn(const Layer& L, int T) {
+        mm(L.ffn_up, d_x, T, d_y);
+        k_relu2<<<(unsigned)(((int64_t)T * FFD + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FFD);
+        mm(L.ffn_down, d_y, T, d_u);
+    }
+
+    void forward(const int32_t* toks, int T, int pos0, bool want_head) {
+        for (int t = 0; t < T; ++t) {
+            const uint8_t* row = m->embd + (size_t)toks[t] * m->embd_row;
+            float* dst = h_streams.data() + (size_t)t * 3 * H;
+            for (int j = 0; j < H; ++j) {
+                const float v = bf16_to_f32((uint16_t)(row[2 * j] | (row[2 * j + 1] << 8)));
+                dst[j] = v;
+                dst[H + j] = v;
+                dst[2 * H + j] = v;
+            }
+        }
+        CK(cudaMemcpyAsync(d_streams, h_streams.data(), (size_t)T * 3 * H * 4, cudaMemcpyHostToDevice, stream));
+        for (int li = 0; li < NL; ++li) {
+            const Layer& L = m->layers[li];
+            hc_read(L.hc_attn_read, L.attn_norm, d_x, T);
+            if (L.attn == 0)
+                gdp_layer(L, li, T);
+            else
+                dsa_layer(L, li, T, pos0);
+            hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, T);
+            if (L.ffn != 0) {
+                hc_read(L.hc_ffn_read, L.ffn_norm, d_x, T);
+                if (L.ffn == 1)
+                    dense_ffn(L, T);
+                else
+                    moe_layer(L, T);
+                hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, T);
+            }
+        }
+        if (want_head) {
+            k_hc_read<<<1, 256, 0, stream>>>(d_streams + (size_t)(T - 1) * 3 * H, m->hc_head_read, m->out_norm, d_x, H,
+                                             m->eps_rms);
+            mm(m->head, d_x, 1, d_logits);
+        }
+    }
+
+    // Process `n` tokens (prompt or a single decode token); logits of the last token land in d_logits.
+    int64_t process(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
+        int64_t done = 0;
+        while (done < n) {
+            const int T = (int)std::min<int64_t>(TMAX, n - done);
+            const bool head = done + T == n;
+            forward(toks + done, T, pos, head);
+            pos += T;
+            done += T;
+            if (on_chunk && !on_chunk(done)) break;
+        }
+        return done;
+    }
+
+    int pick(const Sampling& smp, int step, const std::vector<int32_t>& hist) {
+        K::SamplerParams sp;
+        sp.temperature = smp.temperature;
+        sp.top_p = smp.top_p;
+        sp.min_p = smp.min_p;
+        sp.top_k = smp.top_k > 0 ? std::min(smp.top_k, 64) : 64;
+        sp.penalty_last_n = smp.last_n > 0 ? std::min(smp.last_n, kHistMax) : 0;
+        sp.penalty_repeat = smp.repeat;
+        sp.penalty_freq = smp.freq;
+        sp.penalty_present = smp.present;
+        sp.seed = smp.seed;
+        sp.counter = (uint64_t)step;
+        sp.greedy = smp.temperature <= 0.f;
+        const int hlen = sp.penalty_last_n;
+        if (hlen > 0) {
+            const int avail = (int)hist.size();
+            const int take = std::min(hlen, avail);
+            for (int i = 0; i < hlen - take; ++i) h_hist[(size_t)i] = -1;
+            for (int i = 0; i < take; ++i) h_hist[(size_t)(hlen - take + i)] = hist[(size_t)(avail - take + i)];
+            CK(cudaMemcpyAsync(d_hist, h_hist.data(), (size_t)hlen * 4, cudaMemcpyHostToDevice, stream));
+        }
+        K::sample_tokens(d_logits, 1, VOCAB, hlen > 0 ? d_hist : nullptr, hlen, sp, d_samp_out, stream);
+        int32_t tok = 0;
+        CK(cudaMemcpyAsync(&tok, d_samp_out, 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        return (int)tok;
+    }
+
+    // The held prefix a new prompt can reuse: it must extend what the state holds, and leave at least one token
+    // to process (the logits of the last prompt token come from that token's own step).
+    size_t match_prefix(const std::vector<int32_t>& ids) const {
+        const size_t n = std::min(live.size(), ids.size());
+        size_t i = 0;
+        while (i < n && live[i] == ids[i]) ++i;
+        size_t r = std::min(i, (size_t)pos);
+        if (r >= ids.size()) r = 0;
+        return r;
+    }
+
+    void copy_logits_host() {
+        CK(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+    }
+};
+
+std::vector<int> topk(const std::vector<float>& v, int n) {
+    std::vector<int> idx(v.size());
+    std::iota(idx.begin(), idx.end(), 0);
+    std::partial_sort(idx.begin(), idx.begin() + n, idx.end(),
+                      [&](int a, int b) { return v[(size_t)a] == v[(size_t)b] ? a < b : v[(size_t)a] > v[(size_t)b]; });
+    idx.resize((size_t)n);
+    return idx;
+}
+
+// ------------------------------------------------------------------------------------------------ serve
+
+struct Serve {
+    Engine& E;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::string> lines;
+    bool eof = false;
+    std::atomic<bool> stop{false};
+
+    static void out(const std::string& s) {
+        std::printf("%s\n", s.c_str());
+        std::fflush(stdout);
+    }
+    static void err(const std::string& s) { out("ERR " + s); }
+
+    void request(const std::string& line) {
+        const bool geni = line.rfind("GENI ", 0) == 0;
+        if (!geni && line.rfind("GEN ", 0) != 0) {
+            err("expected: GEN <max_new> [key=value ...] <id,id,...>");
+            return;
+        }
+        char* p = const_cast<char*>(line.c_str()) + (geni ? 5 : 4);
+        const long long max_new = std::strtoll(p, &p, 10);
+        Sampling smp;
+        for (;;) {
+            while (*p == ' ') ++p;
+            char* st0 = p;
+            while (*p && *p != ' ') ++p;
+            const std::string tk(st0, (size_t)(p - st0));
+            const size_t eq = tk.find('=');
+            if (tk.empty() || eq == std::string::npos) {
+                p = st0;
+                break;
+            }
+            const std::string key = tk.substr(0, eq);
+            const char* v = tk.c_str() + eq + 1;
+            if (key == "temperature") smp.temperature = std::strtof(v, nullptr);
+            else if (key == "top_p") smp.top_p = std::strtof(v, nullptr);
+            else if (key == "top_k") smp.top_k = std::atoi(v);
+            else if (key == "min_p") smp.min_p = std::strtof(v, nullptr);
+            else if (key == "penalty_last_n") smp.last_n = std::atoi(v);
+            else if (key == "penalty_repeat") smp.repeat = std::strtof(v, nullptr);
+            else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
+            else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
+            else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+        }
+        if (geni) {
+            err("vision (GENI) is not supported yet");
+            return;
+        }
+        const std::vector<int32_t> ids = parse_ids(p);
+        if (max_new < 1 || ids.empty()) {
+            err("bad request: max_new or the ids");
+            return;
+        }
+        if ((int64_t)ids.size() + max_new > E.ctx) {
+            err("prompt + max_new exceeds the context");
+            return;
+        }
+        for (int32_t t : ids)
+            if (t < 0 || t >= VOCAB) {
+                err("a token id is outside the vocabulary");
+                return;
+            }
+        stop.store(false);
+        const auto t0 = Clock::now();
+        const size_t reuse = E.match_prefix(ids);
+        if (reuse == 0) E.reset();
+        const int64_t fresh = (int64_t)ids.size() - (int64_t)reuse;
+        E.live.resize(reuse);
+        E.live.insert(E.live.end(), ids.begin() + (long)reuse, ids.end());
+        bool cancelled = false;
+        E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
+            const double ms = ms_since(t0);
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)done, (long long)fresh, ms,
+                          (double)done / std::max(1e-9, ms / 1000.0));
+            out(buf);
+            if (stop.load() && done < fresh) {
+                cancelled = true;
+                return false;
+            }
+            return true;
+        });
+        const double prompt_ms = ms_since(t0);
+        int generated = 0;
+        std::string finish = cancelled ? "cancel" : "length";
+        std::vector<int32_t> reply;
+        const auto d0 = Clock::now();
+        while (!cancelled) {
+            if (stop.load()) {
+                finish = "cancel";
+                break;
+            }
+            const int tok = E.pick(smp, generated, reply);
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "T %d", tok);
+            out(buf);
+            ++generated;
+            if (tok == EOS) {
+                finish = "stop";
+                break;
+            }
+            reply.push_back(tok);
+            if (generated >= max_new) break;
+            if (stop.load()) {
+                finish = "cancel";
+                break;
+            }
+            E.process(&tok, 1, nullptr);
+        }
+        const double decode_ms = ms_since(d0);
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu", generated, ids.size(), prompt_ms, decode_ms,
+                      finish.c_str(), reuse);
+        out(buf);
+    }
+
+    void run() {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "INFO context=%d", E.ctx);
+        out(buf);
+        std::snprintf(buf, sizeof buf, "READY %d stop", E.ctx);
+        out(buf);
+        std::thread reader([&] {
+            std::string l;
+            while (std::getline(std::cin, l)) {
+                if (l == "STOP") {
+                    stop.store(true);
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> g(mu);
+                    lines.push_back(l);
+                }
+                cv.notify_one();
+            }
+            {
+                std::lock_guard<std::mutex> g(mu);
+                eof = true;
+            }
+            cv.notify_one();
+        });
+        for (;;) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return !lines.empty() || eof; });
+                if (lines.empty()) break;
+                line = std::move(lines.front());
+                lines.pop_front();
+            }
+            if (line == "QUIT") break;
+            request(line);
+        }
+        if (reader.joinable()) reader.detach();
+    }
+};
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------ entry
+
+int strata::nemochonk::run(int argc, char** argv) {
+    try {
+        std::string model_path;
+        int ctx = 8192, chunk = 512, threads = std::min(8, omp_get_max_threads());
+        bool serve_mode = false, check = false;
+        std::vector<int32_t> ids;
+        int predict = 32, bench_tg = 0, bench_pp = 0;
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            auto val = [&]() -> std::string {
+                if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+                return argv[++i];
+            };
+            if (a == "--native" || a == "--model") model_path = val();
+            else if (a == "--serve") serve_mode = true;
+            else if (a == "--max-context") ctx = std::stoi(val());
+            else if (a == "--prefill" || a == "--chunk") {
+                const std::string v = val();
+                chunk = v == "auto" ? 512 : std::stoi(v);
+            } else if (a == "--pool-workers" || a == "-t" || a == "--threads") threads = std::stoi(val());
+            else if (a == "--tokens") ids = parse_ids(val().c_str());
+            else if (a == "--predict") predict = std::stoi(val());
+            else if (a == "--check") check = true;
+            else if (a == "--bench-tg") bench_tg = std::stoi(val());
+            else if (a == "--bench-pp") bench_pp = std::stoi(val());
+            else if (a == "--kv") {
+                const std::string v = val();
+                if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported yet (f32 only)");
+            } else if (a == "--mtp") {
+                const std::string v = val();
+                if (v != "0") throw std::runtime_error("--mtp is not implemented yet");
+            } else {
+                throw std::runtime_error("unknown flag: " + a);
+            }
+        }
+        if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
+        if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
+        if (chunk < 1) chunk = 512;
+        (void)chunk;
+
+        Model model;
+        std::string err;
+        if (!load_model(model_path, model, err)) {
+            std::fprintf(stderr, "nemochonk: %s\n", err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "nemochonk: dense %.2f GiB on the GPU, %d layers (%d GDP, %d DSA), experts on the CPU\n",
+                     (double)model.dense_bytes / (1 << 30), NL,
+                     (int)std::count_if(model.layers.begin(), model.layers.end(),
+                                        [](const Layer& l) { return l.attn == 0; }),
+                     (int)std::count_if(model.layers.begin(), model.layers.end(),
+                                        [](const Layer& l) { return l.attn == 1; }));
+        Engine E;
+        E.init(model, ctx, threads);
+        std::fprintf(stderr, "nemochonk: KV %.0f MiB (context %d), threads %d\n",
+                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * 4 / (1 << 20), ctx, threads);
+        if (check) {
+            E.reset();
+            return 0;
+        }
+        if (serve_mode) {
+            E.reset();
+            Serve sv{E};
+            sv.run();
+            return 0;
+        }
+        if (bench_pp > 0) {
+            E.reset();
+            std::vector<int32_t> toks((size_t)bench_pp, 1);
+            const auto t0 = Clock::now();
+            E.process(toks.data(), (int64_t)toks.size(), nullptr);
+            CK(cudaStreamSynchronize(E.stream));
+            const double ms = ms_since(t0);
+            std::fprintf(stderr, "bench-pp: %d tokens in %.1f ms = %.1f tok/s\n", bench_pp, ms,
+                         bench_pp / std::max(1e-9, ms / 1000.0));
+            return 0;
+        }
+        if (bench_tg > 0) {
+            E.reset();
+            int32_t one = 1;
+            E.process(&one, 1, nullptr);
+            const auto t0 = Clock::now();
+            for (int i = 0; i < bench_tg; ++i) E.process(&one, 1, nullptr);
+            CK(cudaStreamSynchronize(E.stream));
+            const double ms = ms_since(t0);
+            std::fprintf(stderr, "bench-tg: %d tokens in %.1f ms = %.2f tok/s\n", bench_tg, ms,
+                         bench_tg / std::max(1e-9, ms / 1000.0));
+            return 0;
+        }
+        if (ids.empty()) throw std::runtime_error("provide --tokens ID,ID,... (or --serve, --check, --bench-tg/pp)");
+        if ((int64_t)ids.size() + predict - 1 > E.ctx) throw std::runtime_error("prompt + predict exceeds the context");
+        for (int32_t t : ids)
+            if (t < 0 || t >= VOCAB) throw std::runtime_error("a token id is outside the vocabulary");
+        E.reset();
+        E.process(ids.data(), (int64_t)ids.size(), nullptr);
+        for (int i = 0; i < predict; ++i) {
+            E.copy_logits_host();
+            const std::vector<int> top = topk(E.h_logits, 5);
+            std::printf("token %d top5", top[0]);
+            for (int t : top) std::printf(" %d=%g", t, E.h_logits[(size_t)t]);
+            std::printf("\n");
+            std::fflush(stdout);
+            if (top[0] == EOS || i + 1 == predict) break;
+            const int32_t tok = top[0];
+            E.live.push_back(tok);
+            E.process(&tok, 1, nullptr);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "nemochonk: %s\n", e.what());
+        return 2;
+    }
+}
