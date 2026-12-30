@@ -1407,6 +1407,42 @@ __global__ void __launch_bounds__(128) grouped_mmvq_kernel(const uint8_t* const*
     if (lane == 0) y[(size_t)(dst_row ? dst_row[e] : e) * n_out + row] = s[0];
 }
 
+// The same grouped launch when the reduction dimension is short (nb * ipb <= 32 calls, e.g. the up projection of
+// LAT 768 = 24 calls): a warp per row left 8 of 32 lanes idle and gave each lane one call, so the row's loads had
+// no overlap.  Here 8 lanes take a row (4 rows per warp, 16 rows per 128-thread block): every lane works and
+// issues ncalls / 8 calls, summed over the 8-lane sub-warp (xor 4, 2, 1).  Block (x, y) = rows 16*blockIdx.x..+15
+// of expert y.  Different summation tree than row_dot_multi (the values agree to rounding).
+template<int TY>
+__global__ void __launch_bounds__(128) grouped_mmvq_sub8_kernel(const uint8_t* const* __restrict__ w_ptrs,
+                                                                size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                                float* __restrict__ y,
+                                                                const int32_t* __restrict__ dst_row, int n_in,
+                                                                int n_out, int x_row_blocks) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    const int e = blockIdx.y;
+    const uint8_t* wp = w_ptrs[e];
+    if (wp == nullptr) return;   // a fixed-width launch with a per-expert mask (the expert runs on the CPU)
+    const int lane = threadIdx.x & 31;
+    const int sub = lane >> 3, t = lane & 7, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 16 + warp * 4 + sub;
+    const bool ok = row < n_out;
+    const int row_c = ok ? row : n_out - 1;
+    const int nb = n_in / F::qk;
+    const int ncalls = nb * F::ipb;
+    const uint8_t* wr = wp + (size_t)row_c * row_bytes;
+    const block_q8_1* xe = x + (size_t)e * x_row_blocks;
+    float s = 0.0f;
+    for (int k = t; k < ncalls; k += 8) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = S::template load<false>(wr, kbx, iqs, nullptr);
+        s += S::apply(w, xe + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o, 8);
+    if (t == 0 && ok) y[(size_t)(dst_row ? dst_row[e] : e) * n_out + row] = s;
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -3613,11 +3649,16 @@ void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, 
     const auto* W = (const uint8_t* const*) w_ptrs;
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts), block(32, 4);
+    const dim3 grid8((unsigned) ((n_out + 15) / 16), (unsigned) n_experts);
     switch (t) {
 #define STRATA_MMVQ_G(T) \
     case T: \
         if constexpr (kSplit<T>) { \
-            grouped_mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); \
+            const int ncalls = (n_in / Fmt<T>::qk) * Fmt<T>::ipb; \
+            if (ncalls <= 32) \
+                grouped_mmvq_sub8_kernel<T><<<grid8, 128, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); \
+            else \
+                grouped_mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); \
             break; \
         } \
         std::fprintf(stderr, "iq_grouped: type %d is not supported\n", t); \
