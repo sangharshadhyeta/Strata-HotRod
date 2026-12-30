@@ -1395,9 +1395,11 @@ __global__ void __launch_bounds__(128) grouped_mmvq_kernel(const uint8_t* const*
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
     const int e = blockIdx.y;
+    const uint8_t* wp = w_ptrs[e];
+    if (wp == nullptr) return;   // a fixed-width launch with a per-expert mask (the expert runs on the CPU)
     const int lane = threadIdx.x;
     const int nb = n_in / Fmt<TY>::qk;
-    const uint8_t* wr = w_ptrs[e] + (size_t)row * row_bytes;
+    const uint8_t* wr = wp + (size_t)row * row_bytes;
     const block_q8_1* xe = x + (size_t)e * x_row_blocks;
     int off[1] = {0};
     float s[1];
