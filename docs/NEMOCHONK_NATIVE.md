@@ -112,6 +112,20 @@ orders); the greedy tokens should agree.  Report any divergent first token.
 
 ## Server / web UI
 
+The one-command path (extracts the tokenizer and the model's own chat template from the GGUF, renders a sample
+conversation through the server's Jinja renderer to catch an unrenderable template before the model loads, writes
+`strata-nemochonk.json`):
+
+```bash
+python3 tools/nemo_serve.py --gguf "$MODEL" --show-template   # extract + print the chat template and a sample render
+python3 tools/nemo_serve.py --gguf "$MODEL" --smoke           # start the server, run two chat completions, stop it
+python3 tools/nemo_serve.py --gguf "$MODEL" --run             # start the server (web chat + OpenAI API)
+```
+
+Then open `http://127.0.0.1:8080/` for the web chat, or point any OpenAI-compatible client / agent at
+`http://127.0.0.1:8080/v1` with model `nemochonk-nano-95b-a7b-iq3_s` (no API key unless `--api-key` /
+`"api_key"` is set).  The server's config keys and the manual steps are below.
+
 1. Extract the tokenizer (the GGUF carries Tekken: `tokenizer.ggml.pre` = `tekken-num3`, plus the chat template):
 
    ```bash
@@ -135,8 +149,8 @@ orders); the greedy tokens should agree.  Report any divergent first token.
    }
    ```
 
-3. Start the server with that config (`python3 serve/server.py --config strata-nemochonk.json ...`; the usual
-   `setup.py` flow does not know this family yet).
+3. Start the server with that config (`python3 -m serve.server --engine strata --config strata-nemochonk.json
+   --port 8080`; the usual `setup.py` flow does not know this family yet).
 
 ## Not done yet
 
