@@ -1065,8 +1065,9 @@ struct Engine {
     };
     struct AdmitDone {
         int li, e, s;
-        cudaEvent_t ev;
+        cudaEvent_t ev;   // owned by drain_admissions (the worker's staging ring uses its own event)
     };
+    std::vector<cudaEvent_t> ev_retire;   // drained events, destroyed on the next drain (their copies are done)
     static constexpr int kTabRing = 8192;   // pinned (up, dn) pairs for the residency-table installs
     std::deque<AdmitReq> admit_q;
     bool admit_stop = false, admit_busy = false;
@@ -1427,10 +1428,13 @@ struct Engine {
             uint8_t* dst = sl.base + (size_t)r.s * sl.stride;
             CK(cudaMemcpyAsync(dst + sl.up_off, st, ub, cudaMemcpyHostToDevice, copy_stream));
             CK(cudaMemcpyAsync(dst + sl.dn_off, st + ub_a, db, cudaMemcpyHostToDevice, copy_stream));
+            // two events on the same copy_stream: the worker's own (to know when staging slot b is free) and
+            // the one handed to drain_admissions (which orders the compute stream and owns its lifetime)
             cudaEvent_t ev = nullptr;
             CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             CK(cudaEventRecord(ev, copy_stream));
-            stage_ev[b] = ev;
+            CK(cudaEventCreateWithFlags(&stage_ev[b], cudaEventDisableTiming));
+            CK(cudaEventRecord(stage_ev[b], copy_stream));
             stat_admit_ms += ms_since(c0);
             stat_admits += 1;
             {
@@ -1449,6 +1453,8 @@ struct Engine {
     // hundreds of admissions (the first prompt) never waits for the worker; the experts whose copies are still in
     // flight run on the CPU (slot_for returns -1 until the slot is ready).
     void drain_admissions() {
+        for (cudaEvent_t e : ev_retire) CK(cudaEventDestroy(e));
+        ev_retire.clear();
         std::vector<AdmitDone> done;
         {
             std::lock_guard<std::mutex> lk(admit_mu);
@@ -1464,7 +1470,7 @@ struct Engine {
             CK(cudaMemcpyAsync(d_up_tab[a.li] + a.e, &p_tab[2 * t + 0], sizeof(void*), cudaMemcpyHostToDevice, stream));
             CK(cudaMemcpyAsync(d_dn_tab[a.li] + a.e, &p_tab[2 * t + 1], sizeof(void*), cudaMemcpyHostToDevice, stream));
             slots[a.li].ready[(size_t)a.s] = 1;
-            CK(cudaEventDestroy(a.ev));
+            ev_retire.push_back(a.ev);
         }
     }
 
