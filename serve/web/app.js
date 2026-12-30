@@ -121,6 +121,7 @@ function renderEmptyChat() {
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    applyThinkingLevels(health.efforts);
     document.dispatchEvent(new Event("strata:health"));
     renderEmptyChat();
     $("tab-btn-images").hidden = !health.image_generation;
@@ -2745,7 +2746,7 @@ function outputs() {
   $("o-topk").textContent = $("s-topk").value;
   const sel = segValue("s-thinking");
   $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
-    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)")}[sel] : "";
+    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"), max: "maximum"}[sel] : "";
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
     queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
@@ -2755,17 +2756,43 @@ function outputs() {
 // Thinking applies on the click, the way the modern effort pill does: closing the drawer without Apply used to
 // drop the choice silently (the pill and the next request kept the old level), so the slider was the only
 // control that worked.  The warm prompt carries the level, so a change re-reads the draft.
-for (const b of $("s-thinking").children) b.onclick = () => {
-  for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
-  if (settings.thinking !== b.dataset.v) {
-    settings.thinking = b.dataset.v;
+function wireThinking() {
+  for (const b of $("s-thinking").children) b.onclick = () => {
+    for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
+    if (settings.thinking !== b.dataset.v) {
+      settings.thinking = b.dataset.v;
+      store.set("sampling", settings);
+      cancelWarm();
+      warmKey = null;
+      if ($("input").value.trim()) scheduleWarm(300);
+    }
+    outputs();
+  };
+}
+// The levels the model's chat template takes (GET /health "efforts": none, low, medium, high or max): rebuild
+// the buttons when the server names another set (NemoChonk: off/low/high/max; Qwen: off/low/medium/high).
+function applyThinkingLevels(levels) {
+  if (!Array.isArray(levels) || !levels.length) return;
+  const box = $("s-thinking");
+  if (!box || box.dataset.levels === levels.join(",")) return;
+  box.dataset.levels = levels.join(",");
+  const label = {none: tr("drawer.off", "Off"), low: tr("drawer.low", "Low"), medium: tr("drawer.medium", "Medium"),
+                 high: tr("drawer.high", "High"), max: "Max"};
+  box.replaceChildren(...levels.map((v) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.setAttribute("role", "radio"); b.dataset.v = v;
+    b.textContent = label[v] || (v.charAt(0).toUpperCase() + v.slice(1));
+    return b;
+  }));
+  if (!levels.includes(settings.thinking)) {
+    settings.thinking = levels.includes("high") ? "high" : levels[levels.length - 1];
     store.set("sampling", settings);
-    cancelWarm();
-    warmKey = null;
-    if ($("input").value.trim()) scheduleWarm(300);
   }
+  wireThinking();
+  for (const b of box.children) b.setAttribute("aria-checked", String(b.dataset.v === settings.thinking));
   outputs();
-};
+}
+wireThinking();
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
 for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit", "s-autoname"]) {

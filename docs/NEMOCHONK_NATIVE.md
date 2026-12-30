@@ -49,13 +49,15 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
   `forward` orders every completed copy before the compute stream (non-blocking: a prompt chunk that queues
   hundreds of admissions never waits for the worker; experts whose copy is still in flight run on the CPU).
-* **CUDA graphs for decode** (T == 1, position < 2048; `--no-graph` turns them off): per layer a `pre` graph
-  (attention, hyper-connection writes, router and latent; the whole FFN for a dense / no-FFN layer), and a
-  `tail` graph (combine .. hc_write).  **Routing runs on the device** (`k_route_topk`, inside the pre graph):
-  sigmoid + bias + top-10, the weights, and the grouped-expert pointers from the layer's residency table; the
-  ids go to pinned memory with a flag, so the host only spins for them, runs the CPU misses (while the GPU
-  runs the shared expert and the grouped experts) and queues the tail.  No stream sync between the router and
-  the experts.
+* **CUDA graphs for decode** (T == 1; `--no-graph` turns them off): per MoE layer segment one graph
+  (the previous MoE layer's tail, the non-MoE layers between, the next MoE layer up to the shared + grouped
+  experts).  **Routing runs on the device** (`k_route_topk`): sigmoid + bias + top-10, the weights, and the
+  grouped-expert pointers from the layer's residency table; the ids go to pinned memory with a flag, so the host
+  only spins for them, runs the CPU misses (while the GPU runs the shared expert and the grouped experts) and
+  queues the next segment.  No stream sync between the router and the experts.  Past IDX_TOPK (2048) the DSA
+  layers select their cells with the indexer on the device too (`k_idx_scores_dev` + `k_idx_topk`: a radix select
+  on the score keys with ties by lower index), so a second graph set (`g_seg_long`, captured on first use) covers
+  long-context decode; the prompt path uses the same device selection (`k_idx_topk`, `k_dsa_ids_ident`).
 * **Merged attention projections**: the four input projections of a layer (q, k, v, gate / aq, ak, av, iq_k)
   share `n_in = H`, so when their quant types match they run in one launch over the concatenated rows
   (`iq_mmvq_shared_x`, bitwise the same row dots as the per-matrix calls).
@@ -112,52 +114,44 @@ orders); the greedy tokens should agree.  Report any divergent first token.
 
 ## Server / web UI
 
-The one-command path (extracts the tokenizer and the model's own chat template from the GGUF, renders a sample
-conversation through the server's Jinja renderer to catch an unrenderable template before the model loads, writes
-`strata-nemochonk.json`):
+NemoChonk is a family with its own engine path in `setup.py` (`OWN_PATH_FAMILIES`, like Qwen3.6-35B-A3B): setup asks
+for the size and the context, downloads the GGUF from the pinned Hugging Face revision (size and SHA-256 checked),
+extracts the tokenizer and the model's own chat template from the GGUF (`tools/strata_tokenizer.py`), writes
+`strata-nemochonk-<size>.json` and a start script.
 
 ```bash
-python3 tools/nemo_serve.py --gguf "$MODEL" --show-template   # extract + print the chat template and a sample render
-python3 tools/nemo_serve.py --gguf "$MODEL" --smoke           # start the server, run two chat completions, stop it
-python3 tools/nemo_serve.py --gguf "$MODEL" --run             # start the server (web chat + OpenAI API)
+python3 setup.py --family nemochonk --model IQ3_S --context 8192 --yes
+python3 setup.py --family nemochonk --model IQ3_S --context 8192 --host 0.0.0.0 --yes   # reachable from other devices
+./setup.sh            # or the start script setup wrote; START-HERE.bat on Windows
 ```
 
-Then open `http://127.0.0.1:8080/` for the web chat, or point any OpenAI-compatible client / agent at
-`http://127.0.0.1:8080/v1` with model `nemochonk-nano-95b-a7b-iq3_s` (no API key unless `--api-key` /
-`"api_key"` is set).  The server's config keys and the manual steps are below.
+Then open `http://127.0.0.1:8080/` (or `http://<this PC's IP>:8080/` with `--host 0.0.0.0`) for the web chat, or
+point any OpenAI-compatible client / agent at `http://127.0.0.1:8080/v1` with model
+`nemochonk-nano-95b-a7b-iq3_s` (no API key unless `--api-key` / `"api_key"` is set).  The Anthropic API is at
+`/v1/messages`.
 
-1. Extract the tokenizer (the GGUF carries Tekken: `tokenizer.ggml.pre` = `tekken-num3`, plus the chat template):
+The thinking level is the model's own `reasoning_effort` (low, high or max; the template's default is high).  The
+web page's Thinking buttons and the API's `reasoning_effort` use the levels the model's chat template takes; the
+server reports them in `GET /health` (`efforts`) and maps a level the template does not take to the closest one it
+does.  The model's chat template is the one embedded in the GGUF (Tekken v15: `[INST]`, `[MODEL_SETTINGS]`,
+`[THINK]`, `[TOOL_CALLS]`), rendered by the server's Jinja renderer.
 
-   ```bash
-   python3 tools/strata_tokenizer.py --gguf "$MODEL" --out "$HOME/Strata-data/nemo" --check
-   ls "$HOME/Strata-data/nemo/tokenizer"   # vocab.json merges.txt token_type.json tokenizer.json chat_template.jinja
-   ```
+The config keys (written by setup; `strata-nemochonk-<size>.json`): `exe`, `args` (`--native MODEL --max-context N
+--prefill auto --pool-workers N`), `cwd`, `tokenizer`, `model_name`, `arch` (`"nemochonk"`), `log`, `port`.
 
-2. Write `strata-nemochonk.json` in the repository root:
+For a model file you already have, the same steps by hand:
 
-   ```json
-   {
-     "exe": "build-hotrod-nano/strata",
-     "args": ["--native", "/home/lombalo/nemo/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
-              "--max-context", "8192", "--prefill", "auto"],
-     "cwd": "/home/lombalo/Strata-HotRod",
-     "tokenizer": "/home/lombalo/Strata-data/nemo/tokenizer",
-     "model_name": "nemochonk-nano-95b-a7b-iq3_s",
-     "arch": "nemochonk",
-     "log": "/home/lombalo/Strata-HotRod/strata-nemochonk.log",
-     "port": 8080
-   }
-   ```
-
-3. Start the server with that config (`python3 -m serve.server --engine strata --config strata-nemochonk.json
-   --port 8080`; the usual `setup.py` flow does not know this family yet).
+```bash
+python3 tools/strata_tokenizer.py --gguf "$MODEL" --out "$HOME/Strata-data/nemo" --check
+# then a config like the one setup writes (exe, args with --native MODEL, tokenizer, model_name, arch "nemochonk")
+python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --port 8080 --host 0.0.0.0
+```
 
 ## Not done yet
 
-* No slot eviction yet (the slots are static once filled) and no look-ahead; prompt chunks run all experts on
-  the CPU pool (no GPU experts, no tensor-core MMQ path).
+* No slot eviction yet (the slots are static once filled) and no look-ahead; the prompt chunk's dense and expert
+  kernels at 8 columns are activation-traffic bound (~2-3x slower per byte than the single-column decode kernels).
 * No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
   (`GENI` refused), f32 KV only (`--kv f32`), no quantized KV.
 * Prompt chunk is fixed at 8 tokens (no tensor-core MMQ prompt path yet).
-* `setup.py` does not offer the family; the config is written by hand as above.
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).

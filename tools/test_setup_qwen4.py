@@ -25,7 +25,7 @@ BUILDS = [("RCO-IQ2_S", 13.39, 2.75), ("RCO-Q2_K_XL", 14.46, 3.00), ("RCO-IQ3_XX
 class Menu(unittest.TestCase):
     def test_the_family_is_listed_after_nvfp4_and_before_qwen36(self):
         fams = setup.menu_families(False) + list(setup.OWN_PATH_FAMILIES)
-        self.assertEqual(fams[-3:], ["nvfp4", "qwen4", "qwen36"])
+        self.assertEqual(fams[-4:], ["nvfp4", "qwen4", "qwen36", "nemochonk"])
 
     def test_the_family_names_its_model_and_says_why_it_is_not_installable(self):
         self.assertEqual(FAM["title"], "Qwen4-35B-A3B")

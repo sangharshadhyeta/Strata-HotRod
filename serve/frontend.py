@@ -84,7 +84,10 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
         level = kwargs.get("reasoning_effort")
-        if level is not None and self.efforts and level not in self.efforts:
+        if kwargs.get("enable_thinking") is False and not level and "none" in self.efforts:
+            # a template whose only way to turn thinking off is reasoning_effort="none" (Mistral's v15 style)
+            kwargs["reasoning_effort"] = "none"
+        elif level is not None and self.efforts and level not in self.efforts:
             # The template does not take this level (a model card may ship xhigh/high/low/off with no medium):
             # render with the closest level it does take, rather than failing the request.
             kwargs["reasoning_effort"] = self._nearest_effort(level)
@@ -95,7 +98,7 @@ class ChatTemplate:
         """The reasoning-effort levels this template renders without raising, probed at load like the caps."""
         user = {"role": "user", "content": "strata_effort_probe"}
         accepted = set()
-        for level in EFFORT_ORDER:
+        for level in (*EFFORT_ORDER, "none"):
             try:
                 self.template.render(messages=[user], tools=None, add_generation_prompt=True, reasoning_effort=level)
             except Exception:                # noqa: BLE001 - a hint only: a template may reject any level
@@ -105,10 +108,26 @@ class ChatTemplate:
 
     def _nearest_effort(self, level: str) -> str:
         """The accepted level closest to the requested one; a tie goes to the higher (medium wants more thinking
-        than low, so on a template without medium it becomes high)."""
+        than low, so on a template without medium it becomes high).  "none" is not a thinking level to fall back to."""
         want = EFFORT_ORDER.index(level) if level in EFFORT_ORDER else len(EFFORT_ORDER) - 1
-        ranked = sorted(self.efforts, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
-        return ranked[0] if ranked else level
+        levels = [e for e in self.efforts if e in EFFORT_ORDER] or sorted(self.efforts)
+        if not levels:
+            return level
+        ranked = sorted(levels, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
+        return ranked[0]
+
+    def client_levels(self) -> list[str]:
+        """The thinking levels a client (the web page) offers for this template: "none" (off) plus each accepted
+        effort under its client name (xhigh shows as high, max as max), in ascending order."""
+        names = ["none"]
+        for lv in ("low", "medium", "high", "xhigh", "max"):
+            if lv in self.efforts:
+                c = "high" if lv == "xhigh" else lv
+                if c not in names:
+                    names.append(c)
+        if len(names) == 1:                # a template without reasoning_effort: the fixed four as before
+            return ["none", "low", "medium", "high"]
+        return names
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -177,11 +196,11 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "maximum": "max"}
 # The levels in ascending order of thinking.  Templates disagree on which they take (Strata's own take
-# xhigh/medium/low; some model cards ship xhigh/high/low/off with no medium), so ChatTemplate probes the
-# template at load and a level it does not take falls back to the closest one it does (_nearest_effort).
-EFFORT_ORDER = ("off", "low", "medium", "high", "xhigh")
+# xhigh/medium/low with high as xhigh; NemoChonk's take low/high/max), so ChatTemplate probes the template at
+# load and a level it does not take falls back to the closest one it does (_nearest_effort).
+EFFORT_ORDER = ("off", "low", "medium", "high", "xhigh", "max")
 
 
 def effort_kwargs(value) -> dict:

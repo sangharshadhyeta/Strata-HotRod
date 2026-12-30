@@ -723,6 +723,132 @@ __global__ void k_dsa_attn(const float* q, const float* kc, const float* vc, con
     o[tid] = s;
 }
 
+// Identity ids (0..count-1) and the count for one prompt token t (pos = pos0 + t, count = min(pos + 1, IDX_TOPK)):
+// the cached positions are all selected while the context is shorter than IDX_TOPK.  One block of 256 threads.
+__global__ void k_dsa_ids_ident(const int32_t* pos0_dev, int t, int32_t* ids, int32_t* count_out) {
+    const int pos = *pos0_dev + t;
+    const int count = pos + 1 < IDX_TOPK ? pos + 1 : IDX_TOPK;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) ids[i] = i;
+    if (threadIdx.x == 0) count_out[0] = count;
+}
+
+// The same order the host's nth_element comparison defines: larger score first, ties lower index first.  A float
+// maps to a monotonic uint32 key (flip the sign bit, invert negatives), then a radix select over 4 x 8 bits of the
+// keys (256-bucket histogram in shared memory) finds the threshold key of the IDX_TOPK-th largest; the elements
+// above it and the first ones equal to it (in index order) are compacted to ids in ascending index order.  One
+// block of 256 threads.  `scores` has S elements (S > IDX_TOPK).
+__device__ __forceinline__ uint32_t float_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, int S, int32_t* __restrict__ ids,
+                                              int32_t* __restrict__ count_out) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_gt[256], s_eq[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_r;
+    const int tid = threadIdx.x, nt = blockDim.x;
+    uint32_t prefix = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < S; i += nt) {
+            const uint32_t k = float_key(scores[i]);
+            if (pass == 0 || (k >> (shift + 8)) == (prefix >> (shift + 8)))
+                atomicAdd(&hist[(k >> shift) & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t cum = 0;
+            int b = 255;
+            for (; b >= 0; --b) {
+                if (cum + hist[b] >= (uint32_t)IDX_TOPK) break;
+                cum += hist[b];
+            }
+            s_prefix = prefix | ((uint32_t)b << shift);
+        }
+        __syncthreads();
+        prefix = s_prefix;
+    }
+    // compact in index order: all keys > prefix, then the first (IDX_TOPK - count(> prefix)) keys == prefix
+    const int chunk = (S + nt - 1) / nt;
+    const int i0 = tid * chunk, i1 = i0 + chunk < S ? i0 + chunk : S;
+    uint32_t c_gt = 0, c_eq = 0;
+    for (int i = i0; i < i1; ++i) {
+        const uint32_t k = float_key(scores[i]);
+        if (k > prefix) ++c_gt;
+        else if (k == prefix) ++c_eq;
+    }
+    if (tid < 256) {
+        s_gt[tid] = c_gt;
+        s_eq[tid] = c_eq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t gt = 0, eq = 0;
+        for (int t = 0; t < nt; ++t) {
+            const uint32_t g = s_gt[t], e = s_eq[t];
+            s_gt[t] = gt;
+            s_eq[t] = eq;
+            gt += g;
+            eq += e;
+        }
+        s_r = (uint32_t)IDX_TOPK > gt ? (uint32_t)IDX_TOPK - gt : 0;
+    }
+    __syncthreads();
+    const uint32_t r = s_r, eq_before = s_eq[tid];
+    const uint32_t lim = eq_before >= r ? 0u : (c_eq < r - eq_before ? c_eq : r - eq_before);
+    uint32_t pos = s_gt[tid] + (eq_before < r ? eq_before : r);
+    uint32_t eqw = 0;
+    for (int i = i0; i < i1; ++i) {
+        const uint32_t k = float_key(scores[i]);
+        if (k > prefix) ids[pos++] = i;
+        else if (k == prefix && eqw < lim) {
+            ids[pos++] = i;
+            ++eqw;
+        }
+    }
+    if (tid == 0) count_out[0] = IDX_TOPK;
+}
+
+__global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __restrict__ ids,
+                           int32_t* __restrict__ count_out) {
+    idx_topk_impl(scores, S, ids, count_out);
+}
+
+// k_idx_scores over a device-side S (*pos0_dev + 1), a fixed grid (blockIdx.x strides over the positions): the
+// decode graph's long-context DSA layer (the grid size cannot depend on the position at capture time).
+__global__ void k_idx_scores_dev(const float* iq, const float* mix, const float* idxc, float* scores,
+                                 const int32_t* pos0_dev) {
+    const int S = *pos0_dev + 1;
+    const int d = threadIdx.x;  // 0..127
+    __shared__ float sh[IDX_H][128];
+    for (int s = blockIdx.x; s < S; s += gridDim.x) {
+        const float kv = idxc[(size_t)s * 128 + d];
+        for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
+        __syncthreads();
+        for (int off = 64; off > 0; off >>= 1) {
+            if (d < off)
+                for (int j = 0; j < IDX_H; ++j) sh[j][d] += sh[j][d + off];
+            __syncthreads();
+        }
+        if (d == 0) {
+            float sc = 0.f;
+            for (int j = 0; j < IDX_H; ++j) sc += mix[j] * fmaxf(0.f, sh[j][0]);
+            scores[s] = sc;
+        }
+        __syncthreads();
+    }
+}
+
+// The same top-k with S = *pos0_dev + 1 (decode long-context graph node).
+__global__ void k_idx_topk_dev(const float* __restrict__ scores, const int32_t* pos0_dev, int32_t* __restrict__ ids,
+                               int32_t* __restrict__ count_out) {
+    idx_topk_impl(scores, *pos0_dev + 1, ids, count_out);
+}
+
 // ------------------------------------------------------------------------------------------------ model
 
 struct Mat {
@@ -1116,6 +1242,7 @@ struct Engine {
     // decode graph segments (one launch per MoE layer): g_seg[k] = moe_tail(prev MoE) + layers between +
     // layer_main(next MoE layer); g_seg[0] = layers 0..first MoE; g_seg[nseg] = last tail + trailing layers
     std::vector<Graph> g_seg;
+    std::vector<Graph> g_seg_long;   // the same segments past IDX_TOPK (DSA layers select with the indexer)
     std::vector<int> moe_layers;
     // The attention input projections of a layer (q, k, v, gate / aq, ak, av, iq_k) share n_in = H, so when their
     // quant types match they run in one launch over the concatenated rows (iq_mmvq_shared_x): device arrays of the
@@ -1251,6 +1378,7 @@ struct Engine {
         for (int i = 0; i < NL; ++i)
             if (m->layers[i].ffn == 2) moe_layers.push_back(i);
         g_seg.assign(moe_layers.size() + 1, Graph{});
+        g_seg_long.assign(moe_layers.size() + 1, Graph{});
         CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         {
             size_t maxs = 0;
@@ -1687,35 +1815,21 @@ struct Engine {
             k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
                                         m->eps_ln);
         k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0);
+        // the selected cells of every token are chosen on the device (no host sync): the cached positions while
+        // pos < IDX_TOPK, the indexer's top-IDX_TOPK by score above it
         for (int t = 0; t < T; ++t) {
             const int pos = pos0 + t;
             if (pos < IDX_TOPK) {
-                const int count = pos + 1;
-                for (int i = 0; i < count; ++i) h_ids[(size_t)t * IDX_TOPK + i] = i;
-                h_counts[t] = count;
+                k_dsa_ids_ident<<<1, 256, 0, stream>>>(d_pos0, t, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             } else {
                 k_ln<<<1, 256, 0, stream>>>(d_x + (size_t)t * H, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
                 mm(L.iq_b, d_tmp, 1, d_iqb);
                 mm(L.iproj, d_x + (size_t)t * H, 1, d_iproj);
                 const int S = pos + 1;
                 k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S);
-                CK(cudaMemcpyAsync(h_scores.data(), d_scores, (size_t)S * 4, cudaMemcpyDeviceToHost, stream));
-                CK(cudaStreamSynchronize(stream));
-                std::vector<int32_t> cand((size_t)S);
-                std::iota(cand.begin(), cand.end(), 0);
-                std::nth_element(cand.begin(), cand.begin() + IDX_TOPK, cand.end(), [&](int32_t a, int32_t b) {
-                    return h_scores[(size_t)a] > h_scores[(size_t)b] ||
-                           (h_scores[(size_t)a] == h_scores[(size_t)b] && a < b);
-                });
-                cand.resize(IDX_TOPK);
-                std::memcpy(h_ids.data() + (size_t)t * IDX_TOPK, cand.data(), (size_t)IDX_TOPK * 4);
-                h_counts[t] = IDX_TOPK;
+                k_idx_topk<<<1, 256, 0, stream>>>(d_scores, S, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             }
-            const int cnt = h_counts[t];
-            CK(cudaMemcpyAsync(d_ids + (size_t)t * IDX_TOPK, h_ids.data() + (size_t)t * IDX_TOPK, (size_t)cnt * 4,
-                               cudaMemcpyHostToDevice, stream));
         }
-        CK(cudaMemcpyAsync(d_counts, h_counts.data(), (size_t)T * 4, cudaMemcpyHostToDevice, stream));
         k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
         quant(d_dsaout, 4096, T, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, T, d_u);
@@ -1734,6 +1848,29 @@ struct Engine {
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
                                            dsa[li].idxc, d_pos0, m->eps_ln);
         k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts, d_dsaout);
+        quant(d_dsaout, 4096, 1, d_q8sh);
+        mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
+    }
+
+    // Decode DSA layer for pos >= IDX_TOPK (T == 1): the indexer scores over the cached positions and the top-k
+    // selection run on the device (fixed grids, S = *d_pos0 + 1), so the whole layer is still capturable.
+    static constexpr int kIdxGrid = 256;   // blocks of k_idx_scores_dev (each strides over the positions)
+    void dsa_decode_long(const Layer& L, int li, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, 1, d_q8h);
+        if (!attn_proj_merged(li, 1)) {
+            mm_q(L.aq, d_x, d_q8h, 1, d_dsaq);
+            mm_q(L.ak, d_x, d_q8h, 1, d_dsak);
+            mm_q(L.av, d_x, d_q8h, 1, d_dsav);
+            mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
+        }
+        k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
+                                           dsa[li].idxc, d_pos0, m->eps_ln);
+        k_ln<<<1, 256, 0, stream>>>(d_x, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
+        mm(L.iq_b, d_tmp, 1, d_iqb);
+        mm(L.iproj, d_x, 1, d_iproj);
+        k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0);
+        k_idx_topk_dev<<<1, 256, 0, stream>>>(d_scores, d_pos0, d_ids, d_counts);
+        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
@@ -1767,12 +1904,15 @@ struct Engine {
     }
 
     // The graph body of the first part of a decode layer: attention, the hyper-connection writes, and for a
-    // dense / no-FFN layer the whole FFN (for a MoE layer it stops after the router and the latent).
-    void layer_pre(int li) {
+    // dense / no-FFN layer the whole FFN (for a MoE layer it stops after the router and the latent).  `long_ctx`:
+    // the position is past IDX_TOPK, so the DSA layers select their cells with the indexer (device top-k).
+    void layer_pre(int li, bool long_ctx = false) {
         const Layer& L = m->layers[li];
         hc_read_q8(L.hc_attn_read, L.attn_norm, d_x, d_q8h, 1);
         if (L.attn == 0)
             gdp_layer(L, li, 1, true);
+        else if (long_ctx)
+            dsa_decode_long(L, li, true);
         else
             dsa_decode(L, li, true);
         hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, 1);
@@ -1792,8 +1932,8 @@ struct Engine {
     // grouped-expert pointer arrays and publishes the ids) and the shared + grouped experts.  The host is not
     // between the router and the experts: it only spins for the ids and runs the CPU misses while the GPU
     // executes the rest.
-    void layer_main(int li) {
-        layer_pre(li);
+    void layer_main(int li, bool long_ctx = false) {
+        layer_pre(li, long_ctx);
         const Layer& L = m->layers[li];
         if (L.ffn != 2) return;
         k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[li], NE, d_up_tab[li], d_dn_tab[li], m->expert_scale,
@@ -1804,17 +1944,17 @@ struct Engine {
 
     // The body of decode graph segment k (see g_seg): the previous MoE layer's tail, the non-MoE layers after
     // it, and the next MoE layer's layer_main (or, for the last segment, the trailing non-MoE layers).
-    void seg_body(int k) {
+    void seg_body(int k, bool long_ctx = false) {
         const int nseg = (int)moe_layers.size();
         if (k == 0) {
             const int end = nseg ? moe_layers[0] : NL - 1;
-            for (int li = 0; li <= end; ++li) layer_main(li);
+            for (int li = 0; li <= end; ++li) layer_main(li, long_ctx);
             return;
         }
         const int prev = moe_layers[k - 1];
         moe_tail(m->layers[prev]);
         const int end = k < nseg ? moe_layers[k] : NL - 1;
-        for (int li = prev + 1; li <= end; ++li) layer_main(li);
+        for (int li = prev + 1; li <= end; ++li) layer_main(li, long_ctx);
     }
 
     bool ensure_graph(Graph& g, const std::function<void()>& body) {
@@ -2165,18 +2305,21 @@ struct Engine {
         CK(cudaMemcpyAsync(d_streams, p_streams, (size_t)T * 3 * H * 4, cudaMemcpyHostToDevice, stream));
         p_pos0[0] = pos0;
         CK(cudaMemcpyAsync(d_pos0, p_pos0, 4, cudaMemcpyHostToDevice, stream));
-        if (use_graph && T == 1 && pos0 < IDX_TOPK) {
+        if (use_graph && T == 1) {
             // decode: one graph per MoE layer segment (g_seg[k] = previous tail + the layers between + this MoE
             // layer's pre/route/experts); the route kernel publishes the ids to pinned memory, the host spins for
             // them and runs the CPU misses, whose parts copies are queued before the next segment's graph (which
-            // starts with this layer's tail)
+            // starts with this layer's tail).  Past IDX_TOPK the DSA layers select their cells with the indexer
+            // on the device (g_seg_long, captured on first use), so the host stays out of the loop there too.
+            const bool long_ctx = pos0 >= IDX_TOPK;
             p_counts[0] = pos0 + 1;
             CK(cudaMemcpyAsync(d_counts, p_counts, 4, cudaMemcpyHostToDevice, stream));
+            auto& seg = long_ctx ? g_seg_long : g_seg;
             const int nseg = (int)moe_layers.size();
             for (int k = 0; k <= nseg; ++k) {
                 const bool moe = k < nseg;
                 if (moe) *(volatile int32_t*)p_flag = 0;
-                graph_launch(g_seg[k], [&] { seg_body(k); });
+                graph_launch(seg[k], [&] { seg_body(k, long_ctx); });
                 if (!moe) break;
                 const int li = moe_layers[k];
                 const Layer& L = m->layers[li];
@@ -2785,6 +2928,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             } else if (a == "--mtp") {
                 const std::string v = val();
                 if (v != "0") throw std::runtime_error("--mtp is not implemented yet");
+            } else if (a == "--no-mtp") {
+                // setup's own switch for the families with a draft block: this path has no draft
             } else {
                 throw std::runtime_error("unknown flag: " + a);
             }

@@ -69,6 +69,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
+    "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF": "e91443894077fb5c48c426c242fe05e277bf9137",  # 2026-12-24
 }
 
 
@@ -468,6 +469,17 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
+# NemoChonk-Nano-95B-A7B (GGUF architecture nemochonk): ISTA-DASLab's GSQ-RCO GGUF, its own engine path (src/nemochonk:
+# GDP + sparse indexer attention, 40 layers, 512 experts top-10, MoE latent 768).  One GGUF, no pack, no vision, no
+# MTP draft; the dense weights stay on the GPU and the routed experts live in the mapped file (a GPU slot cache plus
+# the CPU pool).  Sizes and SHA-256: the Hub's LFS pointers at the pinned revision.
+NEMOCHONK_FILES = {
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": (39965122144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf": (37009231456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf": (34051706464, "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf": (31086095968, "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf": (28141301344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
+}
 OWN_PATH_FAMILIES = {
     "qwen36": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
@@ -489,7 +501,29 @@ OWN_PATH_FAMILIES = {
                # pictures: Unsloth's mmproj (the same projector family as Flash-Next's: qwen3vl_merger) through
                # strata-vision; a parallel slot's session: its KV cache (kv_bytes_per_token) and the recurrent state of
                # the 30 GDN layers (state_gb)
-               "vision": True, "state_gb": 0.07}
+               "vision": True, "state_gb": 0.07},
+    # NemoChonk-Nano-95B-A7B: a hybrid model (gated delta-product + sparse indexer attention, 512 experts top-10,
+    # MoE latent 768).  Its own engine path keeps the dense weights on the GPU and the routed experts in the mapped
+    # GGUF (a per-layer GPU slot cache plus the CPU pool); no images, no MTP draft and one request at a time yet.
+    "nemochonk": {"title": "NemoChonk-Nano-95B-A7B", "by": "ISTA-DASLab's GSQ-RCO builds", "arch": "nemochonk",
+                  "about": "95B mixture of experts (512 experts, top-10, 7B active) with gated delta-product "
+                           "attention and sparse indexer attention; 2.1 to 3.5 bits per weight",
+                  "hf": hf("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"),
+                  "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-{q}.gguf", "tag": "nemochonk-",
+                  "name": "nemochonk-nano-95b-a7b",
+                  "license": "Mistral 5 Ecosystem Open-Weight License: https://huggingface.co/ISTA-DASLab/"
+                             "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+                  # RAM: the experts are read from the mapped file (page cache) when the GPU slots miss
+                  "models": {"IQ3_S": {"about": "3.5-bit (IQ3_S), the largest", "ram_gb": 48},
+                             "IQ3_XXS": {"about": "3.0-bit (IQ3_XXS)", "ram_gb": 44},
+                             "IQ2_S": {"about": "2.7-bit (IQ2_S)", "ram_gb": 40},
+                             "IQ2_XS": {"about": "2.4-bit (IQ2_XS)", "ram_gb": 36},
+                             "IQ2_XXS": {"about": "2.1-bit (IQ2_XXS), the smallest", "ram_gb": 32}},
+                  "sha256": NEMOCHONK_FILES,
+                  # the engine's KV cache per context token: 8 DSA layers x (K 256 + V 256 + indexer 128) floats
+                  "kv_bytes_per_token": 8 * (2 * 256 + 128) * 4,
+                  "state_gb": 0.0,
+                  "vision": False, "parallel": False, "mtp": 0}
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
@@ -5942,6 +5976,10 @@ def own_path_vision(a, fam: dict, gpu: dict, hip: bool) -> str:
     asked = a.vision
     vram = float(gpu.get("vram_gb", 0.0))
     big = vram >= UNSLOTH_IMAGES_MIN_VRAM_GB
+    if fam.get("vision") is False:                     # this family's engine path has no image encoder yet
+        if asked in ("yes", "gpu", "cpu"):
+            warn(f"{fam['title']} has no image support in this engine yet: images off")
+        return "none"
     if asked in ("no", "none"):
         return "none"
     if asked is None:
@@ -5999,6 +6037,8 @@ def own_path_parallel_recommend(fam: dict, model: str, vram_gb: float, ctx: int)
     its price said: measured on
     an RTX 3060 12 GB, 4 requests together run ~1.5x as fast as one, a request alone ~5% slower, because the slots take
     VRAM from the expert cache; up to the count whose sessions leave PARALLEL_SMALL_ROOM_GB of the card."""
+    if fam.get("parallel") is False:                   # this family's engine path runs one request at a time yet
+        return 0
     slot = own_path_parallel_slot_gb(fam, ctx)
     best = max([n for n in (2, 3, 4) if own_path_parallel_fits_all(fam, model, vram_gb, ctx, n)], default=0)
     if best:
@@ -6014,6 +6054,9 @@ def own_path_parallel_recommend(fam: dict, model: str, vram_gb: float, ctx: int)
 def own_path_parallel_note(a_parallel, fam: dict, model: str, vram_gb: float, ctx: int) -> list:
     """What setup says about "parallel" for an own-path family: the recommendation, or how the asked count compares with
     it (kept as asked: recommend, never force)."""
+    if fam.get("parallel") is False:
+        return [f"Several requests at once (opt-in, --parallel N): not supported for {fam['title']} yet; one request "
+                "at a time."]
     rec = own_path_parallel_recommend(fam, model, vram_gb, ctx)
     slot = own_path_parallel_slot_gb(fam, ctx)
     if a_parallel is None or a_parallel <= 1:
@@ -6100,7 +6143,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     vram_gb = float(gpu.get("vram_gb", 0.0))
     par = getattr(a, "parallel", None)
     par_said = False
-    if par is None and not a.yes:                      # offered, with its price; Enter keeps one at a time (never forced)
+    if fam.get("parallel") is False:
+        if par is not None and par > 1:
+            warn(f"parallel requests are not supported for {fam['title']} yet: one at a time")
+        par = None
+        par_said = True
+    elif par is None and not a.yes:                    # offered, with its price; Enter keeps one at a time (never forced)
         say()
         for line in own_path_parallel_note(None, fam, model, vram_gb, ctx):
             say("  " + line)
@@ -6143,7 +6191,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         download(fam["hf"] + gguf.name, gguf)
     verify_sha256(gguf, *fam["sha256"][gguf.name], own=bool(a.gguf_dir))   # (--gguf-dir: the user's file, never deleted)
     ok(f"model file: {gguf}")
-    mmproj = folder / fam["mmproj"]
+    mmproj = folder / fam["mmproj"] if fam.get("mmproj") else None
     if vision != "none":                               # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
         if mmproj.exists() and done(mmproj):
             ok(f"{mmproj.name} already downloaded")
@@ -6164,7 +6212,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
 
     step(7, "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto",
-            *([] if a.no_mtp else ["--mtp", str(fam["mtp"])])]          # --no-mtp: no drafts (the file's own block unused)
+            *([] if a.no_mtp or not fam.get("mtp") else ["--mtp", str(fam["mtp"])])]   # --no-mtp: no drafts
     if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
         vram = gpu.get("vram_gb", 0.0)
         if vram > 0:
@@ -6277,7 +6325,8 @@ def main() -> int:
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), qwen4 = Qwen4-35B-A3B GSQ-RCO "
-                         "(listed; not installable yet: docs/RCO-setup.md)")
+                         "(listed; not installable yet: docs/RCO-setup.md), nemochonk = NemoChonk-Nano-95B-A7B "
+                         "(docs/NEMOCHONK_NATIVE.md)")
     ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"])])))
     ap.add_argument("--context", type=int)
