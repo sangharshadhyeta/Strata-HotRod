@@ -15,6 +15,7 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/q8_1_store.cuh"
 #include "strata/kernels/sampler.hpp"
 #include "strata/nemochonk/experts_cpu.hpp"
 
@@ -161,6 +162,30 @@ __global__ void k_hc_read(const float* streams, const float* r, const float* w, 
     for (int i = threadIdx.x; i < n; i += blockDim.x) o[i] = o[i] * scale * w[i];
 }
 
+// One block per token row: x = sum_i r[i] * streams[i]; RMSNorm with w; the q8_1 blocks of the normalized row
+// (the same blocks as K::quantize_q8_1_rows on the output, bit for bit): one launch instead of hc_read + quant.
+__global__ void k_hc_read_q8(const float* streams, const float* r, const float* w, float* out,
+                             K::Q8_1Block* q8, int n, float eps) {
+    __shared__ float sh[256];
+    const int t = blockIdx.x;
+    const float* s = streams + (size_t)t * 3 * n;
+    float* o = out + (size_t)t * n;
+    K::Q8_1Block* qo = q8 + (size_t)t * (n / 32);
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = r[0] * s[i] + r[1] * s[n + i] + r[2] * s[2 * n + i];
+        o[i] = v;
+        sum += v * v;
+    }
+    sum = block_sum(sum, sh);
+    const float scale = rsqrtf(sum / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = o[i] * scale * w[i];
+        o[i] = v;
+        K::q8_1_store_warp(v, qo, i);
+    }
+}
+
 // One block per token row: streams'[i] = sum_j mix[i*3+j] * streams[j] + w[i] * u.
 __global__ void k_hc_write(float* streams, const float* mix, const float* w, const float* u, int n) {
     const int t = blockIdx.x;
@@ -169,6 +194,22 @@ __global__ void k_hc_write(float* streams, const float* mix, const float* w, con
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float s0 = s[i], s1 = s[n + i], s2 = s[2 * n + i];
         const float ui = ut[i];
+        s[i] = mix[0] * s0 + mix[1] * s1 + mix[2] * s2 + w[0] * ui;
+        s[n + i] = mix[3] * s0 + mix[4] * s1 + mix[5] * s2 + w[1] * ui;
+        s[2 * n + i] = mix[6] * s0 + mix[7] * s1 + mix[8] * s2 + w[2] * ui;
+    }
+}
+
+// u += u2 and the hyper-connection write in one launch (the MoE tail): streams'[i] = mix * streams + w * (u+u2).
+__global__ void k_add_hc_write(float* streams, const float* mix, const float* w, const float* u, const float* u2,
+                               int n) {
+    const int t = blockIdx.x;
+    float* s = streams + (size_t)t * 3 * n;
+    const float* ut = u + (size_t)t * n;
+    const float* u2t = u2 + (size_t)t * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float ui = ut[i] + u2t[i];
+        const float s0 = s[i], s1 = s[n + i], s2 = s[2 * n + i];
         s[i] = mix[0] * s0 + mix[1] * s1 + mix[2] * s2 + w[0] * ui;
         s[n + i] = mix[3] * s0 + mix[4] * s1 + mix[5] * s2 + w[1] * ui;
         s[2 * n + i] = mix[6] * s0 + mix[7] * s1 + mix[8] * s2 + w[2] * ui;
@@ -237,6 +278,34 @@ __global__ void k_moe_combine_t(const float* parts, const float* wts, float* out
     out[(size_t)t * lat + j] = s;
 }
 
+// combine + RMSNorm + the q8_1 blocks of the result for one decode token (lat a multiple of 256, 768 here):
+// one launch instead of k_moe_combine + rms_norm_weighted + quantize.  One block of 256 threads.
+__global__ void k_moe_combine_norm_q8(const float* parts, const float* wts, const float* norm, float* out,
+                                      K::Q8_1Block* q8, float eps, int topk, int lat) {
+    __shared__ float sh[256];
+    const int tid = threadIdx.x;
+    float v[4];
+    float sq = 0.f;
+    for (int j = 0; j < 4; ++j) {
+        const int i = tid + j * 256;
+        float s = 0.f;
+        if (i < lat)
+            for (int k = 0; k < topk; ++k) s += wts[k] * parts[(size_t)k * lat + i];
+        v[j] = s;
+        sq += s * s;
+    }
+    sq = block_sum(sq, sh);
+    const float scale = rsqrtf(sq / (float)lat + eps);
+    for (int j = 0; j < 4; ++j) {
+        const int i = tid + j * 256;
+        if (i < lat) {
+            const float o = v[j] * scale * norm[i];
+            out[i] = o;
+            K::q8_1_store_warp(o, q8, i);
+        }
+    }
+}
+
 // Decode routing on the device (T == 1): prob = sigmoid(router), score = prob + bias, top-10 by score (ties:
 // lower id), weights = prob / max(sum, 2**-14) * scale.  The grouped-expert pointer arrays come from the
 // layer's residency tables (a null pointer = the expert runs on the CPU).  The ids go to pinned host memory,
@@ -246,16 +315,26 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
                              uint8_t* const* __restrict__ up_tab, uint8_t* const* __restrict__ dn_tab, float scale,
                              float min_sum, float* __restrict__ wts, void** __restrict__ up_ptrs,
                              void** __restrict__ dn_ptrs, int32_t* __restrict__ h_ids, int32_t* __restrict__ h_flag,
-                             const float* __restrict__ d_lat, float* __restrict__ h_lat, int lat) {
+                             const float* __restrict__ d_lat, float* __restrict__ h_lat,
+                             K::Q8_1Block* __restrict__ q8_lat, int lat) {
     __shared__ float s_prob[NE];
     __shared__ float s_score[NE];
     __shared__ float s_best[32];
     __shared__ int s_id[32];
     __shared__ int s_sel[TOPK];
     const int tid = threadIdx.x, nt = blockDim.x;
-    // the latent row to pinned host memory (the CPU misses read it) while the selection runs, so no
-    // stream-ordered D2H memcpy node sits between the router and the experts
-    for (int i = tid; i < lat; i += nt) h_lat[i] = d_lat[i];
+    // the latent row: its q8_1 blocks (the grouped up projection reads them) and a copy to pinned host memory
+    // (the CPU misses read it) while the selection runs, so no stream-ordered D2H memcpy node sits between the
+    // router and the experts
+    {
+        const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
+        for (int blk = warp; blk < lat / 32; blk += nwarp) {
+            const int i = blk * 32 + lane;
+            const float v = d_lat[i];
+            h_lat[i] = v;
+            K::q8_1_store_warp(v, q8_lat, i);
+        }
+    }
     for (int e = tid; e < ne; e += nt) {
         const float p = 1.f / (1.f + expf(-router[e]));
         s_prob[e] = p;
@@ -307,24 +386,23 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
     }
 }
 
-// beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt) (clamped to [decay_min, 0] when the model sets one).
-__global__ void k_gdp_gb(float* alpha, float* beta, const float* dt, const float* ssm_a, float* g, int T, float dmin,
-                         int has_dmin) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < T * 72) beta[i] = 1.f / (1.f + expf(-beta[i]));
-    if (i < T * GDP_G) {
-        const int h = i % GDP_G;
-        const float a = alpha[i] + dt[h];
-        const float sp = a > 0.f ? a + log1pf(expf(-a)) : log1pf(expf(a));
-        float gv = sp * ssm_a[h];
-        if (has_dmin) gv = fminf(fmaxf(gv, dmin), 0.f);
-        g[i] = gv;
+// beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt) (clamped to [decay_min, 0] when the model sets one), and
+// the 4-tap depthwise conv + SiLU over the 16896 qkv channels (q | k | v, step-major), state [ch][3], in one
+// launch: block 0 also computes g/beta (the two are independent; k_gdp reads both afterwards).
+__global__ void k_gdp_gb_conv(const float* q, const float* k, const float* v, const float* convw, float* state,
+                              float* out, const float* alpha, const float* beta_in, const float* dt,
+                              const float* ssm_a, float* g, float* beta, int T, float dmin, int has_dmin) {
+    if (blockIdx.x == 0) {
+        for (int i = threadIdx.x; i < T * 72; i += blockDim.x) beta[i] = 1.f / (1.f + expf(-beta_in[i]));
+        for (int i = threadIdx.x; i < T * GDP_G; i += blockDim.x) {
+            const int h = i % GDP_G;
+            const float a = alpha[i] + dt[h];
+            const float sp = a > 0.f ? a + log1pf(expf(-a)) : log1pf(expf(a));
+            float gv = sp * ssm_a[h];
+            if (has_dmin) gv = fminf(fmaxf(gv, dmin), 0.f);
+            g[i] = gv;
+        }
     }
-}
-
-// 4-tap depthwise conv + SiLU over the 16896 qkv channels (q | k | v, step-major), state [ch][3].
-__global__ void k_conv_silu(const float* q, const float* k, const float* v, const float* convw, float* state,
-                            float* out, int T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= GDP_CH) return;
     float s0 = state[c * 3 + 0], s1 = state[c * 3 + 1], s2 = state[c * 3 + 2];
@@ -448,6 +526,37 @@ __global__ void k_dsa_append(const float* k, const float* v, const float* idx, f
     vc[(size_t)pos * 256 + d] = v[(size_t)t * 256 + d];
     vc[(size_t)pos * 256 + 128 + d] = v[(size_t)t * 256 + 128 + d];
     idxc[(size_t)pos * 128 + d] = idx[(size_t)t * 128 + d];
+}
+
+// k_ln on the indexer row and k_dsa_append for one decode token, one block of 128 threads (the T > 1 path keeps
+// the two launches).
+__global__ void k_ln_append(const float* x, const float* w, const float* b, float* y, const float* k,
+                            const float* v, float* kc, float* vc, float* idxc, const int32_t* pos0_dev, float eps) {
+    __shared__ float sh[128];
+    const int d = threadIdx.x;  // 0..127
+    const float s = x[d];
+    sh[d] = s;
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (d < off) sh[d] += sh[d + off];
+        __syncthreads();
+    }
+    const float mean = sh[0] / 128.f;
+    __syncthreads();
+    sh[d] = (s - mean) * (s - mean);
+    __syncthreads();
+    for (int off = 64; off > 0; off >>= 1) {
+        if (d < off) sh[d] += sh[d + off];
+        __syncthreads();
+    }
+    const float ln = (s - mean) * rsqrtf(sh[0] / 128.f + eps) * w[d] + b[d];
+    y[d] = ln;
+    const int pos = *pos0_dev;
+    kc[(size_t)pos * 256 + d] = k[d];
+    kc[(size_t)pos * 256 + 128 + d] = k[128 + d];
+    vc[(size_t)pos * 256 + d] = v[d];
+    vc[(size_t)pos * 256 + 128 + d] = v[128 + d];
+    idxc[(size_t)pos * 128 + d] = ln;
 }
 
 // Indexer scores for every position s in [0, S): sum_j mix[j] * relu(dot(iq[j], idx[s])). One block per s.
@@ -924,6 +1033,10 @@ struct Engine {
         bool tried = false;
     };
     std::vector<Graph> g_pre, g_tail;
+    // decode graph segments (one launch per MoE layer): g_seg[k] = moe_tail(prev MoE) + layers between +
+    // layer_main(next MoE layer); g_seg[0] = layers 0..first MoE; g_seg[nseg] = last tail + trailing layers
+    std::vector<Graph> g_seg;
+    std::vector<int> moe_layers;
     bool use_graph = true;
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
     std::vector<int32_t> h_cpu_ids;
@@ -1042,6 +1155,9 @@ struct Engine {
         }
         g_pre.assign(NL, Graph{});
         g_tail.assign(NL, Graph{});
+        for (int i = 0; i < NL; ++i)
+            if (m->layers[i].ffn == 2) moe_layers.push_back(i);
+        g_seg.assign(moe_layers.size() + 1, Graph{});
         CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         {
             size_t maxs = 0;
@@ -1348,28 +1464,33 @@ struct Engine {
         k_hc_read<<<T, 256, 0, stream>>>(d_streams, r, w, out, H, m->eps_rms);
     }
 
+    // hc_read + the q8_1 blocks of the result (out goes to `q8`): one launch instead of hc_read + quant
+    void hc_read_q8(const float* r, const float* w, float* out, void* q8, int T) {
+        k_hc_read_q8<<<T, 256, 0, stream>>>(d_streams, r, w, out, (K::Q8_1Block*)q8, H, m->eps_rms);
+    }
+
     void hc_write(const float* mix, const float* w, const float* u, int T) {
         k_hc_write<<<T, 256, 0, stream>>>(d_streams, mix, w, u, H);
     }
 
-    void gdp_layer(const Layer& L, int li, int T) {
-        quant(d_x, H, T, d_q8h);
+    void gdp_layer(const Layer& L, int li, int T, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, T, d_q8h);
         mm_q(L.wq, d_x, d_q8h, T, d_q);
         mm_q(L.wk, d_x, d_q8h, T, d_k);
         mm_q(L.wv, d_x, d_q8h, T, d_v);
         mm_q(L.wg, d_x, d_q8h, T, d_gate);
         mm(L.walpha, d_x, T, d_alpha);
         mm(L.wbeta, d_x, T, d_beta);
-        k_gdp_gb<<<(T * 72 + 255) / 256, 256, 0, stream>>>(d_alpha, d_beta, L.ssm_dt, L.ssm_a, d_g, T, m->decay_min,
-                                                           m->has_dmin ? 1 : 0);
-        k_conv_silu<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, T);
+        k_gdp_gb_conv<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, d_alpha,
+                                                                d_beta, L.ssm_dt, L.ssm_a, d_g, d_beta, T, m->decay_min,
+                                                                m->has_dmin ? 1 : 0);
         k_gdp<<<dim3(GDP_G, T), 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm, gdp[li].state, d_gdp, T,
                                                  m->eps_rms);
         mm(L.wo, d_gdp, T, d_u);
     }
 
-    void dsa_layer(const Layer& L, int li, int T, int pos0) {
-        quant(d_x, H, T, d_q8h);
+    void dsa_layer(const Layer& L, int li, int T, int pos0, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, T, d_q8h);
         mm_q(L.aq, d_x, d_q8h, T, d_dsaq);
         mm_q(L.ak, d_x, d_q8h, T, d_dsak);
         mm_q(L.av, d_x, d_q8h, T, d_dsav);
@@ -1414,14 +1535,14 @@ struct Engine {
 
     // Decode DSA layer (T == 1, pos < IDX_TOPK): the identity ids (d_ids_ident) and d_counts[0] = pos + 1 are
     // device data, so the whole layer is capturable.
-    void dsa_decode(const Layer& L, int li) {
-        quant(d_x, H, 1, d_q8h);
+    void dsa_decode(const Layer& L, int li, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, 1, d_q8h);
         mm_q(L.aq, d_x, d_q8h, 1, d_dsaq);
         mm_q(L.ak, d_x, d_q8h, 1, d_dsak);
         mm_q(L.av, d_x, d_q8h, 1, d_dsav);
         mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
-        k_ln<<<1, 256, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, IDX_D, m->eps_ln);
-        k_dsa_append<<<1, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0);
+        k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
+                                           dsa[li].idxc, d_pos0, m->eps_ln);
         k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts, d_dsaout);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
@@ -1433,63 +1554,77 @@ struct Engine {
     // per layer to overlap with the CPU misses instead of idling behind the ~90 us grouped launch.
     void moe_pre(const Layer& L) {
         mm(L.gate_inp, d_rx, 1, d_router);
-        quant(d_rx, H, 1, d_q8rx);
         mm_q(L.latent_down, d_rx, d_q8rx, 1, d_latent);
     }
 
-    void moe_gpu(const Layer& L) {
-        quant(d_x, H, 1, d_q8h);
+    // The shared expert + the grouped resident experts.  `x_q8_ready`: d_q8h already holds the q8_1 blocks of d_x
+    // (k_hc_read_q8 wrote them); d_q8lat is written by k_route_topk before this runs.
+    void moe_gpu(const Layer& L, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, 1, d_q8h);
         mm_q(L.up_shexp, d_x, d_q8h, 1, d_y);
         K::relu2_q8_1_rows(d_y, 1, FF, d_q8sh, stream);
         mm_q(L.down_shexp, d_y, d_q8sh, 1, d_u);
-        quant(d_latent, LAT, 1, d_q8lat);
         K::iq_grouped(L.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, TOPK, 0, stream);
         K::relu2_q8_1_rows(d_ff, TOPK, FF, d_q8ff, stream);
         K::iq_grouped(L.down_exps.type, d_dn_ptrs, d_q8ff, d_parts, d_dst_row, FF, LAT, TOPK, FF / 32, stream);
     }
 
     void moe_tail(const Layer& L) {
-        k_moe_combine<<<(unsigned)((LAT + 255) / 256), 256, 0, stream>>>(d_parts, d_wts, d_combine, TOPK, LAT);
-        K::rms_norm_weighted(d_combine, L.routed_norm, 1, LAT, m->eps_rms, stream);
-        quant(d_combine, LAT, 1, d_q8c);
+        k_moe_combine_norm_q8<<<1, 256, 0, stream>>>(d_parts, d_wts, L.routed_norm, d_combine,
+                                                     (K::Q8_1Block*)d_q8c, m->eps_rms, TOPK, LAT);
         mm_q(L.latent_up, d_combine, d_q8c, 1, d_u2);
-        k_add<<<(unsigned)((H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, H);
-        hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, 1);
+        k_add_hc_write<<<1, 256, 0, stream>>>(d_streams, L.hc_ffn_mix, L.hc_ffn_write, d_u, d_u2, H);
     }
 
     // The graph body of the first part of a decode layer: attention, the hyper-connection writes, and for a
     // dense / no-FFN layer the whole FFN (for a MoE layer it stops after the router and the latent).
     void layer_pre(int li) {
         const Layer& L = m->layers[li];
-        hc_read(L.hc_attn_read, L.attn_norm, d_x, 1);
+        hc_read_q8(L.hc_attn_read, L.attn_norm, d_x, d_q8h, 1);
         if (L.attn == 0)
-            gdp_layer(L, li, 1);
+            gdp_layer(L, li, 1, true);
         else
-            dsa_decode(L, li);
+            dsa_decode(L, li, true);
         hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, 1);
         if (L.ffn == 0) return;
-        hc_read(L.hc_ffn_read, L.ffn_norm, d_x, 1);
+        hc_read_q8(L.hc_ffn_read, L.ffn_norm, d_x, d_q8h, 1);
         if (L.ffn == 1) {
-            dense_ffn(L, 1);
+            dense_ffn(L, 1, true);
             hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, 1);
             return;
         }
-        hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, 1);
+        hc_read_q8(L.hc_moe_read, L.pre_exp_norm, d_rx, d_q8rx, 1);
         moe_pre(L);
     }
 
     // The graph body of a whole decode layer up to the routed-expert combine: the pre part, and for a MoE layer
-    // the device routing kernel (which also copies the latent row to pinned memory, fills the grouped-expert
-    // pointer arrays and publishes the ids) and the shared + grouped experts.  The host is not between the
-    // router and the experts: it only spins for the ids and runs the CPU misses while the GPU executes the rest.
+    // the device routing kernel (which also quantizes the latent row, copies it to pinned memory, fills the
+    // grouped-expert pointer arrays and publishes the ids) and the shared + grouped experts.  The host is not
+    // between the router and the experts: it only spins for the ids and runs the CPU misses while the GPU
+    // executes the rest.
     void layer_main(int li) {
         layer_pre(li);
         const Layer& L = m->layers[li];
         if (L.ffn != 2) return;
         k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[li], NE, d_up_tab[li], d_dn_tab[li], m->expert_scale,
                                             6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs, p_route_ids, p_flag,
-                                            d_latent, p_latent, LAT);
-        moe_gpu(L);
+                                            d_latent, p_latent, (K::Q8_1Block*)d_q8lat, LAT);
+        moe_gpu(L, true);
+    }
+
+    // The body of decode graph segment k (see g_seg): the previous MoE layer's tail, the non-MoE layers after
+    // it, and the next MoE layer's layer_main (or, for the last segment, the trailing non-MoE layers).
+    void seg_body(int k) {
+        const int nseg = (int)moe_layers.size();
+        if (k == 0) {
+            const int end = nseg ? moe_layers[0] : NL - 1;
+            for (int li = 0; li <= end; ++li) layer_main(li);
+            return;
+        }
+        const int prev = moe_layers[k - 1];
+        moe_tail(m->layers[prev]);
+        const int end = k < nseg ? moe_layers[k] : NL - 1;
+        for (int li = prev + 1; li <= end; ++li) layer_main(li);
     }
 
     bool ensure_graph(Graph& g, const std::function<void()>& body) {
@@ -1747,8 +1882,8 @@ struct Engine {
         k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
     }
 
-    void dense_ffn(const Layer& L, int T) {
-        quant(d_x, H, T, d_q8h);
+    void dense_ffn(const Layer& L, int T, bool x_q8_ready = false) {
+        if (!x_q8_ready) quant(d_x, H, T, d_q8h);
         mm_q(L.ffn_up, d_x, d_q8h, T, d_y);
         K::relu2_q8_1_rows(d_y, T, FFD, d_q8ffd, stream);
         mm_q(L.ffn_down, d_y, d_q8ffd, T, d_u);
@@ -1774,29 +1909,33 @@ struct Engine {
         p_pos0[0] = pos0;
         CK(cudaMemcpyAsync(d_pos0, p_pos0, 4, cudaMemcpyHostToDevice, stream));
         if (use_graph && T == 1 && pos0 < IDX_TOPK) {
-            // decode: per-layer graphs; the route kernel runs inside the pre graph and publishes the ids to
-            // pinned memory, so the host only spins for them, runs the CPU misses and queues the tail
+            // decode: one graph per MoE layer segment (g_seg[k] = previous tail + the layers between + this MoE
+            // layer's pre/route/experts); the route kernel publishes the ids to pinned memory, the host spins for
+            // them and runs the CPU misses, whose parts copies are queued before the next segment's graph (which
+            // starts with this layer's tail)
             p_counts[0] = pos0 + 1;
             CK(cudaMemcpyAsync(d_counts, p_counts, 4, cudaMemcpyHostToDevice, stream));
-            for (int li = 0; li < NL; ++li) {
-                const Layer& L = m->layers[li];
-                const bool moe = L.ffn == 2;
+            const int nseg = (int)moe_layers.size();
+            for (int k = 0; k <= nseg; ++k) {
+                const bool moe = k < nseg;
                 if (moe) *(volatile int32_t*)p_flag = 0;
-                graph_launch(g_pre[li], [&] { layer_main(li); });
-                if (!moe) continue;
+                graph_launch(g_seg[k], [&] { seg_body(k); });
+                if (!moe) break;
+                const int li = moe_layers[k];
+                const Layer& L = m->layers[li];
                 const auto s0 = Clock::now();
                 route_wait();
                 stat_sync_ms += ms_since(s0);
                 int cpu_k[TOPK], ncpu = 0;
-                for (int k = 0; k < TOPK; ++k) {
-                    const int e = ((volatile int32_t*)p_route_ids)[k];
+                for (int j = 0; j < TOPK; ++j) {
+                    const int e = ((volatile int32_t*)p_route_ids)[j];
                     ++counts[(size_t)li * NE + e];
                     const int s = slot_for(li, e);
                     if (s >= 0) {
                         ++stat_hit;
                     } else {
                         h_cpu_ids[(size_t)ncpu] = e;
-                        cpu_k[ncpu] = k;
+                        cpu_k[ncpu] = j;
                         ++ncpu;
                         ++stat_miss;
                     }
@@ -1807,7 +1946,6 @@ struct Engine {
                         CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, p_parts + (size_t)i * LAT,
                                            (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
                 }
-                graph_launch(g_tail[li], [&] { moe_tail(L); });
             }
             if (want_head) {
                 k_hc_read<<<1, 256, 0, stream>>>(d_streams, m->hc_head_read, m->out_norm, d_x, H, m->eps_rms);
@@ -1818,16 +1956,16 @@ struct Engine {
         }
         for (int li = 0; li < NL; ++li) {
             const Layer& L = m->layers[li];
-            hc_read(L.hc_attn_read, L.attn_norm, d_x, T);
+            hc_read_q8(L.hc_attn_read, L.attn_norm, d_x, d_q8h, T);
             if (L.attn == 0)
-                gdp_layer(L, li, T);
+                gdp_layer(L, li, T, true);
             else
-                dsa_layer(L, li, T, pos0);
+                dsa_layer(L, li, T, pos0, true);
             hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, T);
             if (L.ffn != 0) {
-                hc_read(L.hc_ffn_read, L.ffn_norm, d_x, T);
+                hc_read_q8(L.hc_ffn_read, L.ffn_norm, d_x, d_q8h, T);
                 if (L.ffn == 1) {
-                    dense_ffn(L, T);
+                    dense_ffn(L, T, true);
                 } else {
                     hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, T);
                     moe_layer(L, li, T);
@@ -1999,7 +2137,8 @@ struct Engine {
             for (int i = 0; i < iters; ++i)
                 k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[moe_li], NE, d_up_tab[moe_li], d_dn_tab[moe_li],
                                                     m->expert_scale, 6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs,
-                                                    p_route_ids, p_flag, d_latent, p_latent, LAT);
+                                                    p_route_ids, p_flag, d_latent, p_latent, (K::Q8_1Block*)d_q8lat,
+                                                    LAT);
             CK(cudaEventRecord(e1, stream));
             CK(cudaEventSynchronize(e1));
             float t = 0.f;
@@ -2026,6 +2165,7 @@ struct Engine {
         };
         Cat cats[5] = {{"gdp+ffn pre"}, {"gdp moe pre"}, {"gdp none pre"}, {"dsa moe pre"}, {"moe tail"}};
         auto graph_ms = [&](Graph& g, const std::function<void()>& body) -> double {
+            ensure_graph(g, body);
             if (g.ex) {
                 CK(cudaGraphLaunch(g.ex, stream));
                 CK(cudaStreamSynchronize(stream));
@@ -2066,18 +2206,11 @@ struct Engine {
             if (c.n)
                 std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms (%2d graphs, %5.3f ms each)  %7.1f GB/s\n", c.name,
                              c.ms, c.n, c.ms / c.n, c.bytes / (c.ms * 1e6));
+        // the merged decode segments (what a decode token actually launches: one graph per MoE layer)
+        const int nseg = (int)moe_layers.size();
+        for (int k = 0; k <= nseg; ++k) ensure_graph(g_seg[k], [&] { seg_body(k); });
         timeit("all-layers", bytes, [&] {
-            for (int li = 0; li < NL; ++li) {
-                if (g_pre[li].ex)
-                    CK(cudaGraphLaunch(g_pre[li].ex, stream));
-                else
-                    layer_main(li);
-                if (m->layers[li].ffn != 2) continue;
-                if (g_tail[li].ex)
-                    CK(cudaGraphLaunch(g_tail[li].ex, stream));
-                else
-                    moe_tail(m->layers[li]);
-            }
+            for (int k = 0; k <= nseg; ++k) CK(cudaGraphLaunch(g_seg[k].ex, stream));
         });
         CK(cudaEventDestroy(e0));
         CK(cudaEventDestroy(e1));
@@ -2364,13 +2497,20 @@ int strata::nemochonk::run(int argc, char** argv) {
         }
         if (bench_pp > 0) {
             E.reset();
+            E.stat_cpu_ms = 0;
+            E.stat_hit = 0;
+            E.stat_miss = 0;
             std::vector<int32_t> toks((size_t)bench_pp, 1);
             const auto t0 = Clock::now();
             E.process(toks.data(), (int64_t)toks.size(), nullptr);
             CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
-            std::fprintf(stderr, "bench-pp: %d tokens in %.1f ms = %.1f tok/s\n", bench_pp, ms,
-                         bench_pp / std::max(1e-9, ms / 1000.0));
+            const uint64_t tot = E.stat_hit + E.stat_miss;
+            std::fprintf(stderr, "bench-pp: %d tokens in %.1f ms = %.1f tok/s (cpu experts %.0f ms, slots %llu/%llu "
+                         "= %.0f%%)\n",
+                         bench_pp, ms, bench_pp / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms,
+                         (unsigned long long)E.stat_hit, (unsigned long long)tot,
+                         tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
             finish();
             return 0;
         }
