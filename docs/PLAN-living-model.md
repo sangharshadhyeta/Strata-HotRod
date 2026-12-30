@@ -960,6 +960,37 @@ map k=0) runs as the COMPARISON the design asks for. Step 28 (the detector trigg
 pass as last resort) and step 39b (the detector path on the share rule). Step 29 (the learned share) is superseded by
 step 38 (the learned n rule). The Second track (steps 30-32) is unchanged.
 
+### The return-map audit (orchestrator + worker, 30 Dec; full MMLU-Pro run, owner stopped it mid-NEW)
+
+The owner asked for Claude's 29-30 Dec return-map work to be rechecked; the orchestrator audited it from the raw
+artifacts, Claude answered (review-answer-30dec.md), and a fresh worker ran the full 125-question comparison
+(qrun/audit-report-30dec.md; PLAIN and OLD complete on all 125, NEW partial 93/125 — the owner stopped the run).
+
+Scores (verified against the saved files; match Claude's): full 125 — plain 115, old 110 (new incomplete);
+93-question overlap — plain 88, old 85, NEW 87. tok/q on the 93: plain 518, old 529, new 1260 (the new map's
+replies are ~2.4x longer). tok/s: plain 36.2, old 30.6, new 28.5 (PCIe reads gen4 x16 under load now).
+
+- NEW is NOT worse than OLD (87 vs 85, +2 net, within noise): new's 4 wins over old are genuine reasoning
+  differences (e.g. 11613 viscosity -> H correct where plain/old answer G); new's 3 losses are ALL the same
+  failure mode — a repeat loop to 20,000 tokens with no answer letter (1009, 1890, 10615). Old had 0 loops on the
+  93; plain and old each had 2 (113, 11803, the same two questions in both arms).
+- The OLD-map donor COSTS 5 vs plain on the full 125 (plain right/old wrong 5, reverse 0); new recovers only 2 of
+  those. No measured gain over plain.
+- q9064 (the previous new run's 46-token early stop) did NOT reproduce at temperature 0: the new map answers it
+  right (D, 116 tokens) — run-to-run variance, not a fixed property.
+- The held-out reply-text gain is real and donor-attributable (think.log: loss 0.6933->0.4792, first-guess
+  81.4->84.4%; shuffled-donor control 2.2998 vs new map 1.4837), and roles.py reproduces the next-word forced-pick
+  numbers exactly (Qwen's own thinking: off 0.612/86.6%, forced pick 0.632/83.2%, share rule 0.587/86.5%, shuffled
+  0.605; user text off 3.906 vs E_new 1.958). Claude's errors found in the audit: q12028 counted as a loop (it
+  stopped naturally, 19376 tok, 14 distinct lines — verbosity, not a loop), q9064 called a crash (an early stop,
+  finish=stop), and the truncated intersection scored as the full comparison (old ran 88/125, new 75, plain 76 —
+  deliberate, pending the owner's word on 125, which this run then supplied).
+- VERDICT (worker's, with the orchestrator's correction): do-not-install the reply-text map stands — new is not
+  worse than old, but neither beats plain; no measured gain over plain on answers. The new map's failure mode is
+  the repeat loop (3 of its losses), which is the loop-edge signal's territory (anti-loop nudge / step 39b), and
+  its replies are 2.4x longer. The donor's value on ANSWERS is not shown; its value on looping text IS (step 27b:
+  -0.41% loss on the loop stream).
+
 ### The share rule: donor experts by router confidence (owner, 28 Dec; built and on 8095)
 
 **Rule.** At host layers 14 and 18, per token, the two routers' picks compete for the same places.  From 8 host + 1 donor
