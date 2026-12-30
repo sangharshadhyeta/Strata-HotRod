@@ -1482,6 +1482,88 @@ __global__ void __launch_bounds__(128) grouped_mmvq_multi_kernel(const uint8_t* 
         for (int c = 0; c < n; ++c) y[(size_t)dr[c] * n_out + row] = s[c];
 }
 
+// The same grouped prompt launch for a short reduction (nb * ipb <= 32 calls, e.g. the expert up projection at
+// LAT 768 = 24 calls): 8 lanes per row (4 rows per warp, 16 rows per 128-thread block), so every lane works and
+// each lane issues ncalls / 8 calls; summed over the 8-lane sub-warp (xor 4, 2, 1).  Values agree to rounding
+// with grouped_mmvq_multi_kernel (different summation tree).  Block (x, y) = rows 16*blockIdx.x..+15 of expert y.
+template<int TY, int NC>
+__global__ void __launch_bounds__(128) grouped_mmvq_multi_sub8_kernel(const uint8_t* const* __restrict__ w_ptrs,
+                                                                     size_t row_bytes,
+                                                                     const block_q8_1* __restrict__ x,
+                                                                     float* __restrict__ y,
+                                                                     const int32_t* __restrict__ ncols,
+                                                                     const int32_t* __restrict__ acol,
+                                                                     const int32_t* __restrict__ dst,
+                                                                     int col_stride, int n_in, int n_out,
+                                                                     int x_row_blocks) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    const int e = blockIdx.y;
+    const uint8_t* wp = w_ptrs[e];
+    const int n = ncols[e];
+    if (wp == nullptr || n <= 0) return;
+    const int lane = threadIdx.x & 31, sub = lane >> 3, t = lane & 7, warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 16 + warp * 4 + sub;
+    const bool ok = row < n_out;
+    const int row_c = ok ? row : n_out - 1;
+    const int nb = n_in / F::qk, ncalls = nb * F::ipb;
+    const uint8_t* wr = wp + (size_t) row_c * row_bytes;
+    int off[NC], dr[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int cc = c < n ? c : n - 1;
+        off[c] = acol[(size_t) e * col_stride + cc] * x_row_blocks;
+        dr[c] = dst[(size_t) e * col_stride + cc];
+    }
+    float s[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    for (int k = t; k < ncalls; k += 8) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = S::template load<false>(wr, kbx, iqs, nullptr);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o, 8);
+    }
+    if (t == 0 && ok)
+        for (int c = 0; c < n; ++c) y[(size_t) dr[c] * n_out + row] = s[c];
+}
+
+// One launch over several matrices that share one input column (the attention input projections: q, k, v, gate):
+// blockIdx.x covers the concatenated rows (4 rows per block, one warp each); w[m], y[m] (device arrays of n_mat
+// pointers), woff[m] (the first concatenated row of matrix m) and nout[m] (its output stride) describe them.
+// Matrix m's row lr of column c goes to y[m][c * nout[m] + lr].  The same row_dot as mmvq_multi_kernel.
+template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
+__global__ void __launch_bounds__(128) mmvq_shared_x_kernel(const uint8_t* const* __restrict__ w,
+                                                            const int32_t* __restrict__ woff,
+                                                            const int32_t* __restrict__ nout,
+                                                            float* const* __restrict__ y, int n_mat,
+                                                            size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                            int n_in, int total_rows) {
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= total_rows) return;
+    int m = 0;
+    for (int i = 1; i < n_mat; ++i) m += (row >= woff[i]);
+    const int lr = row - woff[m];
+    const int lane = threadIdx.x;
+    const int nb = n_in / Fmt<TY>::qk, xb = n_in / 32;
+    const uint8_t* wr = w[m] + (size_t) lr * row_bytes;
+    int off[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) off[c] = c * xb;
+    float s[NC];
+    row_dot_multi<TY, NC, true, STAGE_GRID>(wr, x, off, NC, nb, lane, s, s_grid);
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (lane == c) y[m][(size_t) c * nout[m] + lr] = s[c];
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -2765,6 +2847,8 @@ void launch_mmvq_multi_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* 
         case 4: mmvq_multi_kernel<TY, 4, STAGE_GRID, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 4); break;
         case 5: mmvq_multi_kernel<TY, 5, STAGE_GRID, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 5); break;
         case 6: mmvq_multi_kernel<TY, 6, STAGE_GRID, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 6); break;
+        case 7: mmvq_multi_kernel<TY, 7, STAGE_GRID, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 7); break;
+        case 8: mmvq_multi_kernel<TY, 8, STAGE_GRID, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 8); break;
         default:
             if (ncols <= 1) mmvq_multi_kernel<TY, 1, STAGE_GRID, false><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
             else mmvq_multi_kernel<TY, 8, STAGE_GRID, false><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, ncols);
@@ -3709,6 +3793,30 @@ void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, 
     check("iq_grouped");
 }
 
+template<int TY>
+void launch_grouped_multi(bool sub8, dim3 grid, dim3 grid8, cudaStream_t s, const uint8_t* const* W, size_t rb,
+                          const block_q8_1* X, float* y, const int32_t* ncols, const int32_t* acol,
+                          const int32_t* dst, int col_stride, int n_in, int n_out, int x_row_blocks, int nc) {
+    if (sub8) {
+        switch (nc) {
+            case 1: grouped_mmvq_multi_sub8_kernel<TY, 1><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 2: grouped_mmvq_multi_sub8_kernel<TY, 2><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 3: grouped_mmvq_multi_sub8_kernel<TY, 3><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 4: grouped_mmvq_multi_sub8_kernel<TY, 4><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            default: grouped_mmvq_multi_sub8_kernel<TY, 8><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+        }
+    } else {
+        const dim3 block(32, 4);
+        switch (nc) {
+            case 1: grouped_mmvq_multi_kernel<TY, 1><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 2: grouped_mmvq_multi_kernel<TY, 2><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 3: grouped_mmvq_multi_kernel<TY, 3><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 4: grouped_mmvq_multi_kernel<TY, 4><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            default: grouped_mmvq_multi_kernel<TY, 8><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+        }
+    }
+}
+
 void iq_grouped_multi(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* ncols,
                       const int32_t* acol, const int32_t* dst, int col_stride, int n_in, int n_out, int n_experts,
                       int x_row_blocks, int nc, void* stream) {
@@ -3717,33 +3825,15 @@ void iq_grouped_multi(int t, const void* const* w_ptrs, const void* x_q8_1, floa
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t* const*) w_ptrs;
     const auto* X = (const block_q8_1*) x_q8_1;
-    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts), block(32, 4);
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts);
+    const dim3 grid8((unsigned) ((n_out + 15) / 16), (unsigned) n_experts);
     switch (t) {
 #define STRATA_MMVQ_GM(T) \
     case T: \
         if constexpr (kSplit<T>) { \
-            switch (nc) { \
-                case 1: \
-                    grouped_mmvq_multi_kernel<T, 1><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, \
-                                                                            n_in, n_out, x_row_blocks); \
-                    break; \
-                case 2: \
-                    grouped_mmvq_multi_kernel<T, 2><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, \
-                                                                            n_in, n_out, x_row_blocks); \
-                    break; \
-                case 3: \
-                    grouped_mmvq_multi_kernel<T, 3><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, \
-                                                                            n_in, n_out, x_row_blocks); \
-                    break; \
-                case 4: \
-                    grouped_mmvq_multi_kernel<T, 4><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, \
-                                                                            n_in, n_out, x_row_blocks); \
-                    break; \
-                default: \
-                    grouped_mmvq_multi_kernel<T, 8><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, \
-                                                                            n_in, n_out, x_row_blocks); \
-                    break; \
-            } \
+            const int ncalls = (n_in / Fmt<T>::qk) * Fmt<T>::ipb; \
+            launch_grouped_multi<T>(ncalls <= 32, grid, grid8, s, W, rb, X, y, ncols, acol, dst, col_stride, n_in, \
+                                    n_out, x_row_blocks, nc); \
             break; \
         } \
         std::fprintf(stderr, "iq_grouped_multi: type %d is not supported\n", t); \
@@ -3753,6 +3843,69 @@ void iq_grouped_multi(int t, const void* const* w_ptrs, const void* x_q8_1, floa
         default: std::fprintf(stderr, "iq_grouped_multi: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_grouped_multi");
+}
+
+template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
+void launch_shared_x_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* const* W, const int32_t* woff,
+                        const int32_t* nout, float* const* Y, int n_mat, size_t rb, const block_q8_1* X, int n_in,
+                        int total_rows, int ncols) {
+    switch (ncols) {
+        case 1: mmvq_shared_x_kernel<TY, 1, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 2: mmvq_shared_x_kernel<TY, 2, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 3: mmvq_shared_x_kernel<TY, 3, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 4: mmvq_shared_x_kernel<TY, 4, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 5: mmvq_shared_x_kernel<TY, 5, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 6: mmvq_shared_x_kernel<TY, 6, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 7: mmvq_shared_x_kernel<TY, 7, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        default: mmvq_shared_x_kernel<TY, 8, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+    }
+}
+
+template<int TY>
+void launch_shared_x(const uint8_t* const* W, const int32_t* woff, const int32_t* nout, float* const* Y, int n_mat,
+                     size_t rb, const block_q8_1* X, int n_in, int total_rows, int ncols, cudaStream_t s) {
+    const dim3 grid((unsigned) ((total_rows + 3) / 4)), block(32, 4);
+    if constexpr (!kSplit<TY>) {
+        std::fprintf(stderr, "iq_mmvq_shared_x: type is not supported\n");
+        std::exit(1);
+    } else if constexpr (kStageIqGrid<TY>) {
+        if (!g_stage_grid_mmvq) {
+            launch_shared_x_nc<TY, false>(grid, block, s, W, woff, nout, Y, n_mat, rb, X, n_in, total_rows, ncols);
+            return;
+        }
+        launch_shared_x_nc<TY, true>(grid, block, s, W, woff, nout, Y, n_mat, rb, X, n_in, total_rows, ncols);
+    } else {
+        launch_shared_x_nc<TY, false>(grid, block, s, W, woff, nout, Y, n_mat, rb, X, n_in, total_rows, ncols);
+    }
+}
+
+void iq_mmvq_shared_x(int t, const void* const* w_ptrs, const int32_t* woff, const int32_t* n_out, float* const* y_ptrs,
+                      int n_mat, const void* x_q8_1, int n_in, int total_rows, int ncols, void* stream) {
+    if (n_mat <= 0 || total_rows <= 0) return;
+    if (ncols > 8) ncols = 8;   // the engine never exceeds its TMAX (8) columns
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t* const*) w_ptrs;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    switch (t) {
+#define STRATA_MMVQ_SX(T) \
+    case T: \
+        launch_shared_x<T>(W, woff, n_out, y_ptrs, n_mat, rb, X, n_in, total_rows, ncols, s); \
+        break;
+        STRATA_MMVQ_FMTS(STRATA_MMVQ_SX)
+#undef STRATA_MMVQ_SX
+        default: std::fprintf(stderr, "iq_mmvq_shared_x: type %d is not supported\n", t); std::exit(1);
+    }
+    check("iq_mmvq_shared_x");
+}
+
+bool iq_split_supported(int t) noexcept {
+    switch (t) {
+#define STRATA_SP(T) case T: return kSplit<T>;
+        STRATA_MMVQ_FMTS(STRATA_SP)
+#undef STRATA_SP
+        default: return false;
+    }
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {

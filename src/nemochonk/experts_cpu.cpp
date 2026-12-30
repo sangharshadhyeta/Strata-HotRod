@@ -16,8 +16,8 @@ void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* id
     const int lat = e.latent, nff = e.ff;
     const size_t aq_stride = (size_t)(lat / 256) * 73;
     const size_t fq_stride = (size_t)(nff / 256) * 73;
-    const int up_chunk = 256;   // rows per (task, chunk) piece of the up projection
-    const int dn_chunk = 128;   // rows per (task, chunk) piece of the down projection
+    const int up_chunk = 128;   // rows per (task, chunk) piece of the up projection (4096 x 768 = 32 x 98K weights)
+    const int dn_chunk = 48;    // rows per (task, chunk) piece of the down projection (768 x 4096 = 16 x 196K weights)
     const int up_pieces = (nff + up_chunk - 1) / up_chunk;
     const int dn_pieces = (lat + dn_chunk - 1) / dn_chunk;
     if (threads < 1) threads = 1;

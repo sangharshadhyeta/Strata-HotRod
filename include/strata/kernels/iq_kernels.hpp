@@ -43,6 +43,16 @@ void iq_grouped_multi(int ggml_type, const void* const* w_ptrs, const void* x_q8
                       const int32_t* ncols, const int32_t* acol, const int32_t* dst, int col_stride, int n_in,
                       int n_out, int n_experts, int x_row_blocks, int nc, void* stream);
 
+/// Several matrices sharing one input column (the attention input projections): blockIdx.x covers the
+/// concatenated rows of the n_mat matrices described by DEVICE arrays w_ptrs, woff (first concatenated row of
+/// each matrix) and n_out (its output stride), writing matrix m's row lr of column c to y_ptrs[m][c*n_out[m]+lr].
+/// Same row_dot as iq_mmvq, so the results are bitwise those of the per-matrix calls.
+void iq_mmvq_shared_x(int ggml_type, const void* const* w_ptrs, const int32_t* woff, const int32_t* n_out,
+                      float* const* y_ptrs, int n_mat, const void* x_q8_1, int n_in, int total_rows, int ncols,
+                      void* stream);
+/// Whether iq_mmvq_shared_x / iq_grouped_multi have the row-split kernels for this type (the i-quants).
+bool iq_split_supported(int ggml_type) noexcept;
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale = nullptr);

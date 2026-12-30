@@ -34,6 +34,11 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
 * **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
   decode is one token.  With `--expert-slots 0` a prompt chunk runs all its routed experts on the CPU pool.
+  With slots, a prompt chunk routes on the device too (`k_route_topk_t`: one block per token, the weights to
+  device memory, the ids and the latent rows to pinned memory, one publish flag per token) so the host builds
+  the expert buckets without a stream sync while the GPU runs the shared expert; the resident experts run in
+  `iq_grouped_multi` (bucketed by column count, 8-lane rows for the short up projection) and the misses on the
+  CPU pool at the same time.
 * **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 700 MiB
   reserve; `0` = none).  Each slot holds one expert's up and down matrices; on decode the selected experts in
   slots run on the GPU (`iq_grouped`, one launch for all resident experts of the layer, a null-pointer mask for
@@ -42,7 +47,8 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   `strata nemo --expert-profile-save` writes); `--expert-profile-save FILE` writes the routing counts of the run.
   An admission stages the expert in pinned memory and copies it to its slot on a second stream (a worker
   thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
-  `forward` orders every copy before the compute stream.
+  `forward` orders every completed copy before the compute stream (non-blocking: a prompt chunk that queues
+  hundreds of admissions never waits for the worker; experts whose copy is still in flight run on the CPU).
 * **CUDA graphs for decode** (T == 1, position < 2048; `--no-graph` turns them off): per layer a `pre` graph
   (attention, hyper-connection writes, router and latent; the whole FFN for a dense / no-FFN layer), and a
   `tail` graph (combine .. hc_write).  **Routing runs on the device** (`k_route_topk`, inside the pre graph):
@@ -50,11 +56,18 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   ids go to pinned memory with a flag, so the host only spins for them, runs the CPU misses (while the GPU
   runs the shared expert and the grouped experts) and queues the tail.  No stream sync between the router and
   the experts.
+* **Merged attention projections**: the four input projections of a layer (q, k, v, gate / aq, ak, av, iq_k)
+  share `n_in = H`, so when their quant types match they run in one launch over the concatenated rows
+  (`iq_mmvq_shared_x`, bitwise the same row dots as the per-matrix calls).
 * **`--bench-gpu N`**: GPU-side diagnostic.  Times single dense matvecs (`quantize + mmvq`), the shared +
-  grouped experts of one MoE layer, and the whole decode graph sequence with no host syncs, and prints the
-  GB/s of the bytes each reads.
+  grouped experts of one MoE layer, the prompt-chunk pieces at 8 columns (`pp_gdp_attn`, `pp_dsa_attn`,
+  `pp_shexp`, `pp_ffn_dense`, `pp_exp_up8`, `pp_exp_dn8`), and the whole decode graph sequence with no host
+  syncs, and prints the GB/s of the bytes each reads.
 * **`--bench-tg` warm-up**: the first tokens also fill the slots; `--bench-warmup N` (default 1) runs N tokens
   before timing, and the line prints route / admission time, the slot hit rate and the captured `pre` graph count.
+* **`--bench-pp`** prints the CPU expert time, the routing wait, admission and drain time and the slot hit rate;
+  `--bench-pp-varied` uses varied token ids (the default repeats token 1, so every chunk routes to the same ten
+  experts per layer and the hit rate is ~100%; varied ids show the real prompt hit rate and miss cost).
 
 ## Build
 
