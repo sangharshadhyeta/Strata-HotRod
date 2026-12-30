@@ -1922,7 +1922,7 @@ struct Engine {
     std::vector<GdpState> gdp;
     std::vector<DsaState> dsa;
 
-    // GPU expert slots: per MoE layer, `n_slots` experts resident in VRAM (up then down, `stride` bytes apart);
+    // GPU expert slots: each MoE layer owns a bounded allocation (up then down, `stride` bytes apart);
     // slot_of[e] is the slot holding expert e or -1.  Filled from a STRP profile or on first use.
     struct SlotLayer {
         uint8_t* base = nullptr;
@@ -1936,9 +1936,15 @@ struct Engine {
         int last_decay = 0;
         int eviction_epoch = -1, evictions = 0;
         int next = 0;
+        int capacity() const { return (int)ready.size(); }
     };
     std::vector<SlotLayer> slots;
-    int n_slots = 0;
+    int n_slots = 0; // uniform-equivalent budget, NOT the per-layer address bound
+    size_t expert_cache_bytes() const {
+        size_t bytes = 0;
+        for (const auto& sl : slots) bytes += (size_t)sl.capacity() * sl.stride;
+        return bytes;
+    }
     bool adaptive_cache = true;
     bool freeze_slots = false;  // diagnostic: preserve the identical resident set across parity passes
     int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
@@ -2285,7 +2291,8 @@ struct Engine {
     static size_t align256(size_t v) { return (v + 255) / 256 * 256; }
 
     // GPU expert slots per MoE layer: size after dense weights and KV, respecting the configured reserve.
-    void init_slots(int want, int reserve_mib, double expert_vram_gib) {
+    void init_slots(int want, int reserve_mib, double expert_vram_gib,
+                    const std::vector<uint32_t>& profile_counts, bool weighted) {
         slots.assign(NL, SlotLayer{});
         int nmoe = 0;
         size_t per_round = 0;
@@ -2316,19 +2323,81 @@ struct Engine {
         }
         n_slots = S;
         if (S == 0) return;
+        std::vector<int> layer_slots(NL, 0);
         for (int i = 0; i < NL; ++i)
-            if (slots[i].stride) {
-                slots[i].ready.assign((size_t)S, 0);
-                slots[i].slot_expert.assign((size_t)S, -1);
-                slots[i].last_use.assign((size_t)S, -1);
-                slots[i].misses.assign(NE, 0);
-                slots[i].heat.assign(NE, 0);
+            if (slots[i].stride) layer_slots[i] = S;
+        if (weighted && want < 0 && profile_counts.size() == (size_t)NL * NE) {
+            // Reallocate the SAME uniform-equivalent budget, not more VRAM.
+            // Reserve half the uniform capacity for every layer and cap the
+            // profile allocation at twice uniform to limit overfitting.
+            // Optimize marginal observed expert accesses per byte.
+            const size_t budget = (size_t)S * per_round;
+            size_t used = 0;
+            const int floor = std::max(1, S / 2), ceiling = std::min(NE, S * 2);
+            std::vector<std::vector<uint32_t>> ranked(NL);
+            uint64_t total = 0, uniform_hits = 0;
+            for (int i = 0; i < NL; ++i) {
+                if (!slots[i].stride) continue;
+                const auto first = profile_counts.begin() + (size_t)i * NE;
+                auto& c = ranked[i];
+                c.assign(first, first + NE);
+                std::sort(c.begin(), c.end(), std::greater<uint32_t>());
+                total += std::accumulate(c.begin(), c.end(), uint64_t{0});
+                uniform_hits += std::accumulate(c.begin(), c.begin() + S, uint64_t{0});
+                // An unsampled layer keeps its full uniform reservation.
+                layer_slots[i] = c[0] ? floor : S;
+                used += (size_t)layer_slots[i] * slots[i].stride;
             }
+            for (;;) {
+                int best = -1;
+                double score = -1.0;
+                for (int i = 0; i < NL; ++i) {
+                    if (ranked[i].empty() || layer_slots[i] >= (ranked[i][0] ? ceiling : S) ||
+                        slots[i].stride > budget - used) continue;
+                    const double marginal = (double)ranked[i][layer_slots[i]] / slots[i].stride;
+                    // Prefer returning unused capacity towards uniform over
+                    // allocating extra zero-count slots to one layer.
+                    if (marginal > score || (marginal == score && best >= 0 && layer_slots[i] < layer_slots[best])) {
+                        best = i;
+                        score = marginal;
+                    }
+                }
+                if (best < 0) break;
+                ++layer_slots[best];
+                used += slots[best].stride;
+            }
+            uint64_t weighted_hits = 0;
+            int lo = NE, hi = 0, sum = 0;
+            for (int i = 0; i < NL; ++i) {
+                if (!slots[i].stride) continue;
+                lo = std::min(lo, layer_slots[i]); hi = std::max(hi, layer_slots[i]);
+                sum += layer_slots[i];
+                weighted_hits += std::accumulate(ranked[i].begin(), ranked[i].begin() + layer_slots[i], uint64_t{0});
+            }
+            // Different slot byte sizes make the marginal greedy allocation
+            // approximate. Never use a plan worse on its source profile.
+            if (weighted_hits < uniform_hits || !total) {
+                for (int i = 0; i < NL; ++i)
+                    if (slots[i].stride) layer_slots[i] = S;
+                std::fprintf(stderr, "nemochonk: profile layout: uniform fallback\n");
+            } else {
+                std::fprintf(stderr, "nemochonk: profile layout: %d..%d slots/layer (total %d, %.1f MiB), "
+                             "profile coverage %.2f%% -> %.2f%%\n", lo, hi, sum, (double)used / (1 << 20),
+                             100.0 * uniform_hits / total, 100.0 * weighted_hits / total);
+            }
+        }
         for (int i = 0; i < NL; ++i) {
-            if (!slots[i].stride) continue;
+            const int cap = layer_slots[i];
+            if (!cap) continue;
+            SlotLayer& sl = slots[i];
+            sl.ready.assign((size_t)cap, 0);
+            sl.slot_expert.assign((size_t)cap, -1);
+            sl.last_use.assign((size_t)cap, -1);
+            sl.misses.assign(NE, 0);
+            sl.heat.assign(NE, 0);
             uint8_t* p = nullptr;
-            CK(cudaMalloc(&p, (size_t)S * slots[i].stride));
-            slots[i].base = p;
+            CK(cudaMalloc(&p, (size_t)cap * sl.stride));
+            sl.base = p;
         }
     }
 
@@ -2365,7 +2434,7 @@ struct Engine {
         }
         const int s = sl.slot_of[(size_t)e];
         if (s >= 0) {
-            if (s >= n_slots || sl.slot_expert[(size_t)s] != e)
+            if (s >= sl.capacity() || sl.slot_expert[(size_t)s] != e)
                 throw std::runtime_error("nemochonk: inconsistent expert residency mapping");
             if (sl.ready[(size_t)s]) {
                 sl.last_use[(size_t)s] = token_no;
@@ -2378,14 +2447,14 @@ struct Engine {
         sl.misses[(size_t)e] = mc;
         int ns = -1;
         bool evict = false;
-        if (sl.next < n_slots) {
+        if (sl.next < sl.capacity()) {
             ns = sl.next++;
         } else if (adaptive_cache ? (sl.heat[(size_t)e] >= 2 && sl.evictions < 2) : mc >= 2) {
             // Prefer colder residents; hysteresis and a per-pass DMA cap avoid lifetime-miss LRU churn.
             // All current routes and in-flight copies remain protected by the existing eviction rules.
             int best = -1, best_use = token_no;
             int best_heat = 65536;
-            for (int k = 0; k < n_slots; ++k) {
+            for (int k = 0; k < sl.capacity(); ++k) {
                 if (!sl.ready[(size_t)k] || sl.last_use[(size_t)k] >= token_no) continue;
                 const int old = sl.slot_expert[(size_t)k];
                 const int heat = adaptive_cache && old >= 0 ? sl.heat[(size_t)old] : 0;
@@ -2408,6 +2477,12 @@ struct Engine {
             }
         }
         if (ns < 0) return -1;
+        enqueue_slot(li, e, ns, evict);
+        return -1;
+    }
+
+    void enqueue_slot(int li, int e, int ns, bool evict) {
+        SlotLayer& sl = slots[li];
         sl.slot_of[(size_t)e] = (int16_t)ns;
         sl.slot_expert[(size_t)ns] = e;
         sl.ready[(size_t)ns] = 0;
@@ -2417,7 +2492,27 @@ struct Engine {
             admit_q.push_back(AdmitReq{li, e, ns, evict});
         }
         admit_cv.notify_one();
-        return -1;
+    }
+
+    // During cold prompt reading, admit the most requested missing experts
+    // first instead of filling VRAM in token order. No in-use slot is evicted
+    // here; all newly queued routes still run on the CPU until the next drain.
+    void prime_prompt_slots(int li, const int32_t* ids, int n) {
+        SlotLayer& sl = slots[li];
+        if (!adaptive_cache || freeze_slots || !sl.base || sl.next >= sl.capacity()) return;
+        int freq[NE] = {};
+        for (int k = 0; k < n; ++k) {
+            const int e = ids[k]; // protect_routes has already validated IDs
+            if (sl.slot_of[(size_t)e] < 0) ++freq[e];
+        }
+        std::vector<int> order;
+        for (int e = 0; e < NE; ++e)
+            if (freq[e]) order.push_back(e);
+        const int take = std::min((int)order.size(), sl.capacity() - sl.next);
+        std::partial_sort(order.begin(), order.begin() + take, order.end(),
+            [&](int a, int b) { return freq[a] != freq[b] ? freq[a] > freq[b] : a < b; });
+        for (int k = 0; k < take; ++k)
+            enqueue_slot(li, order[k], sl.next++, false);
     }
 
     void admit_worker() {
@@ -2500,7 +2595,7 @@ struct Engine {
             CK(state);
             CK(cudaStreamWaitEvent(stream, a.ev));
             SlotLayer& sl = slots[a.li];
-            if (a.s < 0 || a.s >= n_slots || a.e < 0 || a.e >= NE ||
+            if (a.s < 0 || a.s >= sl.capacity() || a.e < 0 || a.e >= NE ||
                 sl.slot_of[(size_t)a.e] != a.s || sl.slot_expert[(size_t)a.s] != a.e)
                 throw std::runtime_error("nemochonk: stale expert admission");
             uint8_t* base = sl.base + (size_t)a.s * sl.stride;
@@ -2592,8 +2687,8 @@ struct Engine {
     }
 
     // STRP v1 (the reference decoder's format: "STRP", {1, 40, 512, n, n}, n pairs (block, expert), counts[40*512]):
-    // stage the top `n_slots` experts of every MoE layer by routing count.
-    bool load_profile(const std::string& path, std::string& err) {
+    // Read once before slot sizing; separate profile parsing from GPU staging.
+    static bool read_profile(const std::string& path, std::vector<uint32_t>& cnt, std::string& err) {
         std::ifstream f(path, std::ios::binary);
         if (!f) {
             err = "cannot open profile " + path;
@@ -2609,19 +2704,23 @@ struct Engine {
             return false;
         }
         f.seekg(24 + (std::streamoff)hdr[3] * 4);
-        std::vector<uint32_t> cnt((size_t)NL * NE, 0);
+        cnt.assign((size_t)NL * NE, 0);
         f.read(reinterpret_cast<char*>(cnt.data()), (std::streamsize)cnt.size() * 4);
         if (!f) {
             err = "truncated STRP profile: " + path;
             return false;
         }
+        return true;
+    }
+
+    void warm_profile(const std::vector<uint32_t>& cnt) {
         for (int i = 0; i < NL; ++i) {
             const Layer& L = m->layers[i];
             if (L.ffn != 2 || !slots[i].base) continue;
             const uint32_t* c = cnt.data() + (size_t)i * NE;
             std::vector<int> order(NE);
             std::iota(order.begin(), order.end(), 0);
-            const int take = std::min(n_slots, NE);
+            const int take = slots[i].capacity();
             std::partial_sort(order.begin(), order.begin() + take, order.end(),
                               [&](int a, int b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
             for (int k = 0; k < take; ++k) {
@@ -2629,7 +2728,6 @@ struct Engine {
                 slot_for(i, order[k]);
             }
         }
-        return true;
     }
 
     bool save_profile(const std::string& path) {
@@ -3090,6 +3188,7 @@ struct Engine {
     void moe_prompt_gpu(const Layer& L, int li, int T) {
         if (T < 1 || T > chunk_capacity) throw std::runtime_error("nemochonk: invalid prompt microbatch");
         protect_routes(li, h_route_ids.data(), T * TOPK);
+        prime_prompt_slots(li, h_route_ids.data(), T * TOPK);
         const bool use_mmq = expert_mmq(prefill_kernel) && T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
                                          can_mmq(L.down_exps.type, LAT, FF, true);
         const int group_cap = use_mmq ? TDEFAULT : TLEGACY;
@@ -3621,7 +3720,7 @@ struct Engine {
             }
             if (gdp_moe >= 0 && slots[gdp_moe].base) {
                 const Layer& L = m->layers[gdp_moe];
-                const int nsl = std::max(1, n_slots);
+                const int nsl = slots[gdp_moe].capacity();
                 for (int e = 0; e < TOPK; ++e) {
                     uint8_t* base = slots[gdp_moe].base + (size_t)(e % nsl) * slots[gdp_moe].stride;
                     p_gm_up[e] = base + slots[gdp_moe].up_off;
@@ -3651,19 +3750,19 @@ struct Engine {
                 });
             }
         }
-        // every layer's residency table maps expert e to slot e % n_slots, so the replay runs ten distinct
+        // every layer's residency table maps expert e to slot e % layer capacity, so the replay runs ten distinct
         // experts per MoE layer (no L2 reuse of one slot)
         std::vector<uint8_t*> tab((size_t)NE);
         for (int li = 0; li < NL; ++li) {
             if (m->layers[li].ffn != 2) continue;
             uint8_t* base = slots[li].base;
             for (int e = 0; e < NE; ++e) {
-                const size_t s = base ? (size_t)(e % std::max(1, n_slots)) : 0;
+                const size_t s = base ? (size_t)(e % slots[li].capacity()) : 0;
                 tab[(size_t)e] = base ? base + s * slots[li].stride + slots[li].up_off : nullptr;
             }
             CK(cudaMemcpy(d_up_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
             for (int e = 0; e < NE; ++e) {
-                const size_t s = base ? (size_t)(e % std::max(1, n_slots)) : 0;
+                const size_t s = base ? (size_t)(e % slots[li].capacity()) : 0;
                 tab[(size_t)e] = base ? base + s * slots[li].stride + slots[li].dn_off : nullptr;
             }
             CK(cudaMemcpy(d_dn_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
@@ -3678,7 +3777,7 @@ struct Engine {
             timeit("moe_gpu", b, [&] { moe_gpu(LM); });
             // the grouped launches alone, walking the slots so the reads come from VRAM (no L2 reuse)
             if (slots[moe_li].base) {
-                const int nsl = std::max(1, n_slots);
+                const int nsl = slots[moe_li].capacity();
                 auto rot = [&](const char* name, bool up, bool down, double rb) {
                     CK(cudaStreamSynchronize(stream));
                     CK(cudaEventRecord(e0, stream));
@@ -4056,8 +4155,7 @@ struct Serve {
 
     void run() {
         char buf[128];
-        size_t cache_bytes = 0;
-        for (const auto& sl : E.slots) cache_bytes += (size_t)E.n_slots * sl.stride;
+        const size_t cache_bytes = E.expert_cache_bytes();
         std::snprintf(buf, sizeof buf, "INFO arch=nemochonk context=%d expert_slots=%d expert_cache_mib=%zu",
                       E.ctx, E.n_slots, cache_bytes >> 20);
         out(buf);
@@ -4111,7 +4209,7 @@ struct Serve {
 
 int strata::nemochonk::run(int argc, char** argv) {
     try {
-        std::string model_path, profile, profile_save;
+        std::string model_path, profile, profile_save, cache_layout = "auto";
         int ctx = 8192, chunk = TDEFAULT, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         int reserve_mib = 512;
@@ -4172,6 +4270,11 @@ int strata::nemochonk::run(int argc, char** argv) {
                 else throw std::runtime_error("--expert-host must be mmap or ram");
             }
             else if (a == "--bench-prefix") bench_prefix = std::stoi(val());
+            else if (a == "--expert-cache-layout") {
+                cache_layout = val();
+                if (cache_layout != "auto" && cache_layout != "uniform" && cache_layout != "profile")
+                    throw std::runtime_error("--expert-cache-layout must be auto, uniform or profile");
+            }
             else if (a == "--expert-cache-policy") {
                 const std::string v = val();
                 if (v == "adaptive") adaptive_cache = true;
@@ -4267,13 +4370,19 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
         if (test_products) return test_mmq_products(E, model);
-        E.init_slots(expert_slots, reserve_mib, expert_vram_gib);
+        if (cache_layout == "profile" && (profile.empty() || expert_slots >= 0))
+            throw std::runtime_error("profile expert-cache layout requires --expert-profile and --expert-cache auto");
+        std::vector<uint32_t> profile_counts;
         if (!profile.empty()) {
             std::string perr;
-            if (!E.load_profile(profile, perr)) {
+            if (!Engine::read_profile(profile, profile_counts, perr)) {
                 std::fprintf(stderr, "nemochonk: %s\n", perr.c_str());
                 return 2;
             }
+        }
+        E.init_slots(expert_slots, reserve_mib, expert_vram_gib, profile_counts, cache_layout != "uniform");
+        if (!profile_counts.empty()) {
+            E.warm_profile(profile_counts);
             E.finish_admissions();
         }
         static const char* const kv_names[] = {"f32", "fp16", "int8", "q4_0", "k8v4"};
@@ -4281,7 +4390,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::fprintf(stderr,
                      "nemochonk: KV %.0f MiB %s (context %d, %d B/token), threads %d, %d GPU expert slots per MoE layer%s\n",
                      (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, threads, E.n_slots,
-                     profile.empty() ? " (first use)" : " (from profile)");
+                     profile.empty() ? " (first use)" : " (uniform-equivalent profile budget)");
+        std::fprintf(stderr, "nemochonk: expert cache %.1f MiB allocated\n", (double)E.expert_cache_bytes() / (1 << 20));
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
                      adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy",
                      prefill_name(prefill_kernel), chunk_rows);

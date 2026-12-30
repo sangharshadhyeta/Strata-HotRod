@@ -222,6 +222,10 @@ mixed signs and guard words around the output; it does not load model weights:
 build/strata --native "$MODEL" --test-dsa-topk
 ```
 
+With a STRP routing profile, `--expert-cache auto` automatically distributes the same uniform-equivalent VRAM budget across layers by marginal observed expert access count per byte. Every sampled layer retains at least half its uniform allocation and has at most twice that allocation; unsampled layers keep their uniform slots. `--expert-cache-layout uniform` restores equal per-layer capacity, and `profile` explicitly requests the adaptive layout. Fixed numeric `--expert-cache N` remains uniform. Startup logs report estimated coverage on the supplied profile, not a guarantee on unseen prompts.
+
+On a cold prompt, the adaptive cache fills free slots in descending route frequency for the current batch, rather than first-token order. This only changes future residency; pending copies continue to use CPU experts and no in-use slot is overwritten.
+
 The default native expert-cache policy is now `adaptive`: decay route frequencies every 64
 forward passes, admit over a colder resident only with a two-hit margin, and cap evictions to
 two per layer per forward pass. The previous lifetime-miss/LRU policy remains available via
