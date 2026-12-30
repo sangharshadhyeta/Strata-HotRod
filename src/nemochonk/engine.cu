@@ -772,6 +772,10 @@ struct Engine {
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
     void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
     int32_t* d_dst_row = nullptr;
+    // pinned host staging for the per-layer small transfers (pageable cudaMemcpyAsync syncs the stream)
+    float *p_router = nullptr, *p_latent = nullptr, *p_wts = nullptr, *p_combine = nullptr, *p_streams = nullptr;
+    void **p_up = nullptr, **p_dn = nullptr;
+    int32_t* p_dst = nullptr;
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
     std::vector<int32_t> h_cpu_ids;
     // slot hit/miss counters for --bench-tg
@@ -844,6 +848,19 @@ struct Engine {
         d_up_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dn_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dst_row = dalloc_t<int32_t>((size_t)TOPK);
+        auto pin = [](size_t bytes) -> void* {
+            void* p = nullptr;
+            CK(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+            return p;
+        };
+        p_router = (float*)pin((size_t)TMAX * NE * 4);
+        p_latent = (float*)pin((size_t)TMAX * LAT * 4);
+        p_wts = (float*)pin((size_t)TMAX * TOPK * 4);
+        p_combine = (float*)pin((size_t)TMAX * LAT * 4);
+        p_streams = (float*)pin((size_t)TMAX * 3 * H * 4);
+        p_up = (void**)pin((size_t)TOPK * sizeof(void*));
+        p_dn = (void**)pin((size_t)TOPK * sizeof(void*));
+        p_dst = (int32_t*)pin((size_t)TOPK * 4);
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -1086,7 +1103,7 @@ struct Engine {
         ce.latent = LAT;
         ce.ff = FF;
         ce.topk = n;
-        run_cpu_experts(ce, h_latent.data(), ids, h_parts.data(), T, threads, h_aq.data(), h_fq.data(), h_ff.data());
+        run_cpu_experts(ce, p_latent, ids, h_parts.data(), T, threads, h_aq.data(), h_fq.data(), h_ff.data());
         stat_cpu_ms += ms_since(c0);
     }
 
@@ -1095,8 +1112,8 @@ struct Engine {
         // feeds the router and latent_down (llama.cpp build_moe(cur, routed, il))
         mm(L.gate_inp, d_rx, T, d_router);
         mm(L.latent_down, d_rx, T, d_latent);
-        CK(cudaMemcpyAsync(h_router.data(), d_router, (size_t)T * NE * 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaMemcpyAsync(h_latent.data(), d_latent, (size_t)T * LAT * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaMemcpyAsync(p_router, d_router, (size_t)T * NE * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaMemcpyAsync(p_latent, d_latent, (size_t)T * LAT * 4, cudaMemcpyDeviceToHost, stream));
         const auto s0 = Clock::now();
         CK(cudaStreamSynchronize(stream));
         stat_sync_ms += ms_since(s0);
@@ -1106,7 +1123,7 @@ struct Engine {
         mm(L.down_shexp, d_y, T, d_u);
         // routing on the host: sigmoid, + bias, top-10, weights / sum * scale
         for (int t = 0; t < T; ++t) {
-            const float* rl = h_router.data() + (size_t)t * NE;
+            const float* rl = p_router + (size_t)t * NE;
             float prob[NE], score[NE];
             int ids[NE];
             for (int e = 0; e < NE; ++e) {
@@ -1122,7 +1139,7 @@ struct Engine {
             sum = std::max(sum, 6.103515625e-5f);
             for (int k = 0; k < TOPK; ++k) {
                 h_route_ids[(size_t)t * TOPK + k] = ids[k];
-                h_route_w[(size_t)t * TOPK + k] = prob[ids[k]] / sum * m->expert_scale;
+                p_wts[(size_t)t * TOPK + k] = prob[ids[k]] / sum * m->expert_scale;
                 ++counts[(size_t)li * NE + ids[k]];
             }
         }
@@ -1144,20 +1161,17 @@ struct Engine {
             }
             stat_hit += (uint64_t)ngpu;
             stat_miss += (uint64_t)ncpu;
-            CK(cudaMemcpyAsync(d_wts, h_route_w.data(), (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(d_wts, p_wts, (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
             if (ngpu > 0) {
-                void* h_up[TOPK];
-                void* h_dn[TOPK];
-                int32_t h_dst[TOPK];
                 for (int i = 0; i < ngpu; ++i) {
                     uint8_t* base = slots[li].base + (size_t)gpu_s[i] * slots[li].stride;
-                    h_up[i] = base + slots[li].up_off;
-                    h_dn[i] = base + slots[li].dn_off;
-                    h_dst[i] = gpu_k[i];
+                    p_up[i] = base + slots[li].up_off;
+                    p_dn[i] = base + slots[li].dn_off;
+                    p_dst[i] = gpu_k[i];
                 }
-                CK(cudaMemcpyAsync(d_up_ptrs, h_up, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_dn_ptrs, h_dn, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_dst_row, h_dst, (size_t)ngpu * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_up_ptrs, p_up, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_dn_ptrs, p_dn, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_dst_row, p_dst, (size_t)ngpu * 4, cudaMemcpyHostToDevice, stream));
                 // one grouped launch for the up projections, one for the down (the per-expert launches cost ~25 us
                 // each: 4 launches a layer instead of 4 x 10)
                 K::quantize_q8_1_rows(d_latent, 1, LAT, d_q8lat, stream);
@@ -1182,16 +1196,16 @@ struct Engine {
         experts_cpu(L, T, h_route_ids.data(), TOPK);
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < TOPK; ++k) {
-                const float w = h_route_w[(size_t)t * TOPK + k];
+                const float w = p_wts[(size_t)t * TOPK + k];
                 const float* src = h_parts.data() + ((size_t)t * TOPK + k) * LAT;
-                float* dst = h_combine.data() + (size_t)t * LAT;
+                float* dst = p_combine + (size_t)t * LAT;
                 if (k == 0) {
                     for (int j = 0; j < LAT; ++j) dst[j] = w * src[j];
                 } else {
                     for (int j = 0; j < LAT; ++j) dst[j] += w * src[j];
                 }
             }
-        CK(cudaMemcpyAsync(d_combine, h_combine.data(), (size_t)T * LAT * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(d_combine, p_combine, (size_t)T * LAT * 4, cudaMemcpyHostToDevice, stream));
         K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
         mm(L.latent_up, d_combine, T, d_u2);
         k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
@@ -1206,7 +1220,7 @@ struct Engine {
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
         for (int t = 0; t < T; ++t) {
             const uint8_t* row = m->embd + (size_t)toks[t] * m->embd_row;
-            float* dst = h_streams.data() + (size_t)t * 3 * H;
+            float* dst = p_streams + (size_t)t * 3 * H;
             for (int j = 0; j < H; ++j) {
                 const float v = bf16_to_f32((uint16_t)(row[2 * j] | (row[2 * j + 1] << 8)));
                 dst[j] = v;
@@ -1214,7 +1228,7 @@ struct Engine {
                 dst[2 * H + j] = v;
             }
         }
-        CK(cudaMemcpyAsync(d_streams, h_streams.data(), (size_t)T * 3 * H * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(d_streams, p_streams, (size_t)T * 3 * H * 4, cudaMemcpyHostToDevice, stream));
         for (int li = 0; li < NL; ++li) {
             const Layer& L = m->layers[li];
             hc_read(L.hc_attn_read, L.attn_norm, d_x, T);
