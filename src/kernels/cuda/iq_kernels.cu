@@ -3764,6 +3764,33 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+void iq_mmvq16(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, void* stream) {
+    const auto* X = (const block_q8_1*) x_q8_1;
+    if (!g_old_kernels) {
+        const size_t rb = iq_row_bytes(t, n_in);
+        const auto* W = (const uint8_t*) w;
+        const dim3 grid((unsigned)((n_out + 3) / 4)), block(32, 4);
+        const auto s = (cudaStream_t) stream;
+        // Limit wide specializations to the split IQ formats used by native
+        // prompt projections. Keep the existing iq_mmvq dispatch untouched.
+        switch (t) {
+#define STRATA_MMVQ16(T) case T: mmvq_multi_kernel<T, 16, false, true><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out, 16); break;
+            STRATA_MMVQ16(16)
+            STRATA_MMVQ16(18)
+            STRATA_MMVQ16(21)
+            STRATA_MMVQ16(22)
+            STRATA_MMVQ16(23)
+#undef STRATA_MMVQ16
+            default: goto fallback;
+        }
+        check("iq_mmvq16");
+        return;
+    }
+fallback:
+    iq_mmvq(t, w, X, y, n_in, n_out, 8, stream);
+    iq_mmvq(t, w, X + (size_t)8 * (n_in / 32), y + (size_t)8 * n_out, n_in, n_out, 8, stream);
+}
+
 void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* dst_row, int n_in,
                 int n_out, int n_experts, int x_row_blocks, void* stream) {
     if (n_experts <= 0) return;

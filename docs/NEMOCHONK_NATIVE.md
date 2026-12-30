@@ -279,6 +279,11 @@ model's loader or server config is changed.
 ### Experimental 32-row / tensor-core prompt backend
 
 The default is 32-row MMVQ (also `--prefill auto`); `--chunk 8` retains the old baseline.
+`--prefill-kernel mmvq-wide --chunk 32` is an opt-in exact IQ projection experiment:
+16 columns share decoded weights, without changing q8_1 quantization, per-column reductions,
+CPU experts or resident expert grouping. Other formats and short tails retain the legacy path.
+The existing shared MMVQ entry point and other model families are unchanged. Run
+`--test-exact-prefill` (which includes wide MMVQ) and benchmark before using it in production.
 Fixed-residency parity was bitwise identical at 8, 16 and 32 rows on the IQ3_S Nano build; legacy projection and expert kernels still receive
 at most eight columns and split hot experts into non-overlapping groups. Decode continues
 using the original single-row path. `--prefill-kernel mmq` enables the existing HotRod

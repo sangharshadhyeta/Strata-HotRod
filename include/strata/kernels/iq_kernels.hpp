@@ -29,6 +29,11 @@ void relu2_q8_1_rows(float* x, int64_t n_rows, int64_t n_cols, void* y, void* st
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// Opt-in 16-column IQ projection, with the same per-column reduction as iq_mmvq.
+/// Other formats and the legacy-kernel override use two ordinary eight-column calls.
+/// Requires 16 contiguous input and output columns.
+void iq_mmvq16(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, void* stream);
+
 /// One launch over several experts' matrices (one column, the same row_dot as iq_mmvq): row r of expert e
 /// (w_ptrs[e], a DEVICE array of n_experts pointers) goes to y[(dst_row ? dst_row[e] : e) * n_out + r] (dst_row a
 /// device array).  The activation row of expert e is x_q8_1 + e * x_row_blocks blocks (0: all share one row).

@@ -84,10 +84,11 @@ constexpr int TLEGACY = 8;
 // One prompt policy for native Nemo; MMVQ and MMQ are the shared HotRod kernels.
 // Keep the verified exact microbatch path by default. The selective tensor-core
 // policies are diagnostic/opt-in until end-to-end quality has been established.
-enum class PrefillKernel { MMVQ, MMQ, Dense, Expert, IQDense, FFN };
+enum class PrefillKernel { MMVQ, Wide, MMQ, Dense, Expert, IQDense, FFN };
 const char* prefill_name(PrefillKernel k) {
     switch (k) {
         case PrefillKernel::MMVQ: return "mmvq";
+        case PrefillKernel::Wide: return "mmvq-wide";
         case PrefillKernel::MMQ: return "mmq";
         case PrefillKernel::Dense: return "mmq-dense";
         case PrefillKernel::Expert: return "mmq-expert";
@@ -97,11 +98,12 @@ const char* prefill_name(PrefillKernel k) {
     return "mmvq";
 }
 PrefillKernel parse_prefill_kernel(const std::string& name) {
-    for (auto k : {PrefillKernel::MMVQ, PrefillKernel::MMQ, PrefillKernel::Dense,
+    for (auto k : {PrefillKernel::MMVQ, PrefillKernel::Wide, PrefillKernel::MMQ, PrefillKernel::Dense,
                    PrefillKernel::Expert, PrefillKernel::IQDense, PrefillKernel::FFN})
         if (name == prefill_name(k)) return k;
-    throw std::runtime_error("--prefill-kernel must be mmvq, mmq, mmq-dense, mmq-expert, mmq-iq or mmq-ffn");
+    throw std::runtime_error("--prefill-kernel must be mmvq, mmvq-wide, mmq, mmq-dense, mmq-expert, mmq-iq or mmq-ffn");
 }
+bool exact_mmvq(PrefillKernel k) { return k == PrefillKernel::MMVQ || k == PrefillKernel::Wide; }
 bool expert_mmq(PrefillKernel k) { return k == PrefillKernel::MMQ || k == PrefillKernel::Expert; }
 bool iq_mmq_type(int type) {
     // GGML Q8_0 and tested IQ formats; K-quants have a different activation
@@ -1897,7 +1899,7 @@ struct Engine {
     int32_t *d_mmq_bounds = nullptr, *d_mmq_ident = nullptr, *d_mmq_src = nullptr, *d_mmq_dst = nullptr;
     int32_t *p_mmq_bounds = nullptr, *p_mmq_src = nullptr, *p_mmq_dst = nullptr;
     float* d_mmq_parts = nullptr;
-    uint64_t stat_mmq_dense = 0, stat_mmq_expert = 0;
+    uint64_t stat_mmq_dense = 0, stat_mmq_expert = 0, stat_wide_dense = 0;
     // Per-shape probe is cached because fits() examines device configurations.
     std::map<std::tuple<int,int,int,bool>, bool> mmq_fit;
     int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
@@ -2041,7 +2043,7 @@ struct Engine {
         ctx = ctx_;
         threads = threads_ < 1 ? 1 : threads_;
         CK(cudaStreamCreate(&stream));
-        if (mmq_diagnostic || prefill_kernel != PrefillKernel::MMVQ) {
+        if (mmq_diagnostic || !exact_mmvq(prefill_kernel)) {
             if (!MMQ::built()) throw std::runtime_error("--prefill-kernel mmq requires the HotRod MMQ build");
             mmq_ctx = std::make_unique<MMQ::Context>();
         }
@@ -2693,11 +2695,31 @@ struct Engine {
         return true;
     }
 
-    // The exact legacy kernels never see more than eight columns, even in a 32-row prompt.
+    // Wide MMVQ only reuses decoded IQ weights across 16 columns; no
+    // activation re-quantization or new reduction tree. Keep all other
+    // formats, decode and the default projection path on the legacy width.
+    int projection_width(const Mat& w, int remaining) const {
+        if (prefill_kernel == PrefillKernel::Wide && remaining >= 16 &&
+            (size_t)16 * (w.n_in / 32) * 36 <= kQ8Bytes) {
+            switch (w.type) {
+                case 16: case 18: case 21: case 22: case 23: return 16;
+                default: break;
+            }
+        }
+        return std::min(TLEGACY, remaining);
+    }
+
+    void project_quant(const Mat& w, const void* q, float* y, int n) {
+        if (n == 16) {
+            K::iq_mmvq16(w.type, w.d, q, y, w.n_in, w.n_out, stream);
+            ++stat_wide_dense;
+        }
+        else K::iq_mmvq(w.type, w.d, q, y, w.n_in, w.n_out, n, stream);
+    }
     void mm(const Mat& w, const float* x, int ncols, float* y, bool ffn = false) {
         if (mm_prompt(w, x, ncols, y, ffn)) return;
-        for (int c = 0; c < ncols; c += TLEGACY) {
-            const int n = std::min(TLEGACY, ncols - c);
+        for (int c = 0; c < ncols;) {
+            const int n = projection_width(w, ncols - c);
             const float* xx = x + (size_t)c * w.n_in;
             float* yy = y + (size_t)c * w.n_out;
             if (w.type == 0) {
@@ -2707,8 +2729,9 @@ struct Engine {
                                              w.n_in, w.n_out, n, stream);
             } else {
                 K::quantize_q8_1_rows(xx, n, w.n_in, d_q8, stream);
-                K::iq_mmvq(w.type, w.d, d_q8, yy, w.n_in, w.n_out, n, stream);
+                project_quant(w, d_q8, yy, n);
             }
+            c += n;
         }
     }
 
@@ -2719,10 +2742,11 @@ struct Engine {
             return;
         }
         if (mm_prompt(w, x, ncols, y, ffn)) return;
-        for (int c = 0; c < ncols; c += TLEGACY) {
-            const int n = std::min(TLEGACY, ncols - c);
+        for (int c = 0; c < ncols;) {
+            const int n = projection_width(w, ncols - c);
             const uint8_t* q = (const uint8_t*)xq8 + (size_t)c * (w.n_in / 32) * 36;
-            K::iq_mmvq(w.type, w.d, q, y + (size_t)c * w.n_out, w.n_in, w.n_out, n, stream);
+            project_quant(w, q, y + (size_t)c * w.n_out, n);
+            c += n;
         }
     }
 
@@ -4299,7 +4323,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                 E.tiled_gdp = tiled;
                 E.chunk_max = chunk;
                 E.reset();
-                E.stat_mmq_dense = E.stat_mmq_expert = 0;
+                E.stat_mmq_dense = E.stat_mmq_expert = E.stat_wide_dense = 0;
                 E.stat_hit = E.stat_miss = 0;
                 E.process(prompt.data(), prompt.size(), nullptr);
                 E.copy_logits_host();
@@ -4309,13 +4333,14 @@ int strata::nemochonk::run(int argc, char** argv) {
             struct Variant { const char* name; int chunk; PrefillKernel kernel; bool tiled; };
             const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,false},
                 {"mmvq-legacy",32,PrefillKernel::MMVQ,false},
+                {"mmvq-wide",32,PrefillKernel::Wide,false},
                 {"mmvq-tiled",8,PrefillKernel::MMVQ,true}, {"mmvq-tiled",32,PrefillKernel::MMVQ,true},
                 {"mmq-iq",32,PrefillKernel::IQDense,true}, {"mmq-ffn",32,PrefillKernel::FFN,true},
                 {"mmq-dense",32,PrefillKernel::Dense,true}, {"mmq-expert",32,PrefillKernel::Expert,true},
                 {"mmq",32,PrefillKernel::MMQ,true}};
             bool exact_ok = true;
             for (const auto& v : variants) {
-                if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
+                if (test_exact && !exact_mmvq(v.kernel)) continue;
                 const auto got = compare_run(v.chunk, v.kernel, v.tiled);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
@@ -4327,17 +4352,17 @@ int strata::nemochonk::run(int argc, char** argv) {
                     got2 += (double)got[i] * got[i]; dot += (double)got[i] * ref[i];
                     max_abs = std::max(max_abs, (float)std::abs(d));
                 }
-                if (v.kernel == PrefillKernel::MMVQ && max_abs != 0.f) exact_ok = false;
+                if (exact_mmvq(v.kernel) && max_abs != 0.f) exact_ok = false;
                 const auto a = topk(ref, 5), b = topk(got, 5);
                 int overlap = 0;
                 for (int id : a) if (std::find(b.begin(), b.end(), id) != b.end()) ++overlap;
                 std::fprintf(stderr, "prefill-parity %s:%d vs mmvq:%d: top1 %d/%d, top5 overlap %d/5, "
-                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu; hits=%llu misses=%llu\n",
+                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu wide MMVQ %llu; hits=%llu misses=%llu\n",
                              v.name, v.chunk, TLEGACY, a[0], b[0], overlap, max_abs,
                              std::sqrt(diff2 / std::max(1e-30, norm2)),
                              dot / std::sqrt(std::max(1e-30, norm2 * got2)),
                              (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
-                             (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
+                             (unsigned long long)E.stat_wide_dense, (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
             std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
             return exact_ok ? 0 : 2;
@@ -4361,7 +4386,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.stat_drain_ms = 0;
             E.stat_hit = 0;
             E.stat_miss = 0;
-            E.stat_mmq_dense = E.stat_mmq_expert = 0;
+            E.stat_mmq_dense = E.stat_mmq_expert = E.stat_wide_dense = 0;
             std::vector<int32_t> toks((size_t)bench_pp, 1);
             if (pp_varied)
                 for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int32_t)((i * 37) % 997);
@@ -4377,8 +4402,9 @@ int strata::nemochonk::run(int argc, char** argv) {
                          (unsigned long long)E.stat_admits.load(), E.stat_drain_ms,
                          (unsigned long long)E.stat_hit, (unsigned long long)tot,
                          tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
-            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu\n",
-                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert);
+            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu, wide MMVQ %llu\n",
+                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
+                         (unsigned long long)E.stat_wide_dense);
             finish();
             return 0;
         }
