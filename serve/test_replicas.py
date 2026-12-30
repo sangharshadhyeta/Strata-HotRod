@@ -182,8 +182,8 @@ class ReplicaService(unittest.TestCase):
     def chat(self, text, max_tokens=64):
         return self.post([{"role": "user", "content": text}], max_tokens)
 
-    def served(self):
-        return [sum(1 for l in p.read_text().splitlines() if l.split()[0] in ("GEN", "BGEN")) if p.exists() else 0
+    def served(self, verbs=("GEN", "BGEN")):
+        return [sum(1 for l in p.read_text().splitlines() if l.split()[0] in verbs) if p.exists() else 0
                 for p in self.logs]
 
     def burst(self, prompts):
@@ -238,7 +238,7 @@ class ReplicaService(unittest.TestCase):
         self.assertTrue(self.engine.alive())
         for i in range(3):
             self.assertIn("ok, done.", self.chat(f"after the loss {i}"))
-        self.assertEqual(self.served()[1], 3)
+        self.assertEqual(self.served(("GEN",))[1], 3)
 
 
 if __name__ == "__main__":

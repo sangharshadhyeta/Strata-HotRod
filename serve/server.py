@@ -1090,7 +1090,6 @@ class StrataEngine:
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         self.main_conv = None
-        self.main_running = False
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
         # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
@@ -1888,7 +1887,7 @@ class StrataEngine:
         a request that ends at its admission is not kept in the slot."""
         with self.slot_cv:
             held = getattr(self, "main_conv", None)          # (engine generation, prompt ids, reply ids)
-            if not held or self.main_running or held[0] != self.gen or any(self.slot_busy):
+            if not held or held[0] != self.gen or any(self.slot_busy):
                 return
             # a next turn repeats the held prompt up to its last turn opener (the token the prompt begins with); what
             # follows it was the generation prompt, which the template may write differently in history
@@ -1905,7 +1904,7 @@ class StrataEngine:
             greedy = {**(sampling or {}), "temperature": 0}
             for _ in self.generate_batched(keep, 2, greedy, threading.Event(), into_slot=True):
                 pass
-        except RuntimeError as e:                            # the new request still runs; the old one is read again
+        except (RuntimeError, ValueError) as e:              # the new request still runs; the old one is read again
             print(f"[strata] parallel: could not keep it: {e}", flush=True)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, into_slot=False):
@@ -1983,9 +1982,9 @@ class StrataEngine:
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     phase = "solo"
-                    # the main session now holds this conversation (`out` grows with the reply)
-                    self.main_conv = None if embeddings else (born, list(ids), out)
-                    self.main_running = True
+                    # what the main session will hold (`out` grows with the reply); recorded once the engine has ended it without an error
+                    mine = None if embeddings else (born, list(ids), out)
+                    self.main_conv = None
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
                     def others():
@@ -2013,7 +2012,6 @@ class StrataEngine:
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
-                    self.main_running = False
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2029,6 +2027,7 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         reserved = None
                     if slot is None:
+                        self.main_conv = mine
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
@@ -2224,7 +2223,6 @@ class StrataEngine:
             self._release_warm(rid)                     # a slot reserved for this request by a co-prefill that it did not take
             # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
-            was_solo = phase == "solo"
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
                     phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
@@ -2233,14 +2231,13 @@ class StrataEngine:
                 if phase == "solo":
                     self._send("STOP")
                     self._drain_control("DONE", born=born)
+                    self.main_conv = mine               # stopped early: the main session still holds it
                 elif phase == "admit":
                     line = self._drain_control("BADM", born=born)
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
                         phase = "slot"
             except EngineDied:
                 pass
-            if was_solo:
-                self.main_running = False               # stopped early: the main session still holds it
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
                 bd = self._bdone_after_eos(slot)            # (#1869) the slot's figures, not the admission's
