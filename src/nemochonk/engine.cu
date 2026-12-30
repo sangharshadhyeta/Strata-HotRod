@@ -15,6 +15,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/nemochonk/experts_cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -36,10 +37,11 @@
 #include <vector>
 
 #include <cuda_runtime.h>
-#include <omp.h>
 
 namespace K = strata::kernels;
 namespace KC = strata::kernels::cpu;
+using strata::nemochonk::CpuExperts;
+using strata::nemochonk::run_cpu_experts;
 
 namespace {
 
@@ -715,6 +717,7 @@ struct Sampling {
 struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
+    int threads = 8;
     cudaStream_t stream = nullptr;
 
     // device scratch
@@ -732,6 +735,8 @@ struct Engine {
     // host scratch
     std::vector<float> h_streams, h_router, h_latent, h_combine, h_parts, h_scores, h_logits, h_route_w;
     std::vector<int32_t> h_ids, h_counts, h_route_ids, h_hist;
+    std::vector<uint32_t> h_aq, h_fq;
+    std::vector<float> h_ff;
 
     struct GdpState {
         float *conv = nullptr, *state = nullptr;
@@ -745,11 +750,11 @@ struct Engine {
     std::vector<int32_t> live;  // the tokens whose state the engine holds
     int pos = 0;
 
-    void init(const Model& model, int ctx_, int threads) {
+    void init(const Model& model, int ctx_, int threads_) {
         m = &model;
         ctx = ctx_;
+        threads = threads_ < 1 ? 1 : threads_;
         CK(cudaStreamCreate(&stream));
-        omp_set_num_threads(threads);
         d_streams = dalloc_t<float>((size_t)TMAX * 3 * H);
         d_x = dalloc_t<float>((size_t)TMAX * H);
         d_rx = dalloc_t<float>((size_t)TMAX * H);
@@ -796,6 +801,9 @@ struct Engine {
         h_counts.resize(TMAX);
         h_route_ids.resize((size_t)TMAX * TOPK);
         h_hist.resize(kHistMax);
+        h_aq.resize((size_t)TMAX * TOPK * (LAT / 256) * 73);
+        h_fq.resize((size_t)TMAX * TOPK * (FF / 256) * 73);
+        h_ff.resize((size_t)TMAX * TOPK * FF);
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -903,36 +911,20 @@ struct Engine {
 
     void experts_cpu(const Layer& L, int T) {
         const auto c0 = Clock::now();
-        const int tasks = T * TOPK;
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int task = 0; task < tasks; ++task) {
-            const int t = task / TOPK;
-            const int e = h_route_ids[(size_t)task];
-            const float w = h_route_w[(size_t)task];
-            static thread_local std::vector<uint32_t> aq, fq;
-            static thread_local std::vector<float> ff, dout;
-            aq.resize((size_t)(LAT / 256) * 73);
-            fq.resize((size_t)(FF / 256) * 73);
-            ff.resize(FF);
-            dout.resize(LAT);
-            KC::q8k_quant_avx2(h_latent.data() + (size_t)t * LAT, aq.data(), LAT);
-            const void* act = aq.data();
-            float* ffo = ff.data();
-            KC::iq256_rows(L.up_exps.type, L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.row_bytes, LAT, &act, 1,
-                           &ffo, 0, FF);
-            for (int j = 0; j < FF; ++j) {
-                const float v = ff[j] > 0.f ? ff[j] : 0.f;
-                const float c = 16.f * std::tanh(v * 0.0625f);
-                ff[j] = c * c;
-            }
-            KC::q8k_quant_avx2(ff.data(), fq.data(), FF);
-            const void* act2 = fq.data();
-            float* doutp = dout.data();
-            KC::iq256_rows(L.down_exps.type, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.row_bytes, FF,
-                           &act2, 1, &doutp, 0, LAT);
-            float* dst = h_parts.data() + (size_t)task * LAT;
-            for (int j = 0; j < LAT; ++j) dst[j] = w * dout[j];
-        }
+        CpuExperts ce;
+        ce.up = L.up_exps.h;
+        ce.up_type = L.up_exps.type;
+        ce.up_row = L.up_exps.row_bytes;
+        ce.up_stride = L.up_exps.stride;
+        ce.down = L.down_exps.h;
+        ce.down_type = L.down_exps.type;
+        ce.down_row = L.down_exps.row_bytes;
+        ce.down_stride = L.down_exps.stride;
+        ce.latent = LAT;
+        ce.ff = FF;
+        ce.topk = TOPK;
+        run_cpu_experts(ce, h_latent.data(), h_route_ids.data(), h_route_w.data(), h_parts.data(), T, threads, h_aq.data(),
+                        h_fq.data(), h_ff.data());
         std::fill(h_combine.begin(), h_combine.begin() + (size_t)T * LAT, 0.f);
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < TOPK; ++k) {
@@ -1264,7 +1256,7 @@ struct Serve {
 int strata::nemochonk::run(int argc, char** argv) {
     try {
         std::string model_path;
-        int ctx = 8192, chunk = 512, threads = std::min(8, omp_get_max_threads());
+        int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
         bool serve_mode = false, check = false;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0;
@@ -1297,6 +1289,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
         }
         if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
+        if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
         if (chunk < 1) chunk = 512;
         (void)chunk;
