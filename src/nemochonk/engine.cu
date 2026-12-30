@@ -718,7 +718,9 @@ struct Engine {
     cudaStream_t stream = nullptr;
 
     // device scratch
-    float *d_streams = nullptr, *d_x = nullptr, *d_u = nullptr, *d_u2 = nullptr, *d_tmp = nullptr;
+    float *d_streams = nullptr, *d_x = nullptr, *d_rx = nullptr, *d_u = nullptr, *d_u2 = nullptr, *d_tmp = nullptr;
+    // phase timers (host ms): the CPU expert pool and the GPU waits, for --bench-tg
+    double stat_cpu_ms = 0, stat_sync_ms = 0;
     float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_mix = nullptr, *d_gate = nullptr, *d_gdp = nullptr;
     float *d_alpha = nullptr, *d_beta = nullptr, *d_g = nullptr;
     float *d_dsaq = nullptr, *d_dsak = nullptr, *d_dsav = nullptr, *d_dsaout = nullptr, *d_idx = nullptr;
@@ -750,6 +752,7 @@ struct Engine {
         omp_set_num_threads(threads);
         d_streams = dalloc_t<float>((size_t)TMAX * 3 * H);
         d_x = dalloc_t<float>((size_t)TMAX * H);
+        d_rx = dalloc_t<float>((size_t)TMAX * H);
         d_u = dalloc_t<float>((size_t)TMAX * H);
         d_u2 = dalloc_t<float>((size_t)TMAX * H);
         d_tmp = dalloc_t<float>(H);
@@ -899,6 +902,7 @@ struct Engine {
     }
 
     void experts_cpu(const Layer& L, int T) {
+        const auto c0 = Clock::now();
         const int tasks = T * TOPK;
 #pragma omp parallel for schedule(dynamic, 1)
         for (int task = 0; task < tasks; ++task) {
@@ -936,14 +940,19 @@ struct Engine {
                 float* dst = h_combine.data() + (size_t)t * LAT;
                 for (int j = 0; j < LAT; ++j) dst[j] += src[j];
             }
+        stat_cpu_ms += ms_since(c0);
     }
 
     void moe_layer(const Layer& L, int T) {
-        mm(L.gate_inp, d_x, T, d_router);
-        mm(L.latent_down, d_x, T, d_latent);
+        // d_x = read(hc_ffn_read, ffn_norm) feeds the shared expert; d_rx = read(hc_moe_read, ffn_pre_exp_norm)
+        // feeds the router and latent_down (llama.cpp build_moe(cur, routed, il))
+        mm(L.gate_inp, d_rx, T, d_router);
+        mm(L.latent_down, d_rx, T, d_latent);
         CK(cudaMemcpyAsync(h_router.data(), d_router, (size_t)T * NE * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaMemcpyAsync(h_latent.data(), d_latent, (size_t)T * LAT * 4, cudaMemcpyDeviceToHost, stream));
+        const auto s0 = Clock::now();
         CK(cudaStreamSynchronize(stream));
+        stat_sync_ms += ms_since(s0);
         // the shared expert on the GPU while the host computes the routed experts
         mm(L.up_shexp, d_x, T, d_y);
         k_relu2<<<(unsigned)(((int64_t)T * FF + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FF);
@@ -1004,10 +1013,12 @@ struct Engine {
             hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, T);
             if (L.ffn != 0) {
                 hc_read(L.hc_ffn_read, L.ffn_norm, d_x, T);
-                if (L.ffn == 1)
+                if (L.ffn == 1) {
                     dense_ffn(L, T);
-                else
+                } else {
+                    hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, T);
                     moe_layer(L, T);
+                }
                 hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, T);
             }
         }
@@ -1331,12 +1342,18 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.reset();
             int32_t one = 1;
             E.process(&one, 1, nullptr);
+            CK(cudaStreamSynchronize(E.stream));
+            E.stat_cpu_ms = 0;
+            E.stat_sync_ms = 0;
             const auto t0 = Clock::now();
             for (int i = 0; i < bench_tg; ++i) E.process(&one, 1, nullptr);
             CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
-            std::fprintf(stderr, "bench-tg: %d tokens in %.1f ms = %.2f tok/s\n", bench_tg, ms,
-                         bench_tg / std::max(1e-9, ms / 1000.0));
+            std::fprintf(stderr,
+                         "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
+                         "ms, rest %.1f ms)\n",
+                         bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
+                         E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg);
             return 0;
         }
         if (ids.empty()) throw std::runtime_error("provide --tokens ID,ID,... (or --serve, --check, --bench-tg/pp)");
