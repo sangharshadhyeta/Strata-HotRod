@@ -82,6 +82,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
                          int64_t n_ff, void* stream, const void* x_q8_1_ready = nullptr,
                          int lfuse = 0, int loop_pass = -1, int64_t loop_layer = -1);   // S26 STRATA_LFUSE + Looped adapter LoRA
+// loop_layer is the physical layer on every run (user adapters, proj_lora.hpp, key on it alone); loop_pass is the loop's pass, or -1
+// when the loop is off (the loop adapter's LoRA then does not apply).
 
 /// The MoE block's final combination, `ref/moe.py::moe` L156:
 ///

@@ -28,6 +28,8 @@
 #include "strata/core/subfit_rule.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mutex>
+#include <set>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -432,7 +434,7 @@ void native_router_gemv_top10_fused(const float* x, int64_t ldx, const uint16_t*
     if (n_out != 512) throw std::invalid_argument("native router (fused): needs 512 outputs (the 512 x 10 router)");
     native_router_gemv_topk_fused(x, ldx, w, logits, ids, weights, n_in, n_out, 10, n_tok, stream);
 }
-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+bool native_router_topk_supported(int n_expert, int k) { return route_shape_pinned(n_expert, k); }   // the pinned pairs of route_shapes.hpp
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
@@ -445,6 +447,89 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
     route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+
+// STRATA_ROUTER_TRACE_SCORES (opt-in, measurement only; launched only when the switch is on): the router's own top-N of each row, for the
+// trace's score records.  The selection is route_warp_topk's (the same softmax of the same logits, the same rank loop and tie rule: the
+// higher value, then the lower index), run to N picks instead of K, so its first K entries are the engine's picks when no stand-in or mask
+// moved one.  The raw logit of each pick is written beside its id, rank 1 first.  logits is only read.  512 and 256 experts, N = 9..16.
+template <int NE, int N>
+__device__ __forceinline__ void route_topn_record_warp(const float* __restrict__ logits, uint16_t* __restrict__ ids,
+                                                       float* __restrict__ lg, const int lane) {
+    static_assert(NE % 32 == 0 && N <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = ld_l2(logits + lane + i * 32);
+    __syncwarp();
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    for (int rank = 0; rank < N; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            ids[rank] = (uint16_t) expert;
+            lg[rank] = ld_l2(logits + expert);
+        }
+    }
+}
+template <int NE, int N>
+__launch_bounds__(256, 1)
+__global__ void route_topn_record_k(const float* __restrict__ logits, uint16_t* __restrict__ ids, float* __restrict__ lg, int n_tok) {
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    route_topn_record_warp<NE, N>(logits + (size_t) tk * NE, ids + (size_t) tk * N, lg + (size_t) tk * N, (int) threadIdx.x);
+}
+template <int NE>
+static void launch_topn_record(const float* logits, uint16_t* ids, float* lg, int top_n, int n_tok, cudaStream_t s) {
+    const unsigned blocks = (unsigned) ((n_tok + 7) / 8);
+    const dim3 threads(32, 8);
+    switch (top_n) {
+        case 9: route_topn_record_k<NE, 9><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 10: route_topn_record_k<NE, 10><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 11: route_topn_record_k<NE, 11><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 12: route_topn_record_k<NE, 12><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 13: route_topn_record_k<NE, 13><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 14: route_topn_record_k<NE, 14><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 15: route_topn_record_k<NE, 15><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        case 16: route_topn_record_k<NE, 16><<<blocks, threads, 0, s>>>(logits, ids, lg, n_tok); break;
+        default: break;
+    }
+}
+void native_router_topn_record(const float* logits, uint16_t* ids, float* lg, int n_expert, int top_n, int n_tok, void* stream) {
+    if (!stream || n_tok < 1 || top_n < 9 || top_n > 16 || !(n_expert == 512 || n_expert == 256) ||
+        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * top_n * 2) ||
+        !valid(lg, (size_t) n_tok * top_n * 4))
+        throw std::invalid_argument("native_router_topn_record: a stream, 256 or 512 experts, top-N 9..16 and aligned buffers");
+    if (n_expert == 512) launch_topn_record<512>(logits, ids, lg, top_n, n_tok, static_cast<cudaStream_t>(stream));
+    else launch_topn_record<256>(logits, ids, lg, top_n, n_tok, static_cast<cudaStream_t>(stream));
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -518,8 +603,17 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                                  MaskEvs* __restrict__ mev, int row_base, const uint32_t* __restrict__ fctrl,
                                  float* __restrict__ margin_out = nullptr, const float* __restrict__ cap = nullptr,
                                  unsigned long long* __restrict__ cap_stats = nullptr, const SubfitRoute sub = SubfitRoute{},
-                                 const LoopPick lp = LoopPick{}) {
+                                 const LoopPick lp = LoopPick{}, int32_t* __restrict__ cand = nullptr) {
+    // K > 0: the compiled top-k (10 or 8).  K == 0: the generic instance, the config's run-time k (1..kRouteMaxK).  The register arrays are
+    // sized KMAX; every loop, stride and count uses kk.  For K > 0 both fold to constants (KMAX = K, kk = K, and the cfg read is in the
+    // untaken branch, so it is not emitted): the K = 10 and K = 8 instances are the code they were before this change.
+    constexpr int KMAX = K > 0 ? K : kRouteMaxK;
     const int lane = (int) threadIdx.x;
+    const int kk = K > 0 ? K : ((const volatile RouteCfg*) cfg)->k;   // the top-k of the row: the compiled K, or the config's k (generic)
+    // STRATA_CAPTURE (cand != nullptr, [T*kk] like ids): the stand-in this rule chose as its candidate for each pick that is KEPT (not taken).
+    // -1 everywhere else: resident picks, ranks the rule never reaches, a refused candidate (place past maxrank), a taken pick.
+    if (cand != nullptr && lane == 0)
+        for (int r = 0; r < kk; ++r) cand[(size_t) t * kk + r] = -1;
     // the floor lives in host-mapped memory, read at every launch, so a captured graph follows a change the host makes between
     // windows: the floor, the margin and the edge margin
     const int lo = lp.lo >= 0 ? lp.lo : ((const volatile RouteCfg*) cfg)->lo;   // --loop-adapter type 5, a later pass: the floor is overridden (0)
@@ -536,7 +630,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     const float budget_tail = (lp.lo >= 0 || lp.open) ? 0.0f : ((const volatile RouteCfg*) cfg)->budget_tail * bm;
     const int ne = ((const volatile RouteCfg*) cfg)->ne;   // routed experts per layer (512 unless the model has fewer)
     const float* l = logits + (size_t) t * ne;
-    int32_t* id = ids + (size_t) t * K;
+    int32_t* id = ids + (size_t) t * kk;
     // SPEC-recheck-gated (C): the early margin, the router's top-1 minus top-2 raw logit over all 512 experts, before any stand-in, min'd into
     // margin_out[row] by the routers of layers 0-3 (the host sets the array to a large value before each window; predicated, uniform per warp)
     if (margin_out != nullptr && layer < 4) {
@@ -558,16 +652,16 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     // --loop-adapter type 8 (STRATA_LOOP_P2_NEW=none), a later pass: the row's ten picks are pass 1's, so the router's own top-ten is replaced
     // here, before any count below (want, rows, detail) reads the picks.  The row's logits are this pass's; the pinned ids come from the record
     // (lp.orig, indexed by the window row).  Lane 0 writes the row's ids and weights, as the bias path below does.
-    if (lane == 0 && lp.pin && lp.orig != nullptr) loop_pin_row(l, lp.orig + (size_t) (row_base + t) * K, id, weights + (size_t) t * K, K);
+    if (lane == 0 && lp.pin && lp.orig != nullptr) loop_pin_row(l, lp.orig + (size_t) (row_base + t) * kk, id, weights + (size_t) t * kk, kk);
     if (lane == 0) {
         // detail (decode rows, cumulative, STRATA_TRACE_ADAPT): [r] picks of rank r not resident, [10] the router weight on them
         // (x1e6), [11] rows, [12] rows whose top-1 is not resident, [13] rows with a non-resident pick among the top 5
         if (detail != nullptr) {
             int top5 = 0;
-            for (int r = 0; r < K; ++r) {
+            for (int r = 0; r < kk; ++r) {
                 if (res[id[r]] < 0) {
                     atomicAdd(detail + r, 1ull);
-                    atomicAdd(detail + 10, (unsigned long long) (weights[(size_t) t * K + r] * 1e6f));
+                    atomicAdd(detail + 10, (unsigned long long) (weights[(size_t) t * kk + r] * 1e6f));
                     if (r == 0) atomicAdd(detail + 12, 1ull);
                     if (r < 5) top5 = 1;
                 }
@@ -575,23 +669,23 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
             atomicAdd(detail + 11, 1ull);
             if (top5) atomicAdd(detail + 13, 1ull);
             // the router weight at each rank (x1e6, summed over rows): [33 + r]
-            for (int r = 0; r < K; ++r) atomicAdd(detail + 33 + r, (unsigned long long) (weights[(size_t) t * K + r] * 1e6f));
+            for (int r = 0; r < kk; ++r) atomicAdd(detail + 33 + r, (unsigned long long) (weights[(size_t) t * kk + r] * 1e6f));
         }
         // what the router WANTS, counted before any swap: the picks the host sees afterwards are confined to resident experts
         // and cannot say which expert the swap round should bring in (`want` is the layer's slice of the usage counter)
         if (want != nullptr)
-            for (int r = 0; r < K; ++r) atomicAdd(want + id[r], r < lo ? 1.0f : want_lo);   // STRATA_WANT_LOW: a pick the floor replaces counts less
+            for (int r = 0; r < kk; ++r) atomicAdd(want + id[r], r < lo ? 1.0f : want_lo);   // STRATA_WANT_LOW: a pick the floor replaces counts less
         // SPEC 13.40: the same picks, kept per ROW of the window instead of summed, so the host can count only the rows whose input token was
         // kept once the acceptance is known (`rows` is the layer's [8 rows][10] slice; the atomic count above is then off)
         if (rows != nullptr)
-            for (int r = 0; r < K; ++r) rows[t * K + r] = id[r];
+            for (int r = 0; r < kk; ++r) rows[t * kk + r] = id[r];
         // CCE router bias (Cache-Conditional Experts, arXiv 2412.00099; solid.cpp LLAMA_MOE_CACHE_BIAS): the top-10 is chosen again on the
         // logits with `bias` (= ln(1 + beta), i.e. the score times 1 + beta) added to every resident expert, so a near tie goes to the expert
         // that costs nothing to fetch.  Counted above (want, rows, detail) from the router's own picks.  The weights stay the softmax of the
         // UNBIASED logits of the chosen experts: every chosen expert is computed exactly as the router would score it.
         if (bias > 0.f && !lp.pin) {   // (type 8: the row's picks are pass 1's, pinned above; the bias chooses no pick)
-            int32_t pick[K];
-            for (int r = 0; r < K; ++r) {
+            int32_t pick[KMAX];
+            for (int r = 0; r < kk; ++r) {
                 int best = -1;
                 float bs = -INFINITY;
                 for (int f = 0; f < ne; ++f) {
@@ -605,29 +699,29 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                 pick[r] = best;
             }
             float m = -INFINITY;
-            for (int r = 0; r < K; ++r) m = fmaxf(m, l[pick[r]]);
-            float ex[K], sum = 0.f;
-            for (int r = 0; r < K; ++r) { ex[r] = expf(l[pick[r]] - m); sum += ex[r]; }
-            for (int r = 0; r < K; ++r) { id[r] = pick[r]; weights[(size_t) t * K + r] = ex[r] / sum; }
+            for (int r = 0; r < kk; ++r) m = fmaxf(m, l[pick[r]]);
+            float ex[KMAX], sum = 0.f;
+            for (int r = 0; r < kk; ++r) { ex[r] = expf(l[pick[r]] - m); sum += ex[r]; }
+            for (int r = 0; r < kk; ++r) { id[r] = pick[r]; weights[(size_t) t * kk + r] = ex[r] / sum; }
         }
     }
     __syncwarp();   // lane 0's writes to the ids and weights are what the other lanes read next
-    int32_t my[K];
-    for (int r = 0; r < K; ++r) my[r] = id[r];
+    int32_t my[KMAX];
+    for (int r = 0; r < kk; ++r) my[r] = id[r];
     // STRATA_STANDIN_LEARN: the router's picks (orig) and the stand-in each swapped rank took (sub_s, -1: none)
-    int32_t orig[K], sub_s[K];
-    for (int r = 0; r < K; ++r) { orig[r] = my[r]; sub_s[r] = -1; }
+    int32_t orig[KMAX], sub_s[KMAX];
+    for (int r = 0; r < kk; ++r) { orig[r] = my[r]; sub_s[r] = -1; }
     // SPEC-substitute-fit stage 2: the router's own pick of each slot (a mask move before this stage left it in sub.orig); the pair is (pick, s)
-    int pair_orig[K];
-    for (int r = 0; r < K; ++r) {
+    int pair_orig[KMAX];
+    for (int r = 0; r < kk; ++r) {
         pair_orig[r] = orig[r];
-        if (sub.orig != nullptr && sub.orig[(size_t) t * K + r] >= 0) pair_orig[r] = sub.orig[(size_t) t * K + r];
+        if (sub.orig != nullptr && sub.orig[(size_t) t * kk + r] >= 0) pair_orig[r] = sub.orig[(size_t) t * kk + r];
     }
     // STRATA_RING: an expert whose look-ahead ring copy has landed counts as resident (the host plan finds it in the ring)
     auto have = [&](int f) { return res[f] >= 0 || (ring != nullptr && ring[f] != 0); };
     int swaps = 0, tail = 0, before = 0;
     if (lane == 0)
-        for (int r = 0; r < K; ++r) before += !have(my[r]);
+        for (int r = 0; r < kk; ++r) before += !have(my[r]);
     // STRATA_ROUTE_RAM_FLOOR (cheap != nullptr): the loop starts at rank 0, but only ranks 0-1 are new here.  A non-resident rank 0 or 1 pick
     // whose expert is in the RAM tier stays exact (the CPU computes it from RAM); any other one takes the stand-in like a rank 2-9 pick.
     // Measured 20 Oct (210 MMLU-Pro questions): 26% of decode time was the CPU path waiting on SSD fetches for such picks.  Ranks 2 and up
@@ -645,11 +739,11 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     const float cap_row = (cap != nullptr && row_base + t < 32) ? cap[row_base + t] : INFINITY;
     float shift_acc = row_shift != nullptr ? row_shift[t] : 0.0f;
     bool cap_hit = false;
-    for (int r = (cheap != nullptr || bud || lp.sub_stay) ? 0 : first; r <= hi && r < K && !fctl; ++r) {
+    for (int r = (cheap != nullptr || bud || lp.sub_stay) ? 0 : first; r <= hi && r < kk && !fctl; ++r) {
         const int e = my[r];
         if (have(e)) continue;                          // already resident: uniform across the warp
         // --loop-adapter type 3 (uniform across the warp: e is): a pick that pass 1 served with a stand-in is served real on this pass
-        const int lps = loop_pick_status(lp, row_base + t, e, K);
+        const int lps = loop_pick_status(lp, row_base + t, e, kk);
         if ((lps == 1 && !lp.sub_stay) || (lps == 2 && lp.reuse)) continue;   // (type 4: a reused real pick stays real; its output is restored; type 6: a pass-1 stand-in pick is not skipped)
         if (lp.sub_stay && r < first && lps != 1) continue;   // type 6 visits ranks below the floor only for a pick that pass 1 served with a stand-in
         const bool brank = bud && r < lo;               // STRATA_ROUTE_BUDGET: this rank takes the budget test (uniform across the warp)
@@ -663,7 +757,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
             // an unlimited margin on ranks 0-1 collapsed the answers, T22/T27/9v): rank 0 stays exact unless STRATA_ROUTE_RAM_FLOOR_RANK0=1
             if (cheap != nullptr && r == 0 && cheap_rank0 == 0) continue;
         }
-        if (wmax > 0.f && weights[(size_t) t * K + r] >= wmax) continue;   // a heavy pick stays exact: fetched / computed on the CPU
+        if (wmax > 0.f && weights[(size_t) t * kk + r] >= wmax) continue;   // a heavy pick stays exact: fetched / computed on the CPU
         if (lane == 0) ++tail;
         float bv = -INFINITY;
         int bi = -1;
@@ -674,7 +768,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
             if (!have(f)) continue;
             if (gonly && glab[f] != glab[e]) continue;   // latent packs: a stand-in of the missing expert's group only
             bool used = false;
-            for (int q = 0; q < K; ++q) used |= my[q] == f;
+            for (int q = 0; q < kk; ++q) used |= my[q] == f;
             if (used) continue;
             const float sc = l[f] + ((gbonus != 0.0f && glab[f] == glab[e]) ? gbonus : 0.0f);
             if (sc > bv) { bv = sc; bi = f; }
@@ -706,8 +800,8 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
         const float gap = l[e] - bv;
         // STRATA_ROUTE_BUDGET_TAIL: a rank at or above lo is replaced when w * max(gap, 0) <= budget_tail (the same rule, its own bound); the
         // margin does not apply to it.  A tail pick that the bound refuses stays exact (counted below when a stand-in was there)
-        bool take = brank ? weights[(size_t) t * K + r] * fmaxf(gap, 0.f) <= budget
-                        : trank ? weights[(size_t) t * K + r] * fmaxf(gap, 0.f) <= budget_tail
+        bool take = brank ? weights[(size_t) t * kk + r] * fmaxf(gap, 0.f) <= budget
+                        : trank ? weights[(size_t) t * kk + r] * fmaxf(gap, 0.f) <= budget_tail
                         : gap <= ((cheap != nullptr && r < 2) ? cheap_margin
                                   : (edge >= 0.f && lo > 0 && r == lo - 1) ? edge : margin);
         // --loop-adapter type 3: a pick that pass 1 served real takes its stand-in whenever the rule has one (the margin does not decide it)
@@ -739,7 +833,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
             const float pf_c = pair_pe != nullptr ? pair_pe[(size_t) orig[r] * ne + bi] : 1.0f;
             const float resid = (fslot >= 0 && sub.resid != nullptr) ? sub.resid[fslot] : 1.0f;
             const strata::core::subfit_rule::Move mv = strata::core::subfit_rule::decide(
-                shift_acc, cap_row, cap_row < INFINITY, weights[(size_t) t * K + r] * fmaxf(gap, 0.f) * pf_c, fslot >= 0, resid, sub.mode, flip_win);
+                shift_acc, cap_row, cap_row < INFINITY, weights[(size_t) t * kk + r] * fmaxf(gap, 0.f) * pf_c, fslot >= 0, resid, sub.mode, flip_win);
             if (!mv.take) {
                 take = false;
                 if (lane == 0) {
@@ -751,6 +845,9 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                 corr_add = mv.add;
             }
         }
+        // STRATA_CAPTURE: a kept pick's would-be stand-in (bi: the best resident expert the rule ranked, past the place cap and the margin
+        // checks above); written here, after every check that can keep the pick, so a taken pick's slot stays -1
+        if (cand != nullptr && !take && lane == 0) cand[(size_t) t * kk + r] = bi;
         if (bi >= 0 && take && glab != nullptr && lane == 0) {
             atomicAdd(g_grp_stats, 1ull);
             if (glab[bi] != glab[e]) atomicAdd(g_grp_stats + 1, 1ull);
@@ -764,7 +861,7 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) gr += __shfl_xor_sync(0xffffffffu, gr, off);
                 if (lane == 0) {
-                    const float w = weights[(size_t) t * K + r];
+                    const float w = weights[(size_t) t * kk + r];
                     const int wb = w < 0.01f ? 0 : w < 0.02f ? 1 : w < 0.05f ? 2 : w < 0.10f ? 3 : w < 0.20f ? 4 : 5;
                     const int rb = gr < 20 ? 0 : gr < 40 ? 1 : gr < 80 ? 2 : gr < 160 ? 3 : 4;
                     const float gap = l[e] - bv;
@@ -781,21 +878,21 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
             // the stand-in (the quantity the budget test uses), summed over the layers and the picks of the row (read by the host)
             // STRATA_STANDIN_BALANCE (pair_pe, opt-in): a ready pair's risk is scaled by its relative error (clip 0.25-4; 1 until ready)
             const float pf = pair_pe != nullptr ? pair_pe[(size_t) orig[r] * ne + bi] : 1.0f;
-            const float add_shift = corr ? corr_add : weights[(size_t) t * K + r] * fmaxf(gap, 0.f) * pf;   // a corrected move adds plain x resid
+            const float add_shift = corr ? corr_add : weights[(size_t) t * kk + r] * fmaxf(gap, 0.f) * pf;   // a corrected move adds plain x resid
             if (lane == 0 && row_shift != nullptr) atomicAdd(row_shift + t, add_shift);
             shift_acc += add_shift;   // (the cap's running shift, every lane)
             // STRATA_MASK=learn: the replaced pick (orig[r]) and its risk, in this row's list
             if (lane == 0 && mev != nullptr && row_base + t < kMaskEvRows) {
                 const unsigned q = mev->n[row_base + t]++;
-                if (q < kMaskEvCap) mev->e[row_base + t][q] = MaskEv{layer, orig[r], weights[(size_t) t * K + r] * fmaxf(gap, 0.f), (int32_t) ((r & 15) << 1) /* mask_ev_pack(0, r) */};
+                if (q < kMaskEvCap) mev->e[row_base + t][q] = MaskEv{layer, orig[r], weights[(size_t) t * kk + r] * fmaxf(gap, 0.f), (int32_t) ((r & 15) << 1) /* mask_ev_pack(0, r) */};
             }
             my[r] = bi;
             sub_s[r] = bi;
             ++swaps;
             // SPEC-substitute-fit stage 2: the pair (router's pick, s) and whether the move is corrected; counts [2] corrected, [3] substituted
             if (lane == 0 && sub.orig != nullptr) {
-                sub.orig[(size_t) t * K + r] = (int16_t) pair_orig[r];
-                sub.flag[(size_t) t * K + r] = corr ? 1 : 0;
+                sub.orig[(size_t) t * kk + r] = (int16_t) pair_orig[r];
+                sub.flag[(size_t) t * kk + r] = corr ? 1 : 0;
                 if (cap_stats != nullptr) {
                     atomicAdd(cap_stats + 3, 1ull);
                     if (corr) atomicAdd(cap_stats + 2, 1ull);
@@ -827,20 +924,20 @@ __device__ __forceinline__ void route_resident_warp(const float* __restrict__ lo
     }
     int after = 0;
     if (lane == 0)
-        for (int r = 0; r < K; ++r) after += !have(my[r]);
+        for (int r = 0; r < kk; ++r) after += !have(my[r]);
     if (lane == 0) {
         if (swaps) {
             float m = -INFINITY;
-            for (int r = 0; r < K; ++r) m = fmaxf(m, l[my[r]]);
-            float ex[K], sum = 0.0f;
-            for (int r = 0; r < K; ++r) { ex[r] = expf(l[my[r]] - m); sum += ex[r]; }
-            for (int r = 0; r < K; ++r) weights[(size_t) t * K + r] = ex[r] / sum;
+            for (int r = 0; r < kk; ++r) m = fmaxf(m, l[my[r]]);
+            float ex[KMAX], sum = 0.0f;
+            for (int r = 0; r < kk; ++r) { ex[r] = expf(l[my[r]] - m); sum += ex[r]; }
+            for (int r = 0; r < kk; ++r) weights[(size_t) t * kk + r] = ex[r] / sum;
             // STRATA_STANDIN_LEARN: a stand-in's weight is scaled by its pair's learned correction (1 until the pair is ready)
             if (pair_c != nullptr)
-                for (int r = 0; r < K; ++r)
-                    if (sub_s[r] >= 0) weights[(size_t) t * K + r] *= pair_c[(size_t) orig[r] * ne + sub_s[r]];
+                for (int r = 0; r < kk; ++r)
+                    if (sub_s[r] >= 0) weights[(size_t) t * kk + r] *= pair_c[(size_t) orig[r] * ne + sub_s[r]];
         }
-        for (int r = 0; r < K; ++r) id[r] = my[r];
+        for (int r = 0; r < kk; ++r) id[r] = my[r];
         if (stats) {
             atomicAdd(stats + 0, (unsigned long long) tail);
             atomicAdd(stats + 1, (unsigned long long) swaps);
@@ -863,12 +960,13 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
                                  int32_t* __restrict__ lrn_rec, int layer, const float* __restrict__ pair_pe,
                                  MaskEvs* __restrict__ mev, int row_base, const uint32_t* __restrict__ fctrl,
                                  float* __restrict__ margin_out, const float* __restrict__ cap,
-                                 unsigned long long* __restrict__ cap_stats, const SubfitRoute sub, const LoopPick lp) {
+                                 unsigned long long* __restrict__ cap_stats, const SubfitRoute sub, const LoopPick lp,
+                                 int32_t* __restrict__ cand) {
     const int t = blockIdx.x;   // one warp (32 threads) per token
     if (t >= n_tok) return;
     route_resident_warp<K>(logits, ids, weights, res, t, cfg, stats, want, detail, rows, repl, ring, cheap, cheap_margin, cheap_rank0,
                         cheap_anytier, bstats, row_shift, pair_c, lrn_rec, layer, pair_pe, mev, row_base, fctrl, margin_out, cap, cap_stats, sub,
-                        lp);
+                        lp, cand);
 }
 // ---- the floor: one small struct in host-mapped memory, read by the kernel at every launch.  The host sets it once (route_cfg_init)
 // and could move it between windows (route_cfg_set_floor; nothing does today).  A higher floor replaces less.  SPEC 17's per-part
@@ -917,16 +1015,17 @@ void route_group_stats(unsigned long long out[2]) {
 }
 // The model's routed experts per layer (1..512): the stand-in stage then reads the logits rows at this stride and scans this many experts.
 // Once, after route_cfg_init and before graph capture (the value is read at every launch from host-mapped memory, like the floor).
-// top_k: the experts each token uses, 10 (the Flash-Next 512 x 10 router) or 8 (Qwen3.6-35B-A3B's 256 x 8). The stand-in, mask and post
-// kernels take any expert count up to 512 at either k (the count is a stride and a bound); anything else throws here, not at a launch.
+// top_k: the experts each token uses, 1..kRouteMaxK. The plain routing takes any of them (router_top10 / the runtime-K kernels); the
+// stand-in kernels run any k (route_resident_k_supported: 10 and 8 compiled, the rest the generic instance). The mask, post and loop
+// kernels have instances for k 10 and 8 only (route_k_supported), and their features are switched off for another k (route_shape_off_note). The count is a stride and a bound in those kernels. Anything else throws here, not at a launch.
 void route_cfg_set_experts(int n_expert, int top_k) {
     // The shape is needed by every route launch (the mask too), not only the stand-ins: with stand-ins off (STRATA_ROUTE_RESIDENT=0)
     // route_cfg_init never ran, so this returned early and the mask's launch refused ("route_cfg_set_experts was not called").  The
     // config is created here then, with the stand-ins off (margin 0: no replacement), and the stand-ins' own init fills it as before.
     if (g_cfg_host == nullptr) route_cfg_init(0, 0, 0.0f, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
     if (g_cfg_host == nullptr) return;
-    if (n_expert < 1 || n_expert > 512 || (top_k != 10 && top_k != 8))
-        throw std::invalid_argument("route_cfg_set_experts: the experts must be 1..512 and k 10 or 8");
+    if (n_expert < 1 || n_expert > kRouteMaxExperts || top_k < 1 || top_k > kRouteMaxK)
+        throw std::invalid_argument("route_cfg_set_experts: the experts must be 1..512 and k 1..16");
     g_cfg_host->ne = n_expert;
     g_cfg_host->k = top_k;
     g_cfg_shape_set = true;
@@ -948,6 +1047,27 @@ static void with_route_k(F&& f) {
     else throw std::invalid_argument("the route kernels have no instance for top-" + std::to_string(k) + " routing (compiled: 8, 10)");
 }
 bool route_k_supported(int k) { return k == 10 || k == 8; }   // the instances with_route_k runs
+// The stand-ins (route_resident_k) and their subfit apply: the compiled 10 and 8, or the generic instance (K = 0) for any other k the
+// shape allows.  with_route_k_resident runs the generic instance only when asked: the mask, post and loop kernels have no generic
+// instance yet, so they keep with_route_k and route_k_supported.
+bool route_resident_k_supported(int k) { return k >= 1 && k <= kRouteMaxK; }
+template<class F>
+static void with_route_k_resident(F&& f, bool generic) {
+    const int k = route_k_checked();
+    if (!generic && k == 10) f(std::integral_constant<int, 10>{});
+    else if (!generic && k == 8) f(std::integral_constant<int, 8>{});
+    else if (route_resident_k_supported(k)) f(std::integral_constant<int, 0>{});   // K = 0: the config's k at run time (kRouteMaxK bound)
+    else throw std::invalid_argument("the stand-in kernels take top-k 1.." + std::to_string(kRouteMaxK) + " (got " + std::to_string(k) + ")");
+}
+// One note per feature, the first time it is asked for under a shape it has no instance for (the feature stays off; routing itself is unchanged).
+void route_shape_off_note(const char* feature, int n_expert, int k) {
+    static std::mutex m;
+    static std::set<std::string> said;
+    std::lock_guard<std::mutex> lock(m);
+    if (!said.insert(feature).second) return;
+    std::fprintf(stderr, "strata: %s is off for %d experts, top-%d: its kernels have no instance for that shape (compiled: 512 x 10, 256 x 8 for the mask, post and look-ahead; top-8 and top-10 for the loop records); the routing itself runs the generic path\n",
+                 feature, n_expert, k);
+}
 int route_cfg_k() { return route_k_checked(); }
 int route_cfg_floor() { return g_cfg_host == nullptr ? -1 : g_cfg_host->lo; }
 void route_cfg_set_floor(int lo) {
@@ -1131,19 +1251,19 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
                            unsigned long long* stats, void* stream, float* want, int32_t* rows, float* repl,
                            const uint8_t* ring, const uint8_t* cheap, unsigned long long* bstats, float* row_shift,
                            const float* pair_c, int32_t* lrn_rec, int layer, const float* pair_pe, MaskEvs* mev, int row_base,
-                           float* margin_out, const SubfitRoute* sub, const LoopPick* lp) {
+                           float* margin_out, const SubfitRoute* sub, const LoopPick* lp, int32_t* cand, bool generic_instance) {
     if (!stream || n_tok < 1 || !res_layer || g_cfg_dev == nullptr) throw std::invalid_argument("native_route_resident: bad arguments");
     float cheap_margin;
     int cheap_rank0, cheap_anytier;
     resident_env(cheap_margin, cheap_rank0, cheap_anytier);
-    with_route_k([&](auto kc) {
+    with_route_k_resident([&](auto kc) {
         constexpr int K = decltype(kc)::value;
         route_resident_k<K><<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(   // one warp (32 threads) per token
             logits, ids, weights, res_layer, n_tok, g_cfg_dev, stats, want, n_tok <= 8 ? g_detail : nullptr, n_tok <= 8 ? rows : nullptr,
             n_tok <= 8 ? repl : nullptr, ring, cheap, cheap_margin, cheap_rank0, cheap_anytier, bstats, row_shift,
             pair_c, lrn_rec, layer, pair_pe, mev, row_base, g_frag_ctrl_dev, margin_out, g_cap_dev, g_cap_stats,
-            sub != nullptr ? *sub : SubfitRoute{}, lp != nullptr ? *lp : LoopPick{});
-    });
+            sub != nullptr ? *sub : SubfitRoute{}, lp != nullptr ? *lp : LoopPick{}, cand);
+    }, generic_instance);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -1589,6 +1709,7 @@ struct PostArgs {
     unsigned long long* cap_stats;
     SubfitRoute sub;            // SPEC-substitute-fit stage 2 (all null = off)
     LoopPick lp;                // --loop-adapter type 3 (off unless on)
+    int32_t* cand;              // STRATA_CAPTURE: the rule's per-pick stand-in candidate [T*K] (nullptr = off)
 };
 // SPEC-router-fuse step 2: the layer's own post-routing stages in ONE launch, one warp per token: the learner's label copy (the logits,
 // unchanged by the stages), the layer's mask (route_mask_warp), then route_resident_warp.  The same bodies in the same order as the
@@ -1607,7 +1728,7 @@ __global__ void route_post_k(PostArgs a) {
     if (a.res != nullptr)
         route_resident_warp<K>(a.logits, a.ids, a.weights, a.res, t, a.cfg, a.rstats, a.want, a.detail, a.rows, a.repl, a.rring, a.rcheap,
                             a.cheap_margin, a.cheap_rank0, a.cheap_anytier, a.bstats, a.row_shift, a.pair_c, a.lrn_rec, a.layer, a.pair_pe,
-                            a.mev, a.row_base, a.fctrl, a.margin_out, a.cap, a.cap_stats, a.sub, a.lp);
+                            a.mev, a.row_base, a.fctrl, a.margin_out, a.cap, a.cap_stats, a.sub, a.lp, a.cand);
 }
 // --loop-adapter (loop types 1-4): the pass-1 record of a core layer and the later passes' counts (loop_adapter.hpp).  One thread per
 // element; the rows are the window's rows row_base + t.  No host round trip: the counters are read where the stats are printed.
@@ -2100,6 +2221,7 @@ void native_route_post(const RoutePostArgs& r, void* stream) {
     a.margin_out = r.margin_out; a.cap = g_cap_dev; a.cap_stats = g_cap_stats;
     a.sub = r.sub != nullptr ? *r.sub : SubfitRoute{};
     a.lp = r.lp != nullptr ? *r.lp : LoopPick{};
+    a.cand = r.cand;
     with_route_k([&](auto kc) {
         constexpr int K = decltype(kc)::value;
         route_post_k<K><<<(unsigned) r.n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(a);
@@ -2657,13 +2779,13 @@ void route_repl_drain(float* usage2, size_t n) {
 }
 void route_detail_alloc() {
     if (g_detail != nullptr) return;
-    if (cudaMalloc((void**) &g_detail, 48 * sizeof(unsigned long long)) != cudaSuccess) { g_detail = nullptr; return; }
-    cudaMemset(g_detail, 0, 48 * sizeof(unsigned long long));
+    if (cudaMalloc((void**) &g_detail, kRouteDetailEntries * sizeof(unsigned long long)) != cudaSuccess) { g_detail = nullptr; return; }
+    cudaMemset(g_detail, 0, kRouteDetailEntries * sizeof(unsigned long long));
     note_scratch_dev();
 }
 void route_detail_read(unsigned long long* out16) {
-    if (g_detail == nullptr) { for (int i = 0; i < 48; ++i) out16[i] = 0; return; }
-    cudaMemcpy(out16, g_detail, 48 * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
+    if (g_detail == nullptr) { for (int i = 0; i < kRouteDetailEntries; ++i) out16[i] = 0; return; }
+    cudaMemcpy(out16, g_detail, kRouteDetailEntries * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
 }
 
 // ---- STRATA_ROUTE_WEIGHT_STATS (measurement): the router's own weights per rank, read right after the router writes them (before any
@@ -4022,7 +4144,6 @@ static std::string la_vis_name(const LaLearn& s, int v) {
     if (s.V != s.L) n += " pass " + std::to_string(s.vis_pass[(size_t) v]);
     return n;
 }
-// the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
 // the timed waits of the main stream (events before/after each wait on cs, see la_learn_pre_launch): their elapsed time into wait_ms_total
 static void la_flush_waits(LaLearn& s) {
     for (auto& p : s.wait_ev) {
@@ -4034,6 +4155,7 @@ static void la_flush_waits(LaLearn& s) {
     }
     s.wait_ev.clear();
 }
+// the stats line(s) of one learner instance since its start, "" when there are none: name is the instance's name in the lines
 static std::string la_report_inst(LaLearn& s, const char* name) {
     const std::string pre = std::string("strata serve: ") + name;
     std::vector<unsigned long long> cnt;

@@ -182,4 +182,43 @@ private:
     bool timing_ = false;
 };
 
+/// STRATA_DF2_ADAPT=1 (opt-in; off = the window is the whole --spec, as before): the window's depth per round, from the measured
+/// acceptance of each draft position.  A draft is judged only when every draft before it was accepted (the serve loop's rule: rows after a
+/// rejection are never kept), so the position's rate is its conditional rate q_j = P(draft j+1 accepted | drafts 1..j accepted).  Measured on
+/// the 6-prompt set (Qwen4 GSQ-RCO, serve logs in /mnt/nvme/strata-data/qdh/df2_measure, 17 Dec): q_j = 0.81-0.87 for j = 1..7 at temperature 0
+/// and 0.80-0.89 at temperature 1, flat, so a deeper window does not judge its tail worse;
+/// the depth only pays where a draft costs more verify time than the tokens it adds, and that is the cost model's job.  The expected tokens
+/// of a window of t rows are 1 + sum over k < t of P(the first k drafts accepted) = prod_{j<k} q_j, and the round is picked by tokens per ms
+/// (the engine's round-time model, DraftPolicy::cost_ms, measured per window size).  Decayed counts, so a change of text moves it.
+struct Dflash2DepthModel {
+    static constexpr int kPos = Dflash2Drafter::kDrafts;
+    static constexpr double kDecay = 0.97;   ///< per judged round: the counts' weight of older rounds
+    static constexpr double kPriorQ = 0.8, kPriorN = 4.0;   ///< the prior rate and its weight (rounds)
+    double ok[kPos] = {}, n[kPos] = {};
+    /// A round with `drafts` (>= 1) drafts of which `accepted` were kept.
+    void observe(int drafts, int accepted) {
+        for (int j = 0; j < kPos; ++j) { ok[j] *= kDecay; n[j] *= kDecay; }
+        for (int j = 0; j < drafts && j < kPos && j <= accepted; ++j) {
+            n[j] += 1.0;
+            if (j < accepted) ok[j] += 1.0;
+        }
+    }
+    /// The conditional acceptance of draft j + 1 (j = 0 .. kPos - 1).
+    double q(int j) const { return (ok[j] + kPriorN * kPriorQ) / (n[j] + kPriorN); }
+    /// The window size (1 + drafts, in [1, max_t]) with the most expected tokens per ms; cost_ms[t] is the round time of a window of t rows.
+    int pick(int max_t, const double* cost_ms) const {
+        int best = 1;
+        double best_rate = -1.0, p = 1.0, tokens = 1.0;   // p: P(the first k drafts accepted), k = t - 1; tokens: 1 + sum of p over k < t
+        for (int t = 1; t <= max_t && t <= kPos + 1; ++t) {
+            if (t > 1) {
+                p *= q(t - 2);   // P(the first t - 1 drafts accepted) = P(the first t - 2) * q(draft t - 1)
+                tokens += p;     // a window of t rows keeps one more token with that probability
+            }
+            const double rate = tokens / (cost_ms[t] > 0.0 ? cost_ms[t] : 1.0);
+            if (rate > best_rate) { best_rate = rate; best = t; }
+        }
+        return best;
+    }
+};
+
 }  // namespace strata::core

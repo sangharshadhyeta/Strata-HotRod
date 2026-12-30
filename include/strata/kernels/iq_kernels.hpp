@@ -53,6 +53,9 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
+/// Whether the (n_embd, n_ff) expert shape has its own row tiling and the S26 / V2K kernel instances (the expert tile table).
+/// Any other shape runs the generic warp-per-row kernels, with those two switch-only paths off (STRATA_EXPERT_V2, STRATA_EXPERT_V2K).
+bool native_expert_shape_pinned(int64_t n_embd, int64_t n_ff) noexcept;
 
 /// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff);

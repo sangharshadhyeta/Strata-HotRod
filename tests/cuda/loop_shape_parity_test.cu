@@ -4,7 +4,8 @@
 // Host-only checks (no device needed): with the loop off the schedule is the stock layer order; the record gate accepts the route's k
 // (8 and 10 have instances) and refuses the rest; the default core range is the middle third of n_layers (Qwen3.8: [16, 32)).
 // Device checks (exit 77 without a CUDA device with 32-thread warps): an own adapter (no file) loads for both shapes with the right core
-// range and k, and its state is the identity start (loop_own_params: scalars and up-projections zero).
+// range and k, and its start values match the model: identity for Qwen3.8 (entry gate 0, scalars and up-projections zero), and for
+// Qwen4 the entry gate at 1 (the extra pass starts from the core input, loop_adapter.cu own_init_host).
 //
 // Engine-level parity (NOT in this file; run with the server on a quiet machine, see the report): with the loop off, Qwen4 must match the
 // stock output byte for byte; with an identity own adapter, the looped logits must equal the defined baseline, which is the core run
@@ -41,7 +42,8 @@ bool stock_order(int64_t n_layers, int64_t qsa_interval) {
 }
 
 // Loads an own adapter for a shape and checks its core range and record width; returns false when no device can run it (exit 77 path).
-bool load_own_shape(int64_t n_layers, int64_t n_embd, int64_t hc, int64_t k, int64_t want_lo, int64_t want_hi, const char* name) {
+bool load_own_shape(int64_t n_layers, int64_t n_embd, int64_t hc, int64_t k, int64_t want_lo, int64_t want_hi, float want_gate,
+                    const char* name) {
     std::string summary, err;
     if (!loop_adapter_load("own", 2, 0.0f, n_layers, n_embd, hc, k, summary, err)) {
         std::fprintf(stderr, "%s: own load refused: %s\n", name, err.c_str());
@@ -51,6 +53,11 @@ bool load_own_shape(int64_t n_layers, int64_t n_embd, int64_t hc, int64_t k, int
     CHECK(la.core_start == want_lo && la.core_end == want_hi, name);
     CHECK(la.k == k, name);
     CHECK(la.n_layers == n_layers && la.n_embd == n_embd, name);
+    // the entry gate of pass 1 (slot 0 of the first extra pass): the model's start value
+    int n_floats = 0;
+    const float* dp = loop_own_params(&n_floats);
+    float gate = -1.0f;
+    CHECK(dp != nullptr && cudaMemcpy(&gate, dp, sizeof gate, cudaMemcpyDeviceToHost) == cudaSuccess && gate == want_gate, name);
     std::fprintf(stderr, "%s: %s\n", name, summary.c_str());
     loop_adapter_free();
     return true;
@@ -78,9 +85,9 @@ int main() {
         std::fprintf(stderr, "no CUDA device: device checks skipped\n");
         return failures == 0 ? 77 : 1;
     }
-    // Qwen3.8 keeps its range [16, 32) from 48 layers; Qwen4 gets the middle third of 40 layers: [13, 27).
-    if (!load_own_shape(48, 2560, 4, 10, 16, 32, "qwen3.8 own")) return 77;
-    if (!load_own_shape(40, 2048, 4, 8, 13, 27, "qwen4 own")) return 77;
+    // Qwen3.8 keeps its range [16, 32) from 48 layers; Qwen4 takes the trained loop's core [12, 28) (core_layers 12..27).
+    if (!load_own_shape(48, 2560, 4, 10, 16, 32, 0.0f, "qwen3.8 own")) return 77;
+    if (!load_own_shape(40, 2048, 4, 8, 12, 28, 1.0f, "qwen4 own")) return 77;
 
     std::fprintf(stderr, failures == 0 ? "loop_shape_parity: ok\n" : "loop_shape_parity: %d failure(s)\n", failures);
     return failures == 0 ? 0 : 1;

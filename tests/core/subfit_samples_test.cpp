@@ -199,35 +199,37 @@ void test_round_trip_distinct() {
             }
         }
     }
-    SampleReader rd;
-    CHECK(rd.open(path, err), ("reopen: " + err).c_str());
-    for (int r = 0; r < 4; ++r) {
-        Record got;
-        CHECK(rd.next(got, err), "a record is read");
-        if (r == 2) {
-            CHECK(got.tag == 2 && got.layer == layers[r] && got.e == 402 && got.rank == 2, "tag 2 fields as written");
-            CHECK(got.w == 0.25f + 0.0625f * 2.0f, "tag 2 w exact");
+    {   // closed before the remove: Windows does not delete an open file (filesystem::remove throws)
+        SampleReader rd;
+        CHECK(rd.open(path, err), ("reopen: " + err).c_str());
+        for (int r = 0; r < 4; ++r) {
+            Record got;
+            CHECK(rd.next(got, err), "a record is read");
+            if (r == 2) {
+                CHECK(got.tag == 2 && got.layer == layers[r] && got.e == 402 && got.rank == 2, "tag 2 fields as written");
+                CHECK(got.w == 0.25f + 0.0625f * 2.0f, "tag 2 w exact");
+                fill(x, r, 0);
+                fill(ye, r, 2);
+                bool ok = got.x.size() == N && got.ye.size() == N && got.ys.empty();
+                for (uint32_t i = 0; ok && i < N; ++i) ok = got.x[i] == bf(x[i]) && got.ye[i] == bf(ye[i]);
+                CHECK(ok, "tag 2: x and y_e are the bf16 of their own inputs (no swap, no zeroing)");
+                continue;
+            }
+            CHECK(got.tag == 1 && got.layer == layers[r] && got.e == 100 + r && got.s == 200 + r && got.rank == r + 2,
+                  "tag 1 fields as written (layer, e, s, rank)");
             fill(x, r, 0);
+            fill(ys, r, 1);
             fill(ye, r, 2);
-            bool ok = got.x.size() == N && got.ye.size() == N && got.ys.empty();
-            for (uint32_t i = 0; ok && i < N; ++i) ok = got.x[i] == bf(x[i]) && got.ye[i] == bf(ye[i]);
-            CHECK(ok, "tag 2: x and y_e are the bf16 of their own inputs (no swap, no zeroing)");
-            continue;
+            bool ok = got.x.size() == N && got.ys.size() == N && got.ye.size() == N;
+            for (uint32_t i = 0; ok && i < N; ++i) ok = got.x[i] == bf(x[i]) && got.ys[i] == bf(ys[i]) && got.ye[i] == bf(ye[i]);
+            CHECK(ok, "tag 1: x, y_s and y_e are the bf16 of their own inputs (no swap, no zeroing)");
+            double ye_energy = 0.0;
+            for (float v : got.ye) ye_energy += (double) v * (double) v;
+            CHECK(ye_energy > 1.0, "tag 1: the stored y_e is not zero");
         }
-        CHECK(got.tag == 1 && got.layer == layers[r] && got.e == 100 + r && got.s == 200 + r && got.rank == r + 2,
-              "tag 1 fields as written (layer, e, s, rank)");
-        fill(x, r, 0);
-        fill(ys, r, 1);
-        fill(ye, r, 2);
-        bool ok = got.x.size() == N && got.ys.size() == N && got.ye.size() == N;
-        for (uint32_t i = 0; ok && i < N; ++i) ok = got.x[i] == bf(x[i]) && got.ys[i] == bf(ys[i]) && got.ye[i] == bf(ye[i]);
-        CHECK(ok, "tag 1: x, y_s and y_e are the bf16 of their own inputs (no swap, no zeroing)");
-        double ye_energy = 0.0;
-        for (float v : got.ye) ye_energy += (double) v * (double) v;
-        CHECK(ye_energy > 1.0, "tag 1: the stored y_e is not zero");
+        Record tail;
+        CHECK(!rd.next(tail, err) && err.empty(), "clean end after four records");
     }
-    Record tail;
-    CHECK(!rd.next(tail, err) && err.empty(), "clean end after four records");
     std::filesystem::remove(path);
 }
 

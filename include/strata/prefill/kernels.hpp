@@ -24,6 +24,16 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr, int64_t n_e = 2560);
+/// STRATA_ROUTER_TRACE_MIXPART (measurement): the mixing half's share of gr_mix_r's row, bf16: mix16[t, d] = mean_c rs[t, c] w[c, d]
+/// sigmoid(gated[t, c, d]) 2 sigmoid(inj[t, c] / hc) bo[t, d].  bo, inj: the mixing half's output and inject as its write read them.
+void gr_mix_part(const float* bo, const float* inj, const float* rs, const float* w_norm, const float* gated, uint16_t* mix16,
+                 int64_t T, void* stream, int64_t n_e);
+/// STRATA_ROUTER_TRACE_ATTNW (measurement): w[t * M + m] = the head-mean attention probability of query row t over positions
+/// pos_t - M + 1 + m (the window includes pos_t; zero-padded before position 0; zero where not selected), normalised over the
+/// row's selected cells. Recomputed from q (T x n_head x head_dim, as the attention read it), the pools and the selection (ids T x cap,
+/// steps). False (nothing launched) for a KV format or shape it does not recompute. Debug/measurement only; see attnw_tap_notes.md.
+bool attn_window_record(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const strata::kernels::QsaShapes& s, int64_t M, float* w, int64_t T, void* stream);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
@@ -128,6 +138,9 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
 /// anyway: the replacement saved nothing), and the token's weights are the softmax of its chosen logits again.  `needed` is n_expert int32 of scratch.
 void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, const int32_t* res, const int32_t* pre, int32_t* needed, void* stream,
                     int64_t k = 10);
+/// STRATA_PREFILL_STANDIN_ONLY (after standin_route, no agree): every pick still off the card (res < 0) takes `fallback`, a resident expert
+/// of the layer, keeping its weight.  The ids of T rows at stride k.  fallback < 0 (no resident expert): nothing changes.
+void standin_only(int32_t* ids, const int32_t* res, int64_t T, int32_t fallback, void* stream, int64_t k = 10);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].  Qwen3.8 dims only
 /// (n_e 2560, n_ff 640): other values refuse.
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream, int64_t n_e = 2560, int64_t n_ff = 640);

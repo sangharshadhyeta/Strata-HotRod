@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/moe_combine.cuh"
+#include "strata/kernels/route_shapes.hpp"   // kRouteMaxK: the generic combine takes any k up to it at run time
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
@@ -190,8 +191,8 @@ void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memo
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream, const MoeLearnTap* tap) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > kRouteMaxK)
+        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..16 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -241,8 +242,8 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const MoeLearnTap* tap) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > kRouteMaxK || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..16 experts, tokens");
     if (vec4_k_supported(k) && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
@@ -262,8 +263,8 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream, const MoeLearnTap* tap) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
-        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > kRouteMaxK || n_tok < 1 || !shared || !shared_gate)
+        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..16 experts, tokens");
     combine<true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         hits, weights, shared, output, n_embd, int(k), shared_gate, tap ? *tap : MoeLearnTap{});
     const auto error = cudaGetLastError();
@@ -271,8 +272,8 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
 }
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > kRouteMaxK || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..16 experts, tokens");
     combine<true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         hits, weights, shared, output, n_embd, int(k), nullptr, MoeLearnTap{});
     const auto error = cudaGetLastError();

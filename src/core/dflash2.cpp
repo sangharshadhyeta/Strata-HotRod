@@ -630,7 +630,9 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
                                  "first tapped row %lld, first context position %lld, first draft position %lld\n",
                          (long long) prompt_base_, (long long) prompt_captured_, (long long) (prompt_ingested_ - ingested_before),
                          (long long) tapped_from, (long long) (have_ctx_ == 0 ? pos0 : first_pos_), (long long) pos0);
-            // scale check: the RMS of each tap of the last prompt row (prefill's copy) and of the first draft's window row 0 (the verifier's)
+            // scale check only: the RMS of each tap of the last prompt row (prefill's copy, position pos0 - 1) and of the first draft's window
+            // row 0 (the verifier's, position pos0).  These are DIFFERENT tokens, so the two RMS values need not match; a same-position
+            // prefill-vs-verifier comparison would need overlapping rows, which the prefill does not record (see prompt_rows).
             const size_t tap_n = taps_.size() * (size_t) N_;
             if (prompt_ingested_ > 0 && prompt_taps_ != nullptr && pos0 - 1 >= prompt_base_) {
                 std::vector<float> pr(tap_n), vr(tap_n);

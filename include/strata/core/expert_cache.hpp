@@ -159,6 +159,22 @@ public:
     /// always.  CUDA only: a HIP build refuses it at open.  The slots past `slots()` after a shrink must hold no
     /// resident expert and no loan: the CALLER evicts them first (they become CPU misses).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
+    /// #m5c: --cache-max-mib (needs the segmented arena): the address range of `bytes` is RESERVED for the maximum
+    /// number of slots, but `open` / `open_sized` map only the segments their own size needs (today's grant-limited
+    /// want).  `full_slots()` is then the maximum, `slots()` the mapped ones; a `grow` maps more, up to the maximum.
+    /// 0 (the default): off, byte-identical to a cache opened without it.  A maximum at or below the opened size is
+    /// ignored by `open` / `open_sized` (the caller logs it).
+    void set_max_bytes(int64_t bytes) { max_req_ = bytes > 0 ? bytes : 0; }
+    int64_t max_bytes() const { return max_req_; }
+    /// #m5c: `open_sized` maps only the first `n` of its slots (the rest of the list is the larger maximum's
+    /// candidates, see `set_max_bytes`); 0 (the default): every slot is mapped.
+    void set_open_slots(int64_t n) { open_req_ = n > 0 ? n : 0; }
+    /// #m5c: the slots an admission or an expert swap may use NOW: `slots()` when a maximum is set (the mapped ones),
+    /// `full_slots()` otherwise (unchanged behaviour).
+    int64_t usable_slots() const { return max_req_ > 0 ? live_slots_ : slots_; }
+    /// #m5c: drops the residency of `(layer, expert)` without touching its slot (used when a slot it was handed is
+    /// already another expert's).
+    void forget(int64_t layer, int64_t expert);
     /// STRATA_MMQ_DIRECT: `open_sized` leaves at least `g` bytes of room after each slot's blob (the prompt MMQ
     /// reads a little past a down matrix when it reads an expert in its slot).  Set before opening, like
     /// `set_segment_bytes`; `close` keeps it.  0 (the default): no guard.  The uniform `open` ignores it, and so does
@@ -277,7 +293,13 @@ private:
     std::size_t blocking_staging_bytes_ = 0;
 #endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
-    bool open_segmented(uint64_t want, std::string& err);
+    /// #m5c: `open`'s body for an arena of `want` bytes mapped out of `full` bytes reserved, with `slots_live` slots
+    /// usable and `slots_full` slots in the arena; `blob_bytes` is the uniform slot size (1 for `open_sized`).
+    bool open_arena(uint64_t want, uint64_t full, int64_t slots_live, int64_t slots_full, int64_t n_layers,
+                    int64_t n_expert, int64_t blob_bytes, std::string& err);
+    bool open_segmented(uint64_t want, uint64_t full, std::string& err);
+    int64_t max_req_ = 0;               ///< #m5c: --cache-max-mib in bytes (0: off)
+    int64_t open_req_ = 0;              ///< #m5c: open_sized's mapped slot count (0: all)
     void release_segmented();
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;            ///< #533: slots() - all of them unless shrunk

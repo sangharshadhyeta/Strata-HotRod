@@ -179,6 +179,25 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
+// STRATA_ROUTER_TRACE_MIXPART (measurement only): the mixing half's share of gr_mix_r's row.  gr_write adds bo * 2 sigm(inj / HC) to
+// each stream, and gr_mix_r is linear in the streams for fixed row scales rs and gate g, so with the same rs and g:
+// mixed = share(bo, inj) + the same sum over the streams before that write.  bo and inj are the mixing half's own (saved before its write).
+__global__ void mix_part_kernel(const float* __restrict__ bo, const float* __restrict__ inj, const float* __restrict__ rs,
+                                const float* __restrict__ w, const float* __restrict__ g, uint16_t* __restrict__ mix16,
+                                int64_t T, int n_e) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * n_e) return;
+    const int64_t t = i / n_e, d = i % n_e;
+    float s = 0.0f;
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);   // gr_write_kernel's scale, bit for bit
+        const float x = bo[i] * sc * rs[t * HC + c] * w[c * n_e + d];   // gr_mix_r_kernel's factors, with R's term replaced by the write's
+        s = fmaf(x, sigm(g[t * (n_e * HC) + c * n_e + d]), s);
+    }
+    s /= (float) HC;
+    mix16[i] = act16(s);
+}
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
 // the same bits, and R is not read back
@@ -2361,6 +2380,12 @@ __global__ void standin_route_k(const float* __restrict__ logits, int32_t* __res
         for (int r = 0; r < K; ++r) id[r] = my[r];
     }
 }
+// STRATA_PREFILL_STANDIN_ONLY: a pick still off the card after standin_route takes the layer's resident fallback, keeping its weight (nothing read).
+__global__ void standin_only_k(int32_t* __restrict__ ids, const int32_t* __restrict__ res, int64_t n, int32_t fallback) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (res[ids[i]] < 0) ids[i] = fallback;
+}
 // STRATA_PREFILL_STANDIN_AGREE: an expert is read OR replaced, for every token alike.  A read is saved only when every pick of a non-resident expert in the chunk is replaced; where
 // one token keeps the expert (an exact pick) the expert is read anyway, and replacing its other picks saves nothing and only loses accuracy.  Pass 1 marks the non-resident experts the
 // stand-in pass left in the picks (they will be read); pass 2 puts the router's own pick back wherever it was replaced away from a marked expert, and gives a token whose ten changed its
@@ -2928,6 +2953,117 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
                                                                             mixed_h, mixed16_lo, (int) n_e);
     check("gr_mix_r");
 }
+void gr_mix_part(const float* bo, const float* inj, const float* rs, const float* w_norm, const float* gated, uint16_t* mix16,
+                 int64_t T, void* stream, int64_t n_e) {
+    mix_part_kernel<<<blocks_for(T * n_e), 256, 0, (cudaStream_t) stream>>>(bo, inj, rs, w_norm, gated, mix16, T, (int) n_e);
+    check("gr_mix_part");
+}
+// STRATA_ROUTER_TRACE_ATTNW (measurement only; docs/qdh-proposals/attnw_tap_notes.md): the head-mean attention probability of each query row
+// over its last M positions, recomputed from the layer's Q, its KV pools and its selection. One block per row; the block walks the query heads
+// in order. Per head: the scores of the row's selected cells (K dequantised as the attention kernels read it), the softmax over the selected set
+// (the real attention's normalisation), and the window's probabilities (0 where the window position is not selected) added to the window's
+// accumulator. The output is that sum divided by the number of query heads. Deterministic: no atomics; the sums run in a fixed order.
+__device__ __forceinline__ float attnw_k_elem(const strata::kernels::QsaAttnPools& p, int fmt, int64_t row, int64_t d, int64_t D) {
+    if (fmt == 0) return __half2float(__ushort_as_half(p.k_pool[row * D + d]));                       // fp16 cells
+    if (fmt == 1) return (float) p.k_q[row * D + d] * __half2float(__ushort_as_half(p.k_scale[row * (D / 64) + d / 64]));   // int8, fp16 scale per 64
+    const uint8_t* blk = p.k_q4 + row * (D / 32) * 18 + (d / 32) * 18;                                  // q4_0 block: fp16 d, 16 bytes of nibbles
+    const uint16_t db = (uint16_t) (blk[0] | (blk[1] << 8));
+    const int j = (int) (d % 32);
+    const uint8_t byte = blk[2 + (j % 16)];
+    const int nib = j < 16 ? (byte & 0x0F) : (byte >> 4);
+    return (float) (nib - 8) * __half2float(__ushort_as_half(db));
+}
+// Block reduction over the 128 threads (blockDim must be a power of two); every thread gets the result.
+__device__ float attnw_block_reduce(float v, float* red, bool use_max) {
+    const int t = threadIdx.x;
+    red[t] = v;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (t < s) red[t] = use_max ? fmaxf(red[t], red[t + s]) : red[t] + red[t + s];
+        __syncthreads();
+    }
+    const float r = red[0];
+    __syncthreads();
+    return r;
+}
+__global__ void attnw_kernel(const float* __restrict__ q, const strata::kernels::QsaAttnPools pools, const int32_t* __restrict__ ids,
+                             const int32_t* __restrict__ steps, int64_t cap, int64_t n_head, int64_t n_head_kv, int64_t D,
+                             int64_t page_size, int fmt, int64_t M, float* __restrict__ w) {
+    extern __shared__ float sh[];
+    float* sc = sh;            // [cap]: this head's scores, then its probabilities
+    float* wacc = sc + cap;    // [M]: the window's sum over the heads so far
+    float* qs = wacc + M;      // [D]: this head's query
+    float* red = qs + D;       // [blockDim]
+    const int64_t t = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+    const int64_t pos = (int64_t) steps[t * strata::kernels::kStepCount + strata::kernels::kStepPos];
+    int64_t width = (int64_t) steps[t * strata::kernels::kStepCount + strata::kernels::kStepWidth];
+    if (width > cap) width = cap;
+    if (width < 0) width = 0;
+    const int32_t* idt = ids + t * cap;   // ascending logical cells (= positions) of this row's selection
+    const int64_t G = n_head / n_head_kv;
+    const float scale = 1.0f / sqrtf((float) D);
+    for (int64_t m = tid; m < M; m += nt) wacc[m] = 0.0f;
+    __syncthreads();
+    for (int64_t h = 0; h < n_head; ++h) {
+        const int64_t kvh = h / G;   // the query head's KV head: q / (n_head / n_head_kv)
+        for (int64_t d = tid; d < D; d += nt) qs[d] = q[t * n_head * D + h * D + d];
+        __syncthreads();
+        for (int64_t j = tid; j < width; j += nt) {
+            const int64_t cell = (int64_t) idt[j];
+            const int64_t row = ((int64_t) pools.page_table[cell / page_size] * n_head_kv + kvh) * page_size + (cell % page_size);
+            float acc = 0.0f;
+            for (int64_t d = 0; d < D; ++d) acc = fmaf(qs[d], attnw_k_elem(pools, fmt, row, d, D), acc);
+            sc[j] = acc * scale;
+        }
+        __syncthreads();
+        float mx = -FLT_MAX;
+        for (int64_t j = tid; j < width; j += nt) mx = fmaxf(mx, sc[j]);
+        mx = attnw_block_reduce(mx, red, true);
+        float sum = 0.0f;
+        for (int64_t j = tid; j < width; j += nt) {
+            const float e = expf(sc[j] - mx);
+            sc[j] = e;
+            sum += e;
+        }
+        sum = attnw_block_reduce(sum, red, false);
+        for (int64_t j = tid; j < width; j += nt) sc[j] = sc[j] / sum;
+        __syncthreads();
+        // window position p - M + 1 + m: its probability when it is in the selection, else 0 (binary search in the ascending ids)
+        for (int64_t m = tid; m < M; m += nt) {
+            const int64_t wp = pos - (M - 1) + m;
+            if (wp < 0) continue;
+            int64_t lo = 0, hi = width;
+            while (lo < hi) {
+                const int64_t mid = (lo + hi) / 2;
+                if ((int64_t) idt[mid] < wp) lo = mid + 1; else hi = mid;
+            }
+            if (lo < width && (int64_t) idt[lo] == wp) wacc[m] += sc[lo];
+        }
+        __syncthreads();
+    }
+    for (int64_t m = tid; m < M; m += nt) w[t * M + m] = wacc[m] / (float) n_head;
+}
+// Recomputation for STRATA_ROUTER_TRACE_ATTNW: w[t * M + m] for the T rows of a chunk, from the Q the attention used (q: T x n_head x head_dim,
+// rotated and normed as the attention reads it), the pools it reads (pools as the attention call got them), the selection (ids: T x cap; steps:
+// the step buffer) and the same shape. Returns false, launching nothing, for a KV format or a shape it does not recompute.
+bool attn_window_record(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                        const strata::kernels::QsaShapes& s, int64_t M, float* w, int64_t T, void* stream) {
+    int fmt = 0;
+    if (pools.k_q4 != nullptr) fmt = 2;
+    else if (pools.k_q != nullptr && pools.k_scale != nullptr) fmt = 1;
+    else if (pools.k_pool != nullptr) fmt = 0;
+    else return false;
+    const int64_t D = s.head_dim;
+    if (q == nullptr || ids == nullptr || steps == nullptr || w == nullptr || pools.page_table == nullptr) return false;
+    if (M < 1 || M > 512 || T < 1 || cap < 1 || s.page_size < 1) return false;
+    if (s.n_head < 1 || s.n_head_kv < 1 || s.n_head % s.n_head_kv != 0 || D < 64 || D % 64 != 0) return false;
+    const size_t shmem = (size_t) (cap + M + D + 128) * sizeof(float);   // blockDim 128
+    if (shmem > 48 * 1024) return false;
+    attnw_kernel<<<(unsigned) T, 128, shmem, (cudaStream_t) stream>>>(q, pools, ids, steps, cap, s.n_head, s.n_head_kv, D, s.page_size, fmt,
+                                                                       M, w);
+    check("attn_window_record");
+    return true;
+}
 // The compiled instances of the fused up projection, as (residual width, hc_lr) pairs: Qwen3.8 and Qwen4-35B-A3B. The
 // tiles divide both shapes (gr_upmix_launch's static_asserts). um_instance: 1 = Qwen3.8, 2 = Qwen4, 0 = no instance.
 constexpr int UM_N_Q38 = 2560, UM_LR_Q38 = 320, UM_N_Q4 = 2048, UM_LR_Q4 = 256;
@@ -3259,8 +3395,12 @@ void standin_route(const float* logits, int32_t* ids, float* weights, int64_t T,
     if (k < 1 || k > kStandinKMax) refuse_shape("standin_route (experts a token: 1..32)", k, kStandinKMax);
     // the loop tables (LoopPick::orig, sub) are laid out K a token: a loop on a K it does not support is refused.  A call without a
     // loop table (orig null on both) reads no record and runs at any K (the stand-in rule takes K as its stride).
-    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k))
-        refuse_shape("standin_route with a loop table", k, 10);
+    if (((lp != nullptr && lp->orig != nullptr) || (lp_norec != nullptr && lp_norec->orig != nullptr)) && !strata::kernels::loop_records_k_supported(k)) {
+        // the record instances are the route's: top-8 (Qwen4) and top-10 (Qwen3.8); any other k is refused here
+        std::fprintf(stderr, "prefill standin_route with a loop table: refused (got top-%lld; the loop records are built for top-8 and top-10)\n",
+                     (long long) k);
+        std::exit(1);
+    }
     const strata::kernels::LoopPick keep = lp != nullptr ? *lp : strata::kernels::LoopPick{};
     // without a loop table every row is a record row (keep.orig null): the non-keeping rule and policy are not read
     const strata::kernels::LoopPick twin = lp_norec != nullptr ? *lp_norec : strata::kernels::LoopPick{};
@@ -3274,6 +3414,12 @@ void standin_agree(const float* logits, int32_t* ids, float* weights, int64_t T,
     standin_agree_mark_k<<<blocks_for(T * k), 256, 0, (cudaStream_t) stream>>>(ids, res, T * k, needed);
     standin_agree_restore_k<<<(unsigned) ((T + 127) / 128), 128, 0, (cudaStream_t) stream>>>(logits, ids, weights, pre, res, needed, (int) n_expert, T, (int) k);
     check("standin_agree");
+}
+void standin_only(int32_t* ids, const int32_t* res, int64_t T, int32_t fallback, void* stream, int64_t k) {
+    if (k < 1 || k > kStandinKMax) refuse_shape("standin_only (experts a token: 1..32)", k, kStandinKMax);
+    if (fallback < 0 || T <= 0) return;   // no resident expert in the layer: the picks stay
+    standin_only_k<<<blocks_for(T * k), 256, 0, (cudaStream_t) stream>>>(ids, res, T * k, fallback);
+    check("standin_only");
 }
 // The canonical Q2_0 blob (blob_dequant*) exists for Qwen3.8's dims only (1280 x 640 gate/up codes, 2560 x 160 down codes): other
 // dims refuse here, before the launch.  The native packs never reach it (they dequantize through the iq_ kernels).

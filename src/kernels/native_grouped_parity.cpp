@@ -359,6 +359,9 @@ int main(int argc, char** argv) {
 #endif
                    8})        // STRATA_GU_FMTS
         for (int dt : {20, 23, 42, 7, 8}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS; IQ4_XS: n_ff % 256
+    // the downs added to STRATA_D_FMTS for the Qwen4-35B-A3B-GSQ-RCO files (n_embd 2048, n_ff 512: 2 blocks per row)
+    for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13, 8})
+        for (int dt : {16, 17, 18, 21, 22, 29, 12}) check(gu, dt, 2048, 512, s, rng);
     check(42, 42, 2560, 640, s, rng);
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(21, 23, 2560, 768, s, rng);

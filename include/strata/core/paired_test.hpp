@@ -121,6 +121,18 @@ inline Verdict decide(const PairStats& s, const Rule& r, bool quality_blocked, R
     return v;
 }
 
+// The name of a reason for the stderr lines (the same strings the Qwen engine's verify.cpp prints).
+inline const char* reason_name(Reason why) {
+    switch (why) {
+        case Reason::Move: return "move";
+        case Reason::BelowDelta: return "keep: below the minimum effect";
+        case Reason::Cap: return "keep: pair cap";
+        case Reason::Quality: return "keep: quality";
+        case Reason::Cuts: return "keep: cuts";
+        default: return "keep";
+    }
+}
+
 // The direction state of a test (the budget's and the mask's, the same rule): a win keeps the direction first; a loss tries the other
 // direction against the same base; both lost: the other direction first next round.  The candidate's direction is first (stage 0)
 // or -first (stage 1).

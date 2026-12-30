@@ -166,6 +166,13 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// --state-gate: the router's raw top-1 expert of every layer for each row of the last decode window, read after run():
+    /// out[t * n_layers + l] for t < T (T <= kVerifyMaxT).  Off unless set_route_top1 was called before init (a single
+    /// stage, no pass-choice window): false then, and nothing is read.
+    bool route_top1_last(int T, int32_t* out) const;
+    /// The router's raw picks (before any mask or stand-in move one) are copied to the device in every decode window's
+    /// graph, and route_top1_last reads them.  Before init (the graphs are captured after it).
+    void set_route_top1(bool on) { rt_req_ = on; }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -194,6 +201,10 @@ public:
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    // The next window's per-row facts bias (docs/MEMORY.md): row t adds `val[t]` to the logit of token `tok[t]` (-1: none), for the rows 0..n-1 of the
+    // window about to run; the rows past n get none.  n = 0 clears it.  Applied with the sampling, outside the captured graph, so it changes
+    // freely from window to window.  Greedy windows take the generic sampler while it is set.  Forwarded to the final stage of a layer split.
+    void set_pos_bias(const int32_t* tok, const float* val, int n);
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -220,6 +231,12 @@ public:
     /// drafter probability over its draft rows (the dprob the decode loop already holds before it launches the window; the value the re-check by
     /// draft confidence buckets).  NaN (the default, and what run() leaves behind) = no drafter signal: the window runs every pass.  Cleared by run().
     void set_pass_confidence(double c) { seg_conf_in_ = c; }
+    /// STRATA_LOOP_SKIP=detector: a window runs one pass unless the serve loop asks for every pass (set_pass_loop, for the
+    /// next run(); it stays until changed).  The drafter's confidence plays no part.
+    static bool loop_detector_mode();
+    void set_pass_loop(bool on) { seg_det_loop_ = on; }
+    bool pass_loop() const { return seg_det_loop_; }
+    bool seg_det_loop_ = false;
     /// Counters of the rejection path (windows judged, drafts kept / offered over its rows with a q list).
     int64_t spec_windows = 0;
 
@@ -294,6 +311,14 @@ public:
     /// route_budget_begin at a request's first window, route_budget_window before each window (decode or prompt), and
     /// route_budget_after after a decode window's sync and before its commit.  Off (no calls change anything) when unset.
     static void route_budget_begin(int64_t prompt_tokens);
+    /// S14 (per-request stand-in strictness, serve GEN keys standin_floor / standin_mult; generate.cpp): the floor the stand-ins run with
+    /// (the first rank a stand-in may replace; a value at or above the model's last rank + 1 = none) and the factor on the budgets.
+    struct StandinSetting {
+        int floor = 0;
+        float mult = 1.0f;
+    };
+    static StandinSetting standin_setting();
+    static void set_standin_setting(StandinSetting s);   // between requests and windows; off (no-op on the device) when the stand-ins are off
     /// `auto_ok` = false (a decode-loop window that holds prompt tokens, a merged one): the decode budget stays the static one, not the AUTO search's
     void route_budget_window(bool decode, bool auto_ok = true);
     void route_budget_after(int n_keep);
@@ -385,6 +410,11 @@ public:
     /// (FRAGILE on): loads the learned b, k, step and counts from `path` when its fingerprint is model_fp, and keeps writing that file
     /// after each finished AUTO test and each k update.  An empty path keeps nothing.
     static bool route_fragile_on();
+    /// --state-gate without a control vector: the re-check's cuts alone.  The stand-in budgets, the tuners, the learners and
+    /// the brake stay as with STRATA_FRAGILE_RECHECK off; a cut's next window decides row 0 exactly.  The serve loop decides
+    /// when a cut is taken.  Before init.  False (and nothing changes) when the re-check is on or the row-only successor is off.
+    static bool set_route_cuts_only();
+    static bool route_cuts_only();
     static void route_tune_open(const std::string& path, uint64_t model_fp);
     /// STRATA_LA_LEARN=1 (opt-in): the look-ahead's learned corrections.  la_learn_open(path, msg) loads the saved state of this model
     /// (false with msg when there is none); la_learn_request_end(path, report) saves it to path (when not empty) and returns the stats
@@ -436,6 +466,12 @@ public:
     void mask_learn_settle(bool exact_ok, int32_t exact_top1);
     void mask_learn_window(int T, int kept, bool cut);
     std::string standin_learn_report();
+    /// QDH M5 (STRATA_QDH_ROW on the window path): the request's counter line, "" when the decode row is off.  Called at the request's end
+    /// whatever the stand-in learner's state (the line and the dump file do not depend on it).
+    std::string qdh_row_report();
+    /// QDH demand gate (spec key `gate`): after a window has ended and its tokens and out are final, the signal of its last accepted row
+    /// (the head's entropy, logits_entropy_rows) goes to every gated row (DecodeRow::gate_window).  Head stage only; nothing when no row is gated.
+    void qdh_gate_window(int T, const int32_t* tokens, const int32_t* out);
     /// STRATA_STANDIN_BALANCE=1 (opt-in; needs STRATA_STANDIN_LEARN): the stand-ins' risk per pair and the per-expert keep / give-up decision.
     /// standin_balance_on(): the switch.  standin_balance_commit(n, use, miss, keep): n committed decode tokens; every 256 of them one round:
     /// per layer, experts ranked by use x best err / (decayed demand misses + 1); the top decile gets factor 4 (kept), the bottom decile 0.25
@@ -608,6 +644,16 @@ public:
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err);
 
+    /// STRATA_HARM_IDLE (harm_idle.hpp): the exact top-1 id of each of the last window's T rows, into top1[0..T), kept in
+    /// memory (no file).  The same head-logits read and argmax rule as window_logprobs.  A layer split's earlier stage
+    /// forwards to the stage that holds the head.
+    bool window_exact_top1(int T, int32_t* top1, std::string& err);
+
+    /// STRATA_HARM_IDLE: the budget test's flip verdict for one replayed row, the sibling of route_fragile_settle for the idle
+    /// pass.  It touches only the running test's per-arm counts (auto_rc, auto_fl) and its own ho_rc / ho_fl; it never touches
+    /// the pending cut state or the request's brake counts (req_rc, req_fl), which belong to a live re-check.
+    static void route_harm_idle_settle(int arm, bool flipped);
+
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
@@ -654,6 +700,10 @@ public:
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
+
+    /// Loop Detection at startup: every window size's graphs and its pass chain are built now, so the card memory they take is seen
+    /// before the first request.  False: one could not be built (err says which).
+    bool prebuild_windows(std::string& err);
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
@@ -748,6 +798,9 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    int32_t* pos_bias_tok_d_ = nullptr;   ///< set_pos_bias: [kVerifyMaxT] on the device
+    float* pos_bias_val_d_ = nullptr;
+    bool pos_bias_on_ = false;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE): the pass-1 record of each core layer, one slice per core layer, rows = the window's
@@ -941,6 +994,12 @@ private:
     int cyc_visit_ = 0;       ///< the visit being recorded / run
     int cyc_hop_ = 0;         ///< its place in the itinerary (set by the hop before it)
     std::vector<strata::kernels::LoopStep> sched_;   ///< this stage's step order (build_loop_schedule), built once in init
+    // Loop Detection, detector on the side: a window the detector has not fired on runs the model's own layer order (sched_'s pass 0)
+    // with the loop code off, as one graph, and fills the later passes' state (seg_fill) so that a later window can still be looped
+    std::vector<strata::kernels::LoopStep> plain_sched_;
+    cudaGraphExec_t plain_[2][9] = {};               ///< [ar_off_][T]
+    bool plain_rec_ = false;                         ///< record_window is capturing such a graph
+    int64_t full_pos_ = -1;                          ///< the last full window's position (-1: the last window was plain)
     bool cyc_entered_ = false;   ///< run() was entered from the previous hop (not from the caller)
     void cyc_select(int visit);
     std::vector<strata::kernels::LoopStep> cyc_owner_steps() const;   ///< every step this stage runs in a window
@@ -1098,7 +1157,24 @@ private:
     int dbg_T_ = 0; int64_t dbg_pos0_ = 0;
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
+    int32_t* h_cand_ = nullptr;  int32_t* m_cand_ = nullptr;    // T * k, STRATA_CAPTURE only (null when off): the stand-in rule's candidate per pick
     float* h_w_ = nullptr;       float* m_w_ = nullptr;         // T * k
+    uint16_t* h_rs_ids_ = nullptr; uint16_t* m_rs_ids_ = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the router's top-N ids per row (T * rs_n_), host-mapped
+    float* h_rs_lg_ = nullptr;     float* m_rs_lg_ = nullptr;        // the same picks' raw logits (T * rs_n_); both null unless rs_n_ > 0
+    int rs_n_ = 0;                 // STRATA_ROUTER_TRACE_SCORES = N; 0: off (no buffers, no kernel launch, no pool hand-off)
+    // STRATA_ATTNW_DECODE=M (stage 1, recording only; docs/DESIGN-router.md 16.7): the head-mean window of each decode row at each QSA
+    // layer, host-mapped per layer: h_aw_ [aw_layers_][max_t_][M] floats, h_aw_pos_ [aw_layers_][max_t_] positions.  aw_M_ 0: off (nothing
+    // allocated, launched or handed to the pool).  aw_have_[l] is set when layer l's window is recorded (at capture or at run time).
+    int64_t aw_M_ = 0;
+    int aw_layers_ = 0;
+    float* h_aw_ = nullptr;        float* m_aw_ = nullptr;
+    int32_t* h_aw_pos_ = nullptr;  int32_t* m_aw_pos_ = nullptr;
+    std::vector<uint8_t> aw_have_;
+    strata::kernels::QsaShapes aw_shapes_;
+    // one window for `n` rows t0.. of layer l, right after that layer's attention over `p` (the rows' own pools); nothing when off
+    void attnw_decode_record(int64_t l, int t0, int n, const strata::kernels::QsaAttnPools& p, cudaStream_t cs);
+    // the pool call of layer l for rows tb.. (n rows) gets their window (or none when layer l has none)
+    void attnw_dispatch(int64_t l, int tb, int n);
     uint32_t* h_seq_ = nullptr;  uint32_t* m_seq_ = nullptr;
     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
@@ -1181,6 +1257,8 @@ private:
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
+    float* gate_ent_ = nullptr;        ///< QDH demand gate: the head's entropy per row (T floats; null unless STRATA_QDH_ROW is set)
+    bool gate_ent_live_ = false;       ///< the head's window graph holds the entropy launch (set at record time when a gated row exists)
     float* dyn_gap_ = nullptr;         ///< STRATA_ROUTE_BUDGET_DYN: the head's top-1 minus top-2 raw logit per row (T floats; off: none)
     int32_t* dyn_top1_ = nullptr;      ///< STRATA_FRAGILE_RECHECK: the head's top-1 id per row (T ints; off: none); flips are judged on it
     float* row_shift_ = nullptr;       ///< STRATA_FRAGILE_RECHECK: per row, the stand-ins' moves this stage's layers made (T floats; off: none)
@@ -1214,6 +1292,12 @@ private:
     float* shd_y_ = nullptr;
     int shd_cap_ = 0;
     bool shd_on_ = false;
+    // --state-gate (set_route_top1): the router's raw top-1 per layer and row of the window, copied in the graph (device
+    // [n_layers][kVerifyMaxT]); rt_last_ok_: the last run() was a plain window whose copies are all of its layers
+    bool rt_req_ = false;
+    bool rt_on_ = false;
+    int32_t* rt_top1_ = nullptr;
+    bool rt_last_ok_ = false;
     uint32_t shd_salt_ = 0;
     bool sp_on_ = false;               ///< the logger's buffers exist
     bool x_on_ = false;                ///< the layer-input capture exists (STRATA_SUBFIT_LOG or STRATA_SUBFIT_LEARN: lrn_x_ and its launch)

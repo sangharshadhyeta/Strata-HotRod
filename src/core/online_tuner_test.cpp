@@ -2,6 +2,7 @@
 // that help, knobs that do nothing, knobs that help alone and hurt together.  CPU only.
 #include "strata/core/online_tuner.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <random>
@@ -22,6 +23,36 @@ static int g_fail = 0;
         }                                                                                \
     } while (0)
 
+// N(0, 1) draws by one algorithm on every platform (log and sqrt may still differ in the last bit).
+// std::normal_distribution's algorithm is the library's choice: MSVC's draws for one seed differ from libstdc++'s,
+// and the thresholds below were set on libstdc++'s (on Windows the flat knob moved in 4 seeds, not 2).  This is
+// libstdc++'s algorithm (the polar method on generate_canonical), so Linux keeps its draws.
+struct Normal {
+    bool saved_ok = false;
+    double saved = 0.0;
+    double operator()(std::mt19937_64& g) {
+        if (saved_ok) {
+            saved_ok = false;
+            return saved;
+        }
+        double x, y, r2;
+        do {
+            x = 2.0 * canonical(g) - 1.0;
+            y = 2.0 * canonical(g) - 1.0;
+            r2 = x * x + y * y;
+        } while (r2 > 1.0 || r2 == 0.0);
+        const double mult = std::sqrt(-2.0 * std::log(r2) / r2);
+        saved = x * mult;
+        saved_ok = true;
+        return y * mult;
+    }
+    // std::generate_canonical<double, 53> on a 64-bit engine, as libstdc++ computes it
+    static double canonical(std::mt19937_64& g) {
+        const double c = (double) g() / 18446744073709551616.0;
+        return c < 1.0 ? c : std::nextafter(1.0, 0.0);
+    }
+};
+
 // a simulated engine: the time of a window is (ms per token at these levels) x tokens x lognormal noise, with a drift over the windows
 struct Sim {
     std::function<double(const std::vector<int>&)> mult;   // ms-per-token multiplier for the knobs' level indices (1.0 = the default's speed)
@@ -30,7 +61,7 @@ struct Sim {
     std::mt19937_64 rng;
     explicit Sim(uint64_t seed) : rng(seed) {}
     void run(OnlineTuner& t, int64_t windows) {
-        std::normal_distribution<double> nd(0.0, 1.0);
+        Normal nd;
         for (int64_t w = 0; w < windows; ++w) {
             std::vector<int> idx;
             for (int i = 0; i < t.knob_count(); ++i) idx.push_back(t.level_index(i));

@@ -94,9 +94,11 @@ struct SessionModelFile {
 // Sampled fingerprint of the model inputs: role, size, first and last MiB of each entry, in the given order (a file
 // listed under several roles is read once).  Paths are UTF-8 (wide APIs on Windows; invalid UTF-8 is refused).  An
 // edit in the middle of a file that keeps its size is NOT detected: model files must not change while sessions saved
-// with them are kept.  `beat` (optional) is called after each distinct file is read.
+// with them are kept.  `beat` (optional) is called after each distinct file is read.  `adapter_digest` (the hex id of the
+// LoRA adapters of the run, lora::adapter_digest): empty when there is no adapter, and then the fingerprint is the one it
+// was before adapters existed.
 bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint64_t& fingerprint, std::string& error,
-                               const std::function<void()>& beat = {});
+                               const std::function<void()>& beat = {}, const std::string& adapter_digest = {});
 
 // What the engine loaded, as its loaders resolved it (generate.cpp fills it).  `experts`: (role, file) of the expert
 // source - the pack's experts.bin, or every expert tensor read from a GGUF in place, per layer and role, as

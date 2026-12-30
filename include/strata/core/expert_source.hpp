@@ -812,9 +812,25 @@ void layer_live_persist(const std::string& path, int n_layers);
 /// The verifier's host-mapped router weights of the window slice about to be served ([n_tok * k], indexed like the ids); null when not set.  Thread-local: set just before the
 /// pool call and cleared after it.
 void expert_dispatch_set_weights(const float* w);
+/// SPEC-capture E: the device stand-in candidates of the next callback's ids ([n_tok * k], indexed like the ids: -1 = none); null when
+/// the stand-in rule is off or not captured.  Thread-local, set and cleared beside the weights (only STRATA_CAPTURE reads it).
+void expert_dispatch_set_standin(const int32_t* s);
 /// --loop-adapter: does the next callback's step count toward the per-layer slot layout (verify sets it beside the weights)?
 /// True unless set otherwise, so without the loop every call counts.
 void expert_dispatch_set_counting(bool counts);
+/// STRATA_ROUTER_TRACE_SCORES (measurement): the host-mapped top-N ids (uint16, N per row) and their raw logits (f32) of the window slice the
+/// next pool call serves; the call writes them to the score side file beside its decode record.  Thread-local like the weights.  Verify sets
+/// them only when the switch is on and clears them after the call (both null: nothing written).
+void expert_dispatch_set_scores(const uint16_t* ids, const float* lg);
+/// STRATA_ROUTER_TRACE_SCORES=N (9..16) with STRATA_ROUTER_TRACE on: N when the side file <trace>.scores is open, else 0 (off, or ignored with a note).
+int router_trace_scores_n();
+/// STRATA_ATTNW_DECODE=M (8..64, stage 1, docs/DESIGN-router.md 16.7) with STRATA_ROUTER_TRACE on: M when the side file <trace>.attnwd (RAD1)
+/// is open, else 0 (off; a note when it is set without the trace).  Nothing is opened or written when it is 0.
+int64_t router_trace_attnw_decode_m();
+/// STRATA_ATTNW_DECODE: the head-mean window of the next pool call's rows (w: n_tok x M floats, pos: n_tok int32, both host-readable; the
+/// call's own layer and rows).  Verify sets them beside the router scores, for the layers it recorded, and clears them (null, 0) after the
+/// call.  The call writes one RAD1 record beside its RTR1 record when both are on.
+void expert_dispatch_set_attnw(const float* w, const int32_t* pos, int64_t n_tok);
 /// E14 (latent experts with a loop): the visit (the step's index in the window's plan; the layer without a loop) whose D rows the next
 /// pool call's latent CPU share waits for.  Verify sets it on its thread before each pool call, as the weights above.  The D stage's
 /// doorbell counts visits too, so the wait is "doorbell >= visit + 1".
@@ -839,6 +855,26 @@ int64_t router_trace_prefill_every();
 void router_trace_request(int64_t n_prompt);
 void router_trace_prefill(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, const int32_t* ids, int64_t n_tok,
                           int64_t k, int64_t n_embd = strata::kernels::cpu::H);
+/// STRATA_ROUTER_TRACE_MIXPART=1 (with the prompt trace; measurement): the mixing half's part of the same tokens' MoE input, as one MIXPART
+/// record (marker 0xFFFC, the prefill header with k 0, then per token pos, tok, u16[n_embd] bf16) written right after the layer's prefill record.
+/// router_trace_mixpart_on() is false otherwise and router_trace_mixpart is a no-op.
+bool router_trace_mixpart_on();
+void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok,
+                          int64_t n_embd = strata::kernels::cpu::H);
+/// STRATA_ROUTER_TRACE_ATTNW=M (with the prompt trace; measurement): M in 1..512 is the window of the attention probabilities. 0 when unset,
+/// 0, out of range, or the prompt trace is off. router_trace_attnw writes one ATTNW record (marker 0xFFF9) after the layer's prefill (and
+/// MIXPART) record: u32 request | u16 0xFFF9 | u16 layer | u16 n_tok | u16 M, then per token: i32 pos | i32 tok | f32[M] (see trace_reader.py).
+int64_t router_trace_attnw_window();
+void router_trace_attnw(int64_t layer, const int32_t* pos, const int32_t* tok, const float* w, int64_t n_tok, int64_t window);
+/// STRATA_ROUTER_TRACE_GRAD=1 (with the prompt trace; measurement; the last layer only): the recordings of the offline router gradient.
+/// router_trace_grad_on() is false otherwise and both writers are no-ops.  gradl (marker 0xFFFB) is written once per prefill chunk for
+/// the last layer, after its MoE combine inputs are final, with all n_tok rows; gradf (marker 0xFFFA) once per chunk after the last
+/// layer's write, with the residual.  Layouts: tools/predictor/trace_reader.py.
+bool router_trace_grad_on();
+void router_trace_gradl(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_expert, int64_t k, int64_t n_embd,
+                        int64_t hc, const float* logits, const int32_t* ids, const float* w, const float* y, const float* sh, const float* sg,
+                        const float* inj);
+void router_trace_gradf(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_embd, int64_t hc, const float* R);
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
@@ -1017,6 +1053,8 @@ public:
     /// Stops and joins the restore (or the conv_fill thread, which shares it).  The serve loop calls it before a request
     /// reads the tier, the guard or the drive.
     void restore_stop() { conv_fill_stop(); }
+    /// Waits for the restore to read everything its budget allows (STRATA_RAM_RESTORE_PROMPT: before decode).
+    void restore_wait();
     /// The bytes of the parked places (given-back RAM the tier does not take until unpark_ram).
     uint64_t parked_ram_bytes() const;
     /// The bytes of the free (unparked) places: room the tier refills by itself.

@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&d_repl_old, kE * 4), "repl"); ck(cudaMalloc(&d_repl_new, kE * 4), "repl");
     ck(cudaMalloc(&d_rows_old, kMaxTok * kT * 4), "rows"); ck(cudaMalloc(&d_rows_new, kMaxTok * kT * 4), "rows");
     ck(cudaMalloc(&d_st_old, 32), "stats"); ck(cudaMalloc(&d_st_new, 32), "stats");
-    ck(cudaMalloc(&d_det_old, 48 * 8), "detail");
+    ck(cudaMalloc(&d_det_old, strata::kernels::kRouteDetailEntries * 8), "detail");
     strata::kernels::route_detail_alloc();           // the library's own detail counters (read back with route_detail_read) are the new kernel's
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
@@ -221,8 +221,8 @@ int main(int argc, char** argv) {
             ck(cudaMemset(which ? d_repl_new : d_repl_old, 0, kE * 4), "z");
             ck(cudaMemset(which ? d_rows_new : d_rows_old, 0xff, kMaxTok * kT * 4), "z");
         }
-        ck(cudaMemset(d_det_old, 0, 48 * 8), "z");
-        unsigned long long det_before[48], det_new[48], det_old[48];
+        ck(cudaMemset(d_det_old, 0, strata::kernels::kRouteDetailEntries * 8), "z");
+        unsigned long long det_before[strata::kernels::kRouteDetailEntries], det_new[strata::kernels::kRouteDetailEntries], det_old[strata::kernels::kRouteDetailEntries];
         strata::kernels::route_detail_read(det_before);
         route_resident_old_k<<<(unsigned) ((n + 31) / 32), 32, 0, s>>>(d_logits, d_ids_old, d_w_old, d_res, n, strata::kernels::route_cfg_device(), d_st_old,
                                                                       d_want_old, d_det_old, d_rows_old, d_repl_old, use_ring ? d_ring : nullptr);
@@ -231,8 +231,8 @@ int main(int argc, char** argv) {
                                                use_ring ? d_ring : nullptr);
         ck(cudaStreamSynchronize(s), "new");
         strata::kernels::route_detail_read(det_new);
-        for (int i = 0; i < 48; ++i) det_new[i] -= det_before[i];
-        ck(cudaMemcpy(det_old, d_det_old, 48 * 8, cudaMemcpyDeviceToHost), "dl");
+        for (int i = 0; i < strata::kernels::kRouteDetailEntries; ++i) det_new[i] -= det_before[i];
+        ck(cudaMemcpy(det_old, d_det_old, strata::kernels::kRouteDetailEntries * 8, cudaMemcpyDeviceToHost), "dl");
         std::vector<int32_t> io(n * kT), in(n * kT), ro(n * kT), rn(n * kT);
         std::vector<float> wo(n * kT), wn(n * kT), qo(kE), qn(kE), ao(kE), an(kE);
         unsigned long long so[4], sn[4];
@@ -245,13 +245,13 @@ int main(int argc, char** argv) {
         int w_ulp = 0;
         for (size_t i = 0; i < wo.size(); ++i) w_ulp = std::max(w_ulp, ulp_dist(wo[i], wn[i]));
         worst_ulp = std::max(worst_ulp, w_ulp);
-        bool ok = io == in && ro == rn && std::memcmp(so, sn, 32) == 0 && std::memcmp(det_old, det_new, 48 * 8) == 0 &&
+        bool ok = io == in && ro == rn && std::memcmp(so, sn, 32) == 0 && std::memcmp(det_old, det_new, strata::kernels::kRouteDetailEntries * 8) == 0 &&
                   w_ulp <= 8 && std::memcmp(qo.data(), qn.data(), kE * 4) == 0;
         for (int e = 0; e < kE && ok; ++e) if (std::fabs(ao[e] - an[e]) > 1e-4f * (1.f + std::fabs(ao[e]))) ok = false;   // float atomics: order differs
         if (!ok && bad < 6) {
             std::printf("MISMATCH case %d (n=%d lo=%d hi=%d margin=%g edge=%g bias=%g maxrank=%d want_lo=%g repl_gap=%g wmax=%g ring=%d): ids %s rows %s stats %s detail %s weights %s repl %s want %s\n",
                         c, n, lo, hi, margin, edge, bias, maxrank, want_lo, repl_gap, wmax, (int) use_ring, io == in ? "ok" : "DIFF", ro == rn ? "ok" : "DIFF",
-                        std::memcmp(so, sn, 32) == 0 ? "ok" : "DIFF", std::memcmp(det_old, det_new, 48 * 8) == 0 ? "ok" : "DIFF",
+                        std::memcmp(so, sn, 32) == 0 ? "ok" : "DIFF", std::memcmp(det_old, det_new, strata::kernels::kRouteDetailEntries * 8) == 0 ? "ok" : "DIFF",
                         w_ulp <= 8 ? "ok" : "DIFF", std::memcmp(qo.data(), qn.data(), kE * 4) == 0 ? "ok" : "DIFF",
                         "see");
         }

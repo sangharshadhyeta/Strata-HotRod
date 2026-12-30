@@ -86,16 +86,17 @@ inline Est estimate(const Pair& p, const Sums* expert, const Sums* layer) {
 }
 
 // The groups from the pairs: each pair's sums go to its (layer, e) group and its layer.  Replaces the groups.  experts: the model's
-// routed experts per layer (a pair with e >= experts is skipped).
-template <class Map>
-inline void rebuild_groups(const Map& pairs, std::vector<Sums>& layer_g, std::unordered_map<uint64_t, Sums>& exp_g, int64_t experts) {
+// routed experts per layer (a pair with e >= experts is skipped; the default keeps every pair).  Pairs: any map whose values have num,
+// den, ee, n (the Pair of this header, or an engine's own record with the same fields); layer_g: any vector of Sums.
+template <class Map, class LayerVec>
+inline void rebuild_groups(const Map& pairs, LayerVec& layer_g, std::unordered_map<uint64_t, Sums>& exp_g, int64_t experts = INT64_MAX) {
     for (auto& g : layer_g) g = Sums{};
     exp_g.clear();
     const int64_t nl = (int64_t) layer_g.size();
     for (const auto& kv : pairs) {
         const int64_t l = (int64_t) (kv.first >> 40), e = (int64_t) ((kv.first >> 20) & 0xFFFFFu);
         if (l < 0 || l >= nl || e >= experts) continue;
-        const Pair& p = kv.second;
+        const auto& p = kv.second;
         Sums add;
         add.num = p.num;
         add.den = p.den;

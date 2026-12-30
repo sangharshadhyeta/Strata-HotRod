@@ -1,4 +1,5 @@
 // src/core/subfit_shadow.cpp - see include/strata/core/subfit_shadow.hpp.
+#include "strata/core/engine_scope.hpp"
 #include "strata/core/subfit_shadow.hpp"
 
 #include <algorithm>
@@ -52,7 +53,7 @@ void Queue::push(Item&& it) {
             ++st_.dropped;
             return;
         }
-        if (!th_.joinable()) th_ = std::thread([this] { run(); });
+        if (!th_.joinable()) th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { run(); });
         if (in_.size() >= kMaxQueued) {
             in_.pop_front();
             ++st_.dropped;

@@ -23,6 +23,21 @@
 namespace k = strata::kernels;
 
 namespace {
+// setenv/unsetenv are POSIX; Windows has _putenv_s (an empty value removes the variable)
+void put(const char* name, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(name, v);
+#else
+    setenv(name, v, 1);
+#endif
+}
+void unset(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, TM = 8;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
@@ -52,8 +67,8 @@ T* dev(size_t n) {
 
 int main(int argc, char** argv) {
     const bool off = argc > 1 && std::strcmp(argv[1], "--off") == 0;
-    if (off) unsetenv("STRATA_HC_PERSIST");
-    else setenv("STRATA_HC_PERSIST", "1", 1);
+    if (off) unset("STRATA_HC_PERSIST");
+    else put("STRATA_HC_PERSIST", "1");
     k::fused_gr_check();
     k::fused_gr_persist_init();
 

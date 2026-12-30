@@ -26,6 +26,11 @@ struct SamplerParams {
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
+    // optional device arrays [n_tokens]: row t gets `pos_bias_val[t]` added to the logit of ONE token, `pos_bias_tok[t]` (-1: none), at the same place
+    // as `logit_bias` (before penalties and filters).  What the conversation memory's facts bias uses (docs/MEMORY.md): a window's rows each
+    // continue a different text, so one dense vector cannot do it.  Both null: nothing changes, bit for bit.
+    const int32_t* pos_bias_tok = nullptr;
+    const float* pos_bias_val = nullptr;
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
 };
 

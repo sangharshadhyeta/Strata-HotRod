@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <string>
 
+namespace strata::ngram { class PlePatch; }
+
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
@@ -219,6 +221,14 @@ public:
 
     /// Bytes actually touched since `open`, for the "how often is it not ready" measurement P2.S4 asks for.
     uint64_t bytes_read() const;
+
+    /// Hang a patch (ngram/ple_patch.hpp: the model reads T = T0 + patch) on the table: every row any read returns -
+    /// decode, a prompt batch, the MTP head, `read_row` - has the patch's row added to the decoded base row.  nullptr
+    /// removes it.  Not owned: the patch must outlive the table or be removed first.  Refused (false, `err`) when the
+    /// patch's row width or row count is not this table's.  With no patch, or an empty one, no value changes by a bit.
+    /// The reader's row cache holds BASE rows only, so a patch never leaks into the cache or the file.
+    bool set_patch(const strata::ngram::PlePatch* patch, std::string& err);
+    const strata::ngram::PlePatch* patch() const;
 
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;

@@ -1,5 +1,10 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/decode_timeline.hpp"
+#include "strata/core/engine_scope.hpp"
+#include "strata/core/capture_cold.hpp"   // SPEC-capture E: cold-expert samples (off unless STRATA_CAPTURE=1)
+#include "strata/kernels/route_shapes.hpp"
 #include "strata/core/learned_identity.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -777,7 +782,7 @@ void FileExpertSource::set_io_prefetch(bool on, int threads) {
     // the prefetch's own residency checks (copy_from_files) run on io_pf_ and do not need it
     if (const char* sv = std::getenv("STRATA_IO_STATS")) io_stats_ = std::atoi(sv) != 0;
     io_quit_ = false;
-    for (int i = 0; i < io_threads_; ++i) io_workers_.emplace_back([this] { io_worker(); });
+    for (int i = 0; i < io_threads_; ++i) io_workers_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { io_worker(); }));
 #else
     (void) on; (void) threads;
 #endif
@@ -824,69 +829,24 @@ thread_local bool t_decode_guess = false;
 // "demand reads": the RAM tier's and the landed guesses' blobs are not reads)
 thread_local int32_t t_pf_reads = 0;
 
-// ---- the decode timeline (STRATA_TIMELINE_FILE + STRATA_TIMELINE_CTL; the server sets both for the Monitor).  HOST times only:
-// each MoE layer's dispatch (the doorbell, the plan published, the demand reads, the CPU pool) and each file-tier read the I/O
-// threads make are stamped into fixed rings.  The GPU's graph is not touched - its work shows as the time between the host's
-// hand-offs.  On from the start (the server writes "1" to the CTL file; config "timeline": false keeps it off until switched on).
-// Off: one relaxed load per layer and per read.  timeline_tick() reads the CTL file at most every 0.5 s, from the adaptive tier's
-// round (between windows, not on the decode thread), and writes the windows finished since the last write as one chunk (v 2: times
-// in us after g_tl_base, one clock for the whole run).  A chunk also holds the windows of the write before it, so a reader that
-// polls once a second gets every window (it skips the ones it has).  Each ring entry carries a sequence number written last, so a
-// chunk skips an entry a writer is still filling.
-struct TlLayer { std::atomic<uint64_t> seq{0}; int64_t t[7]; int32_t layer, n_tok, misses, jobs; uint32_t win; uint8_t first; };
-struct TlRead { std::atomic<uint64_t> seq{0}; int64_t t0, t1; int32_t layer, worker; uint32_t win; uint8_t demand; };
-constexpr uint64_t kTlWindows = 64;               // a window is one decode step (about 30 ms): the rings hold about 2 s of them
-constexpr uint64_t kTlLayers = 48 * kTlWindows;   // 48 layers a window
-constexpr uint64_t kTlReads = 65536;
-TlLayer g_tl_layers[kTlLayers];
-TlRead g_tl_reads[kTlReads];
-std::atomic<uint64_t> g_tl_layer_next{0}, g_tl_read_next{0};
-std::atomic<bool> g_tl_on{false};
-std::atomic<uint32_t> g_tl_win{0};
-std::atomic<int32_t> g_tl_last_layer{-1};
-std::atomic<int> g_tl_workers{0};
-int64_t tl_ns(std::chrono::steady_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-int64_t tl_ns() { return tl_ns(std::chrono::steady_clock::now()); }
-const int64_t g_tl_base = tl_ns();                // the run's one clock: the chunks' times are us after it
-// the decode thread, at the end of a layer's dispatch
-void tl_layer(int32_t layer, int32_t n_tok, int32_t misses, int32_t jobs, const int64_t* t) {
-    const int32_t last = g_tl_last_layer.exchange(layer, std::memory_order_relaxed);
-    if (layer < last) g_tl_win.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t i = g_tl_layer_next.fetch_add(1, std::memory_order_relaxed);
-    TlLayer& e = g_tl_layers[i % kTlLayers];
-    e.seq.store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    for (int j = 0; j < 7; ++j) e.t[j] = t[j];
-    e.layer = layer;
-    e.n_tok = n_tok;
-    e.misses = misses;
-    e.jobs = jobs;
-    e.win = g_tl_win.load(std::memory_order_relaxed);
-    e.first = last < 0 || layer < last;           // the window's first layer: the rings overwrite oldest first, so this marks a whole window
-    e.seq.store(i + 1, std::memory_order_release);
-}
-// an I/O thread, after a file-tier read (a guess, or a demand read the decode handed it)
-void tl_read(int32_t layer, bool demand, int64_t t0) {
-    static thread_local int worker = -1;
-    if (worker < 0) worker = g_tl_workers.fetch_add(1, std::memory_order_relaxed);
-    const int64_t t1 = tl_ns();
-    const uint64_t i = g_tl_read_next.fetch_add(1, std::memory_order_relaxed);
-    TlRead& e = g_tl_reads[i % kTlReads];
-    e.seq.store(0, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
-    e.t0 = t0;
-    e.t1 = t1;
-    e.layer = layer;
-    e.worker = worker;
-    e.win = g_tl_win.load(std::memory_order_relaxed);
-    e.demand = demand ? 1 : 0;
-    e.seq.store(i + 1, std::memory_order_release);
-}
 }  // namespace
 
-bool timeline_on() { return g_tl_on.load(std::memory_order_relaxed); }
+// ---- the decode timeline (STRATA_TIMELINE_FILE + STRATA_TIMELINE_CTL; the server sets both for the Monitor).  The rings, the file and
+// the tick are the shared ones in include/strata/core/decode_timeline.hpp (the DeepSeek engine uses the same code); HOST times only.
+// The stamps here: each MoE layer's dispatch (the doorbell, the plan published, the demand reads, the CPU pool) and each file-tier read
+// the I/O threads make.  Off: one relaxed load per layer and per read.  timeline_tick() (below) is the engine's writer call.
+namespace {
+inline int64_t tl_ns(std::chrono::steady_clock::time_point t) { return strata::decode_timeline::ns(t); }
+inline int64_t tl_ns() { return strata::decode_timeline::ns(); }
+// the decode thread, at the end of a layer's dispatch
+inline void tl_layer(int32_t layer, int32_t n_tok, int32_t misses, int32_t jobs, const int64_t* t) {
+    strata::decode_timeline::layer(layer, n_tok, misses, jobs, t);
+}
+// an I/O thread, after a file-tier read (a guess, or a demand read the decode handed it)
+inline void tl_read(int32_t layer, bool demand, int64_t t0) { strata::decode_timeline::read(layer, demand, t0); }
+}  // namespace
+
+bool timeline_on() { return strata::decode_timeline::on(); }
 
 void timeline_tick() {
     static const char* ctl = std::getenv("STRATA_TIMELINE_CTL");
@@ -896,92 +856,7 @@ void timeline_tick() {
     const auto now = std::chrono::steady_clock::now();
     if (now - last < std::chrono::milliseconds(500)) return;
     last = now;
-    char c = '0';
-    if (FILE* f = std::fopen(ctl, "rb")) {
-        if (std::fread(&c, 1, 1, f) != 1) c = '0';
-        std::fclose(f);
-    }
-    const bool want = c == '1';
-    // the newest whole window of the last write and of the write before it (-1: none); the entries from this switch-on on
-    static int64_t hi_prev = -1, hi_prev2 = -1;
-    static uint64_t from_layer = 0, from_read = 0;
-    if (want != g_tl_on.load(std::memory_order_relaxed)) {
-        g_tl_on.store(want, std::memory_order_relaxed);
-        hi_prev = hi_prev2 = -1;
-        if (want) {
-            from_layer = g_tl_layer_next.load(std::memory_order_acquire);
-            from_read = g_tl_read_next.load(std::memory_order_acquire);
-        } else {
-            std::error_code ec;
-            std::filesystem::remove(out, ec);
-        }
-        return;                              // just switched: nothing to write yet
-    }
-    if (!want) return;
-    // the windows the rings hold whole: the newest one may still be filling and waits for the next write
-    struct L { int64_t t[7]; int32_t layer, n_tok, misses, jobs; uint32_t win; };
-    std::vector<L> ls;
-    uint32_t w0 = UINT32_MAX, wmax = 0;
-    const uint64_t ln = g_tl_layer_next.load(std::memory_order_acquire);
-    for (uint64_t i = std::max(ln > kTlLayers ? ln - kTlLayers : 0, from_layer); i < ln; ++i) {
-        const TlLayer& e = g_tl_layers[i % kTlLayers];
-        if (e.seq.load(std::memory_order_acquire) != i + 1) continue;
-        L x;
-        for (int j = 0; j < 7; ++j) x.t[j] = e.t[j];
-        x.layer = e.layer; x.n_tok = e.n_tok; x.misses = e.misses; x.jobs = e.jobs; x.win = e.win;
-        const bool first = e.first != 0;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (e.seq.load(std::memory_order_relaxed) != i + 1) continue;   // overwritten while copied
-        ls.push_back(x);
-        wmax = std::max(wmax, x.win);
-        if (first) w0 = std::min(w0, x.win);
-    }
-    if (w0 >= wmax) return;                  // no window whole yet (w0 is UINT32_MAX when none holds its first layer)
-    const int64_t hi = (int64_t) wmax - 1;
-    if (hi <= hi_prev) return;               // nothing new since the last write: the file stays as it is
-    const int64_t lost = hi_prev >= 0 && (int64_t) w0 > hi_prev + 1 ? (int64_t) w0 - hi_prev - 1 : 0;   // overwritten before a write
-    const int64_t start = std::max<int64_t>(hi_prev2 + 1, (int64_t) w0);
-    auto us = [&](int64_t t) { return (double) (t - g_tl_base) / 1000.0; };
-    char buf[256];
-    std::snprintf(buf, sizeof buf, "{\"v\":2,\"time\":%lld,\"base_ns\":%lld,\"now_us\":%.1f,\"first\":%lld,\"last\":%lld",
-                  (long long) std::time(nullptr), (long long) g_tl_base, us(tl_ns()), (long long) start, (long long) hi);
-    std::string js = buf;
-    if (lost > 0) js += ",\"gap\":" + std::to_string((long long) lost);
-    js += ",\"layers\":[";
-    bool first = true;
-    for (const L& x : ls) {
-        if ((int64_t) x.win < start || (int64_t) x.win > hi) continue;
-        std::snprintf(buf, sizeof buf, "%s[%u,%d,%d,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]", first ? "" : ",", (unsigned) x.win,
-                      x.layer, x.n_tok, x.misses, x.jobs, us(x.t[0]), us(x.t[1]), us(x.t[2]), us(x.t[3]), us(x.t[4]), us(x.t[5]), us(x.t[6]));
-        js += buf;
-        first = false;
-    }
-    js += "],\"reads\":[";
-    first = true;
-    const uint64_t rn = g_tl_read_next.load(std::memory_order_acquire);
-    for (uint64_t i = std::max(rn > kTlReads ? rn - kTlReads : 0, from_read); i < rn; ++i) {
-        const TlRead& e = g_tl_reads[i % kTlReads];
-        if (e.seq.load(std::memory_order_acquire) != i + 1) continue;
-        const int64_t t0 = e.t0, t1 = e.t1;
-        const int32_t layer = e.layer, worker = e.worker;
-        const uint32_t win = e.win;
-        const uint8_t demand = e.demand;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (e.seq.load(std::memory_order_relaxed) != i + 1 || (int64_t) win < start || (int64_t) win > hi) continue;
-        std::snprintf(buf, sizeof buf, "%s[%d,%d,%d,%.1f,%.1f]", first ? "" : ",", worker, layer, (int) demand, us(t0), us(t1));
-        js += buf;
-        first = false;
-    }
-    js += "]}";
-    const std::string tmp = std::string(out) + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << js;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, out, ec);
-    hi_prev2 = hi_prev;
-    hi_prev = hi;
+    strata::decode_timeline::tick(ctl, out);   // the switch, and the windows finished since the last write
 }
 
 void FileExpertSource::io_enqueue(int64_t layer, int64_t expert) {
@@ -2164,7 +2039,7 @@ void FileExpertSource::run_fill(size_t nt, const std::function<void()>& work) {
     if (!fill_pool_on_) {
         std::vector<std::thread> th;
         const auto tc = tnow();
-        for (size_t t = 1; t < nt; ++t) th.emplace_back(work);
+        for (size_t t = 1; t < nt; ++t) th.push_back(strata::core::spawn_in_engine(strata::core::t_engine, work));
         t_pf_thread_us_.fetch_add(us_since(tc), std::memory_order_relaxed);
         work();
         const auto tj = tnow();
@@ -2178,7 +2053,7 @@ void FileExpertSource::run_fill(size_t nt, const std::function<void()>& work) {
         std::lock_guard<std::mutex> lk(fill_mu_);
         if (fill_th_.empty()) {   // the persistent helpers: fetch_threads_ - 1 of them, made by the first pooled call
             const size_t n = (size_t) std::max(1, fetch_threads_ - 1);
-            for (size_t i = 0; i < n; ++i) fill_th_.emplace_back([this] { fill_worker(); });
+            for (size_t i = 0; i < n; ++i) fill_th_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this] { fill_worker(); }));
         }
         job.want = std::min(nt - 1, fill_th_.size());
         if (job.want > 0) fill_q_.push_back(&job);
@@ -3250,7 +3125,7 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
         model_w_.clear();
         model_b_.clear();
     }
-    thread_ = std::thread([this] {
+    thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] {
         strata::aux_cpus::pin_current_thread();
         run();
     });
@@ -3837,7 +3712,7 @@ void FileExpertSource::start_pagecache_warm(const std::vector<std::pair<int32_t,
         std::lock_guard<std::mutex> lk(w->mu);
         w->quit = false;
     }
-    warm_thread_ = std::thread([w, paths, ranges, experts, bytes, run_no]() {
+    warm_thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [w, paths, ranges, experts, bytes, run_no]() {
         sched_param none{};
         (void) sched_setscheduler(0, SCHED_IDLE, &none);   // this thread only (pid 0): runs when nothing else wants the CPU
         std::vector<int> fds;
@@ -4642,7 +4517,7 @@ bool FileExpertSource::pin_cache_complement(
     {
         const int threads = (int) std::max<int64_t>(1, std::min<int64_t>(6, n_layers_));
         std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+        for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
         worker();
         for (auto& t : pool) t.join();
     }
@@ -4670,7 +4545,7 @@ bool FileExpertSource::pin_cache_complement(
                 ph[i] = fnv1a64(host + (size_t) (i * kPiece), std::min<uint64_t>(kPiece, bytes - i * kPiece));
         };
         std::vector<std::thread> hth;
-        for (int t = 1; t < 8; ++t) hth.emplace_back(hash_work);
+        for (int t = 1; t < 8; ++t) hth.push_back(strata::core::spawn_in_engine(strata::core::t_engine, hash_work));
         hash_work();
         for (auto& t : hth) t.join();
         uint64_t h = fnv1a64((const uint8_t*) offsets.data(), (uint64_t) (offsets.size() * sizeof(uint64_t)));
@@ -5271,7 +5146,7 @@ void FileExpertSource::conv_fill(std::vector<std::pair<int64_t, int64_t>> list) 
     conv_fill_queued_.store((int64_t) list.size());
     conv_fill_done_.store(0);
     if (list.empty() || !promo_on_.load(std::memory_order_acquire)) return;
-    conv_th_ = std::thread([this, list = std::move(list)]() { conv_fill_run(list); });
+    conv_th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this, list = std::move(list)]() { conv_fill_run(list); });
 }
 
 void FileExpertSource::conv_fill_run(std::vector<std::pair<int64_t, int64_t>> list) {
@@ -5623,7 +5498,11 @@ void FileExpertSource::restore_ram_tier(uint64_t bytes, const std::vector<float>
     // its device alias), which must run on the serve thread that holds the engine's device, not on the restore thread
     const uint64_t unparked = unpark_ram(bytes);
     conv_stop_.store(false, std::memory_order_release);
-    conv_th_ = std::thread([this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
+    conv_th_ = strata::core::spawn_in_engine(strata::core::t_engine, [this, bytes, unparked, usage, busy]() { restore_run(bytes, unparked, usage, busy); });
+}
+
+void FileExpertSource::restore_wait() {
+    if (conv_th_.joinable()) conv_th_.join();
 }
 
 void FileExpertSource::restore_run(uint64_t bytes, uint64_t unparked, std::vector<float> usage, std::vector<char> busy) {
@@ -5968,6 +5847,10 @@ void FileExpertSource::pin_segs_build(uint64_t bytes, uint64_t reserve) {
 
 // ================================ THE ADAPTER ================================
 
+// SPEC-capture E: the device stand-in candidates of the pool's ids (the same [n][k] layout as ids; nullptr = the stand-in rule is off or
+// not captured this call).  Set and cleared by the verifier around each pool call, as expert_dispatch_set_weights is.
+thread_local const int32_t* t_cold_standin = nullptr;
+
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
                           int64_t k, float* out) {
     (void) weights;   // clause 2: `moe_combine` applies it on the device.  Not an oversight.
@@ -6011,6 +5894,11 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     const bool graph_hits = d.host_res != nullptr;
     const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
     int64_t njobs = 0;
+    // SPEC-capture E: the entries whose blob is an SSD read (the file tier, not the RAM tier), sampled once the pool has computed them.
+    // Off (STRATA_CAPTURE unset): cold_capture_on() is the only thing that runs.
+    FileExpertSource* cold_fs = cold_capture_on() ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+    static thread_local std::vector<uint8_t> cold_one;
+    if (cold_fs != nullptr) cold_one.assign((size_t) k, 0);
 
     if (d.remote_count > 0) {
         int32_t kind[32];
@@ -6075,6 +5963,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
         j.out = out + (size_t) i * (size_t) n_embd;
         j.weight = 1.0f;            // clause 2: a diagnostic field, NOT the router weight
         j.slot = (int) i;
+        if (cold_fs != nullptr && !cold_fs->has_resident(d.layers, e)) cold_one[(size_t) i] = 1;   // E: an SSD read
     }
 
     // Plan v0.3 P4: rows of every expert across all threads (bitwise the same as `run`).
@@ -6087,16 +5976,21 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
+    if (cold_fs != nullptr)   // E: the SSD-read experts' inputs and outputs (y before the router weight; host only, after the pool)
+        for (int64_t i = 0; i < k; ++i)
+            if (cold_one[(size_t) i])
+                cold_capture_sample(d.layers, ids[i], 0, t_cold_standin != nullptr ? t_cold_standin[i] : -1, t_cold_standin != nullptr,
+                                    x_f, n_embd, out + (size_t) i * (size_t) n_embd, n_embd);
     ++d.layers;
     d.experts += k;
 }
 
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
-// are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
-// refused at run time rather than written past them.
-constexpr int64_t kMaxWindowEntries = 128;
-static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
+// are fixed arrays of this many entries: MAXT tokens of up to kRouteMaxK routed experts must fit, and a window that routes more
+// entries than that is refused at run time rather than written past them (k = 10 gives 80 of the 128).
+constexpr int64_t kMaxWindowEntries = strata::kernels::cpu::MAXT * strata::kernels::kRouteMaxK;   // 8 x 16 = 128: the same size as before
+static_assert(strata::kernels::cpu::MAXT * strata::kernels::kRouteMaxK == 128, "the window tables are 128 entries (MAXT tokens x kRouteMaxK)");
 }  // namespace
 
 namespace {
@@ -7113,7 +7007,22 @@ float tail_weight_layer_mult(int64_t layer) {
 }
 void set_tail_weight_from(int rank) { g_tail_weight_from.store(rank_threshold(rank) > 0 ? rank : 2, std::memory_order_relaxed); }
 void expert_dispatch_set_weights(const float* w) { t_route_w = w; }
+void expert_dispatch_set_standin(const int32_t* s) { t_cold_standin = s; }
 void expert_dispatch_set_counting(bool counts) { t_ls_counts = counts; }
+thread_local const uint16_t* t_scores_ids = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the window slice's top-N ids (set by verify, null when off)
+thread_local const float* t_scores_lg = nullptr;       // the same picks' raw logits
+void expert_dispatch_set_scores(const uint16_t* ids, const float* lg) {
+    t_scores_ids = ids;
+    t_scores_lg = lg;
+}
+thread_local const float* t_aw_w = nullptr;       // STRATA_ATTNW_DECODE: the window rows of the next pool call (null: none)
+thread_local const int32_t* t_aw_pos = nullptr;   // the same rows' positions
+thread_local int64_t t_aw_n = 0;                  // the rows the verifier handed over
+void expert_dispatch_set_attnw(const float* w, const int32_t* pos, int64_t n_tok) {
+    t_aw_w = w;
+    t_aw_pos = pos;
+    t_aw_n = n_tok;
+}
 
 namespace {
 // STRATA_ROUTER_TRACE=<file> (measurement only, off by default): one record per call of expert_pool_dispatch_multi, i.e. for every MoE layer of every
@@ -7126,14 +7035,50 @@ namespace {
 // conversation from its prefill.  Request record (at each Prefill::run): u32 request | u16 0xFFFE | u16 0 | u32 n_prompt.  Prefill record (per MoE
 // layer and prompt chunk, the chunk's sampled tokens: absolute positions divisible by STRATA_ROUTER_TRACE_PREFILL_EVERY, default 4):
 // u32 request | u16 0xFFFD | u16 layer | u16 n_tok | u8 k | u8 0, then per token: i32 pos | i32 token id | u16[H] bf16 router input | i16[k] ids.
-// Decode records keep their layout; tools/predictor/trace_reader.py reads both files.
+// STRATA_ROUTER_TRACE_MIXPART=1 (measurement, with the prompt trace): after a layer's prefill record, one MIXPART record of the same request,
+// layer and tokens: u32 request | u16 0xFFFC | u16 layer | u16 n_tok | u8 0 | u8 0, then per token: i32 pos | i32 token id | u16[H] bf16, the mixing
+// half's part of that router input (the share of the MoE sum that came from the mixing half's own write, see gr_mix_part).
+// STRATA_ROUTER_TRACE_GRAD=1 (measurement, with the prompt trace; the last layer only).  Both records share a 20-byte header: u32 request |
+// u16 marker | u16 layer | u16 n_tok | u8 k | u8 0, then u16 n_expert | u16 n_embd | u16 hc | u16 0 (gradf: n_expert 0, k 0).
+// GRADL (marker 0xFFFB, after the layer's prefill and MIXPART records, all n_tok rows of the chunk): then i32 pos | i32 tok per row, and the
+// sections in this order, each whole: f32 logits[n_tok][n_expert] (the router GEMM's output before any change) | i32 ids[n_tok][k] | f32 w[n_tok][k]
+// (the route's weights, as the combine reads them) | f32 y[n_tok][k][n_embd] (the slot row the combine reads, times its row scale when the
+// path has one; slot order is t * k + j) | f32 sh[n_tok][n_embd] (the shared expert, before its gate) | f32 sg[n_tok] (the shared gate's
+// pre-sigmoid scalar) | f32 inj[n_tok][hc] (the inject this half's write used).
+// GRADF (marker 0xFFFA, after the last layer's write of the chunk): then i32 pos | i32 tok per row, then f32 R[n_tok][hc][n_embd] (the residual
+// after the last layer, the final read's input).
+// Decode records keep their layout; tools/predictor/trace_reader.py reads both files.  A reader that predates MIXPART records does not skip
+// them (they are not in files written without the switch).
+// STRATA_ROUTER_TRACE_SCORES=N (9..16; measurement, opt-in, with the trace): the router's top-N of every decode row, in a side file <trace>.scores
+// (magic "RSC1", u32 N, then one record per decode record of the trace, written right after it: u32 step | u16 layer | u8 n_tok | u8 N, then per
+// token u16[N] ids (rank order) and f32[N] raw logits).  The j-th record of the side file is the j-th decode record of the trace; the trace
+// itself is unchanged.  Not in the trace file, so no reader of RTR1/RTR2 sees a new record.  Off (and nothing opened) when unset.
+int router_scores_env_n() {
+    const char* e = std::getenv("STRATA_ROUTER_TRACE_SCORES");
+    if (e == nullptr || *e == 0) return 0;
+    const int v = std::atoi(e);
+    return v >= 9 && v <= 16 ? v : 0;
+}
+// STRATA_ATTNW_DECODE=M (8..64): the window of the decode attention, in the side file <trace>.attnwd (RAD1).  0 when unset or out of range.
+int64_t router_attnw_decode_env_m() {
+    const char* e = std::getenv("STRATA_ATTNW_DECODE");
+    if (e == nullptr || *e == 0) return 0;
+    const long v = std::strtol(e, nullptr, 10);
+    return v >= 8 && v <= 64 ? (int64_t) v : 0;
+}
 struct RouterTrace {
     std::mutex mu;
     FILE* f = nullptr;
+    FILE* fs = nullptr;   // STRATA_ROUTER_TRACE_SCORES: the side file (null: off)
+    FILE* fa = nullptr;   // STRATA_ATTNW_DECODE: the RAD1 side file (null: off)
     uint32_t step = 0;
     uint32_t request = 0;
     uint64_t calls = 0;
-    ~RouterTrace() { if (f != nullptr) std::fclose(f); }
+    ~RouterTrace() {
+        if (f != nullptr) std::fclose(f);
+        if (fs != nullptr) std::fclose(fs);
+        if (fa != nullptr) std::fclose(fa);
+    }
 };
 RouterTrace& router_trace() { static RouterTrace t; return t; }
 bool router_trace_prefill_env() {
@@ -7152,6 +7097,35 @@ bool router_trace_on() {
         std::fwrite(&magic, 4, 1, t.f);
         std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE=%s (measurement: every MoE layer's router input and routed experts of every decode window%s)\n",
                      p, router_trace_prefill_env() ? " and of the sampled prompt tokens" : "");
+        const int sn = router_scores_env_n();
+        if (sn > 0) {
+            const std::string sp = std::string(p) + ".scores";
+            t.fs = std::fopen(sp.c_str(), "wb");
+            if (t.fs == nullptr) {
+                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES: cannot open %s, off\n", sp.c_str());
+            } else {
+                const uint32_t sm = 0x31435352u;   // "RSC1"
+                const uint32_t sv = (uint32_t) sn;
+                std::fwrite(&sm, 4, 1, t.fs);
+                std::fwrite(&sv, 4, 1, t.fs);
+                std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES=%d: the router's top-%d of every decode row in %s\n", sn, sn, sp.c_str());
+            }
+        }
+        const int64_t am = router_attnw_decode_env_m();
+        if (am > 0) {
+            const std::string ap = std::string(p) + ".attnwd";
+            t.fa = std::fopen(ap.c_str(), "wb");
+            if (t.fa == nullptr) {
+                std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE: cannot open %s, off\n", ap.c_str());
+            } else {
+                const uint32_t am_magic = 0x31444152u;   // "RAD1"
+                const uint32_t am32 = (uint32_t) am;
+                std::fwrite(&am_magic, 4, 1, t.fa);
+                std::fwrite(&am32, 4, 1, t.fa);
+                std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE=%lld: the decode attention window of every QSA layer and row in %s\n",
+                             (long long) am, ap.c_str());
+            }
+        }
         return true;
     }();
     return on;
@@ -7184,6 +7158,42 @@ void router_trace_write(int64_t layer, const float* x_f, const int32_t* ids, int
         std::fwrite(tid.data(), 2, (size_t) k, t.f);
     }
     if ((++t.calls & 0x3ffu) == 0) std::fflush(t.f);
+}
+// STRATA_ROUTER_TRACE_SCORES: one side-file record for the decode record just written (the same call, so the same step): u32 step | u16 layer |
+// u8 n_tok | u8 N, then per token u16[N] ids and f32[N] logits (rank order).  ids and lg are host-mapped (verify wrote them on the device).
+void router_scores_write(int64_t layer, const uint16_t* ids, const float* lg, int64_t n_tok, int64_t N) {
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.fs == nullptr) return;
+    const uint32_t step = t.step;
+    const uint16_t l16 = (uint16_t) layer;
+    const uint8_t nt = (uint8_t) n_tok, nn = (uint8_t) N;
+    std::fwrite(&step, 4, 1, t.fs);
+    std::fwrite(&l16, 2, 1, t.fs);
+    std::fwrite(&nt, 1, 1, t.fs);
+    std::fwrite(&nn, 1, 1, t.fs);
+    for (int64_t tk = 0; tk < n_tok; ++tk) {
+        std::fwrite(ids + (size_t) (tk * N), 2, (size_t) N, t.fs);
+        std::fwrite(lg + (size_t) (tk * N), 4, (size_t) N, t.fs);
+    }
+}
+// STRATA_ATTNW_DECODE: one RAD1 record for the decode record just written (same call, same step): u32 step | u16 layer | u8 n_tok | u8 0, then per
+// token i32 pos | f32[M] (the head-mean window, oldest first).  w and pos are host-mapped (verify wrote them on the device).
+void router_attnw_decode_write(int64_t layer, const int32_t* pos, const float* w, int64_t n_tok, int64_t M) {
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.fa == nullptr) return;
+    const uint32_t step = t.step;
+    const uint16_t l16 = (uint16_t) layer;
+    const uint8_t nt = (uint8_t) n_tok, zero = 0;
+    std::fwrite(&step, 4, 1, t.fa);
+    std::fwrite(&l16, 2, 1, t.fa);
+    std::fwrite(&nt, 1, 1, t.fa);
+    std::fwrite(&zero, 1, 1, t.fa);
+    for (int64_t tk = 0; tk < n_tok; ++tk) {
+        std::fwrite(pos + tk, 4, 1, t.fa);
+        std::fwrite(w + (size_t) (tk * M), 4, (size_t) M, t.fa);
+    }
 }
 }  // namespace
 
@@ -7305,7 +7315,164 @@ void router_trace_tokens(const int32_t* tokens, int64_t n_tok) {
     std::fwrite(tokens, 4, (size_t) n_tok, t.f);
 }
 
+int router_trace_scores_n() {
+    static const int n = [] {
+        const int sn = router_scores_env_n();
+        if (sn == 0) {
+            const char* e = std::getenv("STRATA_ROUTER_TRACE_SCORES");
+            if (e != nullptr && *e != 0) std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES=%s: not a number in 9..16, off\n", e);
+            return 0;
+        }
+        if (!router_trace_on()) {
+            std::fprintf(stderr, "strata: STRATA_ROUTER_TRACE_SCORES needs STRATA_ROUTER_TRACE (set it too): ignored\n");
+            return 0;
+        }
+        return router_trace().fs != nullptr ? sn : 0;
+    }();
+    return n;
+}
+
+// STRATA_ATTNW_DECODE=M with STRATA_ROUTER_TRACE: M when the RAD1 side file is open; 0 otherwise (a note once when the trace is off)
+int64_t router_trace_attnw_decode_m() {
+    static const int64_t m = [] {
+        const int64_t am = router_attnw_decode_env_m();
+        if (am == 0) {
+            const char* e = std::getenv("STRATA_ATTNW_DECODE");
+            if (e != nullptr && *e != 0) std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE=%s: not a number in 8..64, off\n", e);
+            return (int64_t) 0;
+        }
+        if (!router_trace_on()) {
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE needs STRATA_ROUTER_TRACE (set it too): ignored\n");
+            return (int64_t) 0;
+        }
+        return router_trace().fa != nullptr ? am : (int64_t) 0;
+    }();
+    return m;
+}
+
 bool router_trace_prefill_on() { return router_trace_on() && router_trace_prefill_env(); }
+
+bool router_trace_mixpart_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROUTER_TRACE_MIXPART"); return e != nullptr && e[0] == '1'; }();
+    return on && router_trace_prefill_on();
+}
+
+void router_trace_mixpart(int64_t layer, const int32_t* pos, const int32_t* tok, const uint16_t* x_bf16, int64_t n_tok, int64_t n_embd) {
+    if (!router_trace_mixpart_on() || pos == nullptr || tok == nullptr || x_bf16 == nullptr || n_tok < 1 || n_tok > 65535) return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    const uint32_t req = t.request;
+    const uint16_t marker = 0xFFFCu, l16 = (uint16_t) layer, nt = (uint16_t) n_tok;
+    const uint8_t zero = 0;
+    std::fwrite(&req, 4, 1, t.f);
+    std::fwrite(&marker, 2, 1, t.f);
+    std::fwrite(&l16, 2, 1, t.f);
+    std::fwrite(&nt, 2, 1, t.f);
+    std::fwrite(&zero, 1, 1, t.f);
+    std::fwrite(&zero, 1, 1, t.f);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+        std::fwrite(x_bf16 + j * n_embd, 2, (size_t) n_embd, t.f);
+    }
+}
+
+// STRATA_ROUTER_TRACE_ATTNW=M (measurement, with the prompt trace): the window M of the attention probabilities. Unset, 0, out of range
+// (not 1..512) or without the prompt trace: 0, and nothing is allocated, computed or written.
+int64_t router_trace_attnw_window() {
+    static const int64_t m = [] {
+        const char* e = std::getenv("STRATA_ROUTER_TRACE_ATTNW");
+        if (e == nullptr || e[0] == '\0') return (int64_t) 0;
+        const long v = std::strtol(e, nullptr, 10);
+        return v >= 1 && v <= 512 ? (int64_t) v : (int64_t) 0;
+    }();
+    return router_trace_prefill_on() ? m : 0;
+}
+
+// ATTNW (marker 0xFFF9), written after the layer's prefill record and its MIXPART record, same request and rows: u32 request | u16 0xFFF9 |
+// u16 layer | u16 n_tok | u16 M, then per token i32 pos | i32 tok | f32[M] (the head-mean probabilities over pos - M + 1 .. pos, oldest first).
+void router_trace_attnw(int64_t layer, const int32_t* pos, const int32_t* tok, const float* w, int64_t n_tok, int64_t window) {
+    if (window < 1 || window != router_trace_attnw_window() || pos == nullptr || tok == nullptr || w == nullptr || n_tok < 1 ||
+        n_tok > 65535)
+        return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    const uint32_t req = t.request;
+    const uint16_t marker = 0xFFF9u, l16 = (uint16_t) layer, nt = (uint16_t) n_tok, mw = (uint16_t) window;
+    std::fwrite(&req, 4, 1, t.f);
+    std::fwrite(&marker, 2, 1, t.f);
+    std::fwrite(&l16, 2, 1, t.f);
+    std::fwrite(&nt, 2, 1, t.f);
+    std::fwrite(&mw, 2, 1, t.f);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+        std::fwrite(w + j * window, 4, (size_t) window, t.f);
+    }
+}
+
+bool router_trace_grad_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_ROUTER_TRACE_GRAD"); return e != nullptr && e[0] == '1'; }();
+    return on && router_trace_prefill_on();
+}
+
+namespace {
+// the 20-byte header of the GRAD records (see the layout comment above the router trace)
+void router_trace_grad_header(FILE* f, uint32_t req, uint16_t marker, int64_t layer, int64_t n_tok, int64_t k, int64_t n_expert, int64_t n_embd,
+                              int64_t hc) {
+    const uint16_t l16 = (uint16_t) layer, nt = (uint16_t) n_tok, ne = (uint16_t) n_expert, nd = (uint16_t) n_embd, h16 = (uint16_t) hc;
+    const uint8_t kk = (uint8_t) k, zero = 0;
+    const uint16_t pad = 0;
+    std::fwrite(&req, 4, 1, f);
+    std::fwrite(&marker, 2, 1, f);
+    std::fwrite(&l16, 2, 1, f);
+    std::fwrite(&nt, 2, 1, f);
+    std::fwrite(&kk, 1, 1, f);
+    std::fwrite(&zero, 1, 1, f);
+    std::fwrite(&ne, 2, 1, f);
+    std::fwrite(&nd, 2, 1, f);
+    std::fwrite(&h16, 2, 1, f);
+    std::fwrite(&pad, 2, 1, f);
+}
+}  // namespace
+
+void router_trace_gradl(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_expert, int64_t k, int64_t n_embd,
+                        int64_t hc, const float* logits, const int32_t* ids, const float* w, const float* y, const float* sh, const float* sg,
+                        const float* inj) {
+    if (!router_trace_grad_on() || pos == nullptr || tok == nullptr || logits == nullptr || ids == nullptr || w == nullptr || y == nullptr ||
+        sh == nullptr || sg == nullptr || inj == nullptr || n_tok < 1 || n_tok > 65535)
+        return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    router_trace_grad_header(t.f, t.request, 0xFFFBu, layer, n_tok, k, n_expert, n_embd, hc);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+    }
+    std::fwrite(logits, 4, (size_t) (n_tok * n_expert), t.f);
+    std::fwrite(ids, 4, (size_t) (n_tok * k), t.f);
+    std::fwrite(w, 4, (size_t) (n_tok * k), t.f);
+    std::fwrite(y, 4, (size_t) (n_tok * k * n_embd), t.f);
+    std::fwrite(sh, 4, (size_t) (n_tok * n_embd), t.f);
+    std::fwrite(sg, 4, (size_t) n_tok, t.f);
+    std::fwrite(inj, 4, (size_t) (n_tok * hc), t.f);
+}
+
+void router_trace_gradf(int64_t layer, const int32_t* pos, const int32_t* tok, int64_t n_tok, int64_t n_embd, int64_t hc, const float* R) {
+    if (!router_trace_grad_on() || pos == nullptr || tok == nullptr || R == nullptr || n_tok < 1 || n_tok > 65535) return;
+    RouterTrace& t = router_trace();
+    std::lock_guard<std::mutex> lk(t.mu);
+    if (t.f == nullptr) return;
+    router_trace_grad_header(t.f, t.request, 0xFFFAu, layer, n_tok, 0, 0, n_embd, hc);
+    for (int64_t j = 0; j < n_tok; ++j) {
+        std::fwrite(&pos[j], 4, 1, t.f);
+        std::fwrite(&tok[j], 4, 1, t.f);
+    }
+    std::fwrite(R, 4, (size_t) (n_tok * hc * n_embd), t.f);
+}
 
 int64_t router_trace_prefill_every() {
     static const int64_t every = [] {
@@ -7518,6 +7685,21 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         reuse = reuse_dec.data();
     }
     if (router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) router_trace_write(d.layers, x_f, ids, n_tok, k, d.n_embd);
+    // STRATA_ROUTER_TRACE_SCORES: verify sets the slice's top-N only when the switch is on; the side record follows its decode record
+    if (t_scores_ids != nullptr && t_scores_lg != nullptr && router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16 &&
+        router_trace_scores_n() > 0)
+        router_scores_write(d.layers, t_scores_ids, t_scores_lg, n_tok, router_trace_scores_n());
+    // STRATA_ATTNW_DECODE: the window the verifier recorded for this layer's rows (the same rows, the same step as the record above)
+    if (t_aw_w != nullptr && t_aw_pos != nullptr && router_trace_on() && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16 &&
+        router_trace_attnw_decode_m() > 0) {
+        static bool said = false;
+        if (t_aw_n == n_tok) router_attnw_decode_write(d.layers, t_aw_pos, t_aw_w, n_tok, router_trace_attnw_decode_m());
+        else if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata: STRATA_ATTNW_DECODE: layer %lld: %lld window rows for a %lld-row call, not recorded\n",
+                         (long long) d.layers, (long long) t_aw_n, (long long) n_tok);
+        }
+    }
     if (d.layers == 0 && n_tok <= 8 && g_live_on.load(std::memory_order_relaxed)) layer_live_refresh((int) std::max<int64_t>(d.n_layers, 1), (double) tail_weight());   // the live per-layer thresholds
     if (n_tok <= 8 && x_f != nullptr && ids != nullptr && k >= 1 && k <= 16) layer_capture_write(d.layers, x_f, ids, n_tok, k, d.n_embd);   // the live capture: a few decode windows, bounded
     if (d.src != nullptr) d.src->route_layer(d.layers);   // before the look-ahead below queues this layer's guesses
@@ -8057,7 +8239,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // STRATA_HOST_ZERO_HITS=1 (debug): the host zeroes the GPU's rows itself as with STRATA_DEC_BATCH=0, so a row the host and the
     // device disagree on (host: resident, device: missed) reads zeros instead of a stale row
     static const bool host_zero_hits = [] { const char* v = std::getenv("STRATA_HOST_ZERO_HITS"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !host_zero_hits);
+    // With the loop adapter loaded the host zeroes them too: skipping it left rows unzeroed there, and every reply was garbage
+    // (26 Dec, Qwen4-35B, --kv int8; correct with STRATA_DEC_BATCH=0 or STRATA_HOST_ZERO_HITS=1).  Which row the device misses is not known.
+    const bool loop_loaded = strata::kernels::loop_adapter().loaded();
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !host_zero_hits && !loop_loaded);
     bool any_cpu = false;
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] == -1) { any_cpu = true; break; }   // -2: skipped (STRATA_ROUTE_TAIL_SKIP), no work
@@ -8124,6 +8309,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (tl) { tl_pf = tl_ns(); tl_misses = t_pf_reads; }
     }
     int njobs = 0;
+    // SPEC-capture E: the SSD-read entries of this call (the file tier, not the RAM tier); a latent pass computes a different
+    // product (the D/A/U rows), so it is not sampled.  Off: cold_capture_on() is the only thing that runs.
+    FileExpertSource* cold_fs = (cold_capture_on() && !latent) ? dynamic_cast<FileExpertSource*>(d.src) : nullptr;
+    static thread_local std::vector<uint8_t> cold_of;
+    if (cold_fs != nullptr) cold_of.assign((size_t) (n_tok * k), 0);
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -8183,6 +8373,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
+            if (cold_fs != nullptr && !cold_fs->has_resident(d.layers, e)) cold_of[(size_t) i] = 1;   // E: an SSD read
         }
     if (ls_on() && d.layers + 1 == (int64_t) lay.fmt.size()) ls_report(lay.fmt.size());
     const auto c3 = std::chrono::steady_clock::now();
@@ -8203,6 +8394,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (bb > 0.0) d.fs->ring_cost_sample(d.layers, us / (double) njobs / (bb / 1e6));
         }
     }
+    if (cold_fs != nullptr)   // E: the SSD-read entries, computed above: x = the token's input row, y = its output row (before the router weight)
+        for (int64_t i = 0; i < n_tok * k; ++i)
+            if (cold_of[(size_t) i])
+                cold_capture_sample(d.layers, ids[i], i / k, t_cold_standin != nullptr ? t_cold_standin[i] : -1, t_cold_standin != nullptr,
+                                    x_f + (size_t) (i / k) * (size_t) Hin, Hin, out + (size_t) i * (size_t) Hout, Hout);
     if (native && !latent && sample_want(d.layers)) {   // STRATA_LAYER_LEARN=sample: one skipped expert of this window, also computed exactly (a separate pool call; the window's own work is untouched)
         for (int64_t i = 0; i < n_tok * k; ++i) {
             if (kind[i] != -2) continue;
@@ -8678,7 +8874,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             if (buf != nullptr) VirtualFree(buf, 0, MEM_RELEASE);
         };
         std::vector<std::thread> pool;
-        for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+        for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
         worker();
         for (auto& t : pool) t.join();
         if (bad) {
@@ -8740,7 +8936,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         }
     };
     std::vector<std::thread> pool;
-    for (int i = 1; i < threads; ++i) pool.emplace_back(worker);
+    for (int i = 1; i < threads; ++i) pool.push_back(strata::core::spawn_in_engine(strata::core::t_engine, worker));
     worker();
     for (auto& t : pool) t.join();
     if (bad) {
@@ -8977,7 +9173,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     if (deferred) {
         int dev = 0;
         cudaGetDevice(&dev);
-        reg = std::thread([a, &ready, dev] {
+        reg = strata::core::spawn_in_engine(strata::core::t_engine, [a, &ready, dev] {
             cudaSetDevice(dev);
             a->register_slices(ready);
         });
@@ -9259,10 +9455,10 @@ bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, c
         }
     }
     if (ring) {   // STRATA_RING: the filler threads read the file tier themselves (one card: checked by foresight_swap_from_env)
-        for (int t = 0; t < ring_threads; ++t) ring_fillers_.emplace_back([this, t] { ring_fill_loop(t); });
+        for (int t = 0; t < ring_threads; ++t) ring_fillers_.push_back(strata::core::spawn_in_engine(strata::core::t_engine, [this, t] { ring_fill_loop(t); }));
         return true;
     }
-    filler_ = std::thread([this] { fill_loop(); });
+    filler_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { fill_loop(); });
     return true;
 }
 
