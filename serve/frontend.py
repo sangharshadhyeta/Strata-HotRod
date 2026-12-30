@@ -68,6 +68,12 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        # the reasoning markers the template writes: [THINK]/[/THINK] (Mistral/Tekken v15) or the plain-text
+        #  thinking/ pair; the parser closes the reasoning at think_end and drops a leading think_start
+        if "[/THINK]" in self.source:
+            self.think_start, self.think_end = "[THINK]", "[/THINK]"
+        else:
+            self.think_start, self.think_end = "", "</think>"
         self.template = env.from_string(self.source)
         # the tokenizer's own special-token strings (bos_token / eos_token / unk_token): a template that names
         # them (Mistral/Tekken templates start with {{ bos_token }}) gets the real strings instead of ""
@@ -321,15 +327,20 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+THINK_EXTRA_MARK0 = 0xF0E0B  # a template's own reasoning markers ([THINK], [/THINK])
 
 
-def literal_tags(controls) -> dict[str, str]:
+def literal_tags(controls, extra=()) -> dict[str, str]:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
-    <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
-    written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
-    first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
+    <|im_start|>, <|im_end|>, <|endoftext|>, ...) and for a template's own reasoning markers (`extra`).  The
+    rendered prompt is encoded with those literals parsed, so one written inside a message - a file an agent reads,
+    a pasted chat template - opened or ended a turn there.  Longest first, as the tokenizer matches them: a literal
+    inside a longer one is not marked before it."""
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
                                                                                 if c not in LITERAL_TAGS)}}
+    for k, t in enumerate(extra):
+        if t and t not in tags:
+            tags[t] = chr(THINK_EXTRA_MARK0 + k)
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
@@ -976,10 +987,15 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False):
+                 recover: bool = False, think_start: str = "", think_end: str = THINK_END):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        # the model's reasoning markers (the template's own: ` thinking`/``, or `[THINK]`/`[/THINK]` on the
+        # Tekken v15 templates): think_end closes the reasoning, a leading think_start is dropped from it
+        self.think_start = think_start
+        self.think_end = think_end
+        self.seen_think_start = not think_start
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
@@ -1116,10 +1132,12 @@ class OutputParser:
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
         or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
         tag has not arrived."""
+        if self.think_end != THINK_END:          # the quoting rule is for Qwen's plain-text tag
+            return False
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
-        after = self.buf[i + len(THINK_END):]
+        after = self.buf[i + len(self.think_end):]
         if not after:
             return None
         return after[0] not in "\r\n"
@@ -1291,7 +1309,7 @@ class OutputParser:
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
-                end, think = call_end(body), body.find(THINK_END)
+                end, think = call_end(body), body.find(self.think_end)
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
@@ -1320,6 +1338,14 @@ class OutputParser:
                 else:
                     return out
             elif self.state == "reasoning":
+                if not self.seen_think_start:            # a template whose model opens with its own `[THINK]`
+                    if self.buf.startswith(self.think_start):
+                        self.buf = self.buf[len(self.think_start):]
+                        self.seen_think_start = True
+                    elif self.think_start.startswith(self.buf):
+                        return out
+                    else:
+                        self.seen_think_start = True
                 if self.pending:
                     # calls wait for what follows: more calls or whitespace keep them, `</think>` makes them acts,
                     # any other text means they were quoted
@@ -1331,14 +1357,14 @@ class OutputParser:
                         return out
                     if self.buf.startswith(CALL_START):
                         self.state = "rcall"
-                    elif self.buf.startswith(THINK_END):
+                    elif self.buf.startswith(self.think_end):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                    elif CALL_START.startswith(self.buf) or self.think_end.startswith(self.buf):
                         return out
                     else:
                         out += self._release(False)
                     continue
-                i = self.buf.find(THINK_END)
+                i = self.buf.find(self.think_end)
                 tool = self.buf.find(CALL_START) if self.schemas else -1
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
@@ -1351,7 +1377,7 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.schemas else (THINK_END,))
+                    keep = self._hold(self.buf, (self.think_end, CALL_START) if self.schemas else (self.think_end,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1363,12 +1389,12 @@ class OutputParser:
                         self.buf = self.buf[i:]
                     return out
                 if quoted:                           # #537: a quoted `</think>` is reasoning text
-                    out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
-                    self.buf = self.buf[i + len(THINK_END):]
+                    out.append(Event("reasoning", self._track(self.buf[:i + len(self.think_end)])))
+                    self.buf = self.buf[i + len(self.think_end):]
                     continue
                 if i:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
-                self.buf = self.buf[i + len(THINK_END):]
+                self.buf = self.buf[i + len(self.think_end):]
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
             elif self.state == "content":
@@ -1528,7 +1554,7 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
+        if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
