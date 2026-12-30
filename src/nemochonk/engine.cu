@@ -175,16 +175,29 @@ __global__ void k_hc_write(float* streams, const float* mix, const float* w, con
     }
 }
 
-// F32 weights: y[c][r] = W[r] . x[c], one block per output row.
+// F32 weights: y[c][r] = W[r] . x[c], one block per output row (float4 loads when n_in is a multiple of 4:
+// gate_inp is 6.3 MB of F32 and is read with 4x fewer load instructions).
 __global__ void k_f32mm(const float* w, const float* x, float* y, int n_in, int n_out, int ncols) {
     __shared__ float sh[8][256];
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     const float* wr = w + (size_t)r * n_in;
-    for (int i = tid; i < n_in; i += blockDim.x) {
-        const float wv = wr[i];
-        for (int c = 0; c < ncols; ++c) acc[c] += wv * x[(size_t)c * n_in + i];
+    if ((n_in & 3) == 0) {
+        const int n4 = n_in >> 2;
+        const float4* wr4 = reinterpret_cast<const float4*>(wr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 wv = wr4[i];
+            for (int c = 0; c < ncols; ++c) {
+                const float4 xv = reinterpret_cast<const float4*>(x + (size_t)c * n_in)[i];
+                acc[c] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+    } else {
+        for (int i = tid; i < n_in; i += blockDim.x) {
+            const float wv = wr[i];
+            for (int c = 0; c < ncols; ++c) acc[c] += wv * x[(size_t)c * n_in + i];
+        }
     }
     for (int c = 0; c < ncols; ++c) sh[c][tid] = acc[c];
     __syncthreads();
@@ -221,13 +234,17 @@ __global__ void k_moe_combine(const float* parts, const float* wts, float* out, 
 __global__ void k_route_topk(const float* __restrict__ router, const float* __restrict__ bias, int ne,
                              uint8_t* const* __restrict__ up_tab, uint8_t* const* __restrict__ dn_tab, float scale,
                              float min_sum, float* __restrict__ wts, void** __restrict__ up_ptrs,
-                             void** __restrict__ dn_ptrs, int32_t* __restrict__ h_ids, int32_t* __restrict__ h_flag) {
+                             void** __restrict__ dn_ptrs, int32_t* __restrict__ h_ids, int32_t* __restrict__ h_flag,
+                             const float* __restrict__ d_lat, float* __restrict__ h_lat, int lat) {
     __shared__ float s_prob[NE];
     __shared__ float s_score[NE];
     __shared__ float s_best[32];
     __shared__ int s_id[32];
     __shared__ int s_sel[TOPK];
     const int tid = threadIdx.x, nt = blockDim.x;
+    // the latent row to pinned host memory (the CPU misses read it) while the selection runs, so no
+    // stream-ordered D2H memcpy node sits between the router and the experts
+    for (int i = tid; i < lat; i += nt) h_lat[i] = d_lat[i];
     for (int e = tid; e < ne; e += nt) {
         const float p = 1.f / (1.f + expf(-router[e]));
         s_prob[e] = p;
@@ -261,6 +278,8 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
         }
         __syncthreads();
     }
+    __threadfence_system();   // every thread's latent copy is visible to the host before the flag
+    __syncthreads();
     if (tid == 0) {
         float sum = 0.f;
         for (int k = 0; k < TOPK; ++k) sum += s_prob[s_sel[k]];
@@ -1425,16 +1444,16 @@ struct Engine {
     }
 
     // The graph body of a whole decode layer up to the routed-expert combine: the pre part, and for a MoE layer
-    // the latent copy to pinned memory, the device routing kernel (which fills the grouped-expert pointer
-    // arrays and publishes the ids) and the shared + grouped experts.  The host is not between the router and
-    // the experts: it only spins for the ids and runs the CPU misses while the GPU executes the rest.
+    // the device routing kernel (which also copies the latent row to pinned memory, fills the grouped-expert
+    // pointer arrays and publishes the ids) and the shared + grouped experts.  The host is not between the
+    // router and the experts: it only spins for the ids and runs the CPU misses while the GPU executes the rest.
     void layer_main(int li) {
         layer_pre(li);
         const Layer& L = m->layers[li];
         if (L.ffn != 2) return;
-        CK(cudaMemcpyAsync(p_latent, d_latent, (size_t)LAT * 4, cudaMemcpyDeviceToHost, stream));
         k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[li], NE, d_up_tab[li], d_dn_tab[li], m->expert_scale,
-                                            6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs, p_route_ids, p_flag);
+                                            6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs, p_route_ids, p_flag,
+                                            d_latent, p_latent, LAT);
         moe_gpu(L);
     }
 
@@ -1814,6 +1833,53 @@ struct Engine {
             const double b = (double)TOPK * (LM.up_exps.stride + LM.down_exps.stride) + mat_bytes(LM.up_shexp) +
                              mat_bytes(LM.down_shexp);
             timeit("moe_gpu", b, [&] { moe_gpu(LM); });
+            // the grouped launches alone, walking the slots so the reads come from VRAM (no L2 reuse)
+            if (slots[moe_li].base) {
+                const int nsl = std::max(1, n_slots);
+                auto rot = [&](const char* name, bool up, bool down, double rb) {
+                    CK(cudaStreamSynchronize(stream));
+                    CK(cudaEventRecord(e0, stream));
+                    for (int i = 0; i < iters; ++i) {
+                        for (int k = 0; k < TOPK; ++k) {
+                            uint8_t* base =
+                                slots[moe_li].base + (size_t)((i * TOPK + k) % nsl) * slots[moe_li].stride;
+                            p_up[k] = base + slots[moe_li].up_off;
+                            p_dn[k] = base + slots[moe_li].dn_off;
+                            p_dst[k] = k;
+                        }
+                        CK(cudaMemcpyAsync(d_up_ptrs, p_up, (size_t)TOPK * sizeof(void*), cudaMemcpyHostToDevice,
+                                           stream));
+                        CK(cudaMemcpyAsync(d_dn_ptrs, p_dn, (size_t)TOPK * sizeof(void*), cudaMemcpyHostToDevice,
+                                           stream));
+                        if (up)
+                            K::iq_grouped(LM.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, TOPK, 0, stream);
+                        if (down)
+                            K::iq_grouped(LM.down_exps.type, d_dn_ptrs, d_q8ff, d_parts, d_dst_row, FF, LAT, TOPK,
+                                          FF / 32, stream);
+                    }
+                    CK(cudaEventRecord(e1, stream));
+                    CK(cudaEventSynchronize(e1));
+                    float t = 0.f;
+                    CK(cudaEventElapsedTime(&t, e0, e1));
+                    const double per = t / (double)iters;
+                    std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms  %7.1f GB/s\n", name, per, rb / (per * 1e6));
+                };
+                rot("experts_up", true, false, (double)TOPK * LM.up_exps.stride);
+                rot("experts_down", false, true, (double)TOPK * LM.down_exps.stride);
+                rot("experts_both", true, true, (double)TOPK * (LM.up_exps.stride + LM.down_exps.stride));
+            }
+            // the route kernel alone
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaEventRecord(e0, stream));
+            for (int i = 0; i < iters; ++i)
+                k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[moe_li], NE, d_up_tab[moe_li], d_dn_tab[moe_li],
+                                                    m->expert_scale, 6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs,
+                                                    p_route_ids, p_flag, d_latent, p_latent, LAT);
+            CK(cudaEventRecord(e1, stream));
+            CK(cudaEventSynchronize(e1));
+            float t = 0.f;
+            CK(cudaEventElapsedTime(&t, e0, e1));
+            std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms\n", "route_topk", t / (float)iters);
         }
         // per-graph breakdown: each decode graph replayed on its own, summed per layer type
         auto attn_bytes = [&](const Layer& L) -> double {
