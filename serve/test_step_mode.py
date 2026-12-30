@@ -675,6 +675,7 @@ class StepModeEvict(unittest.TestCase):
     def test_unload_refused_busy_means_no_donor_and_no_unload_claim(self):
         host, launch = FakeHost(self.log, unload_reply="busy"), FakeLaunch(self.log)
         sm = self.make(host, launch)
+        sm.cfg.donor_timeout_s = 1.0          # "busy" is retried until this, for a request from outside the step that is ending
         text, errors, done = sse_texts(self.run_step(sm, self.request()))
         self.assertEqual(len(errors), 1)
         self.assertIn("did not unload", errors[0])
