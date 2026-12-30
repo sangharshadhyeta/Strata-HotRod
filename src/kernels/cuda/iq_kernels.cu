@@ -1576,6 +1576,14 @@ __global__ void __launch_bounds__(128) mmvq_shared_x_kernel(const uint8_t* const
 constexpr int kTiledRpw = 2;        // rows per warp (8 rows per 128-thread block)
 constexpr int kTiledCalls = 32;     // weight calls per K tile (one per lane)
 
+// block_q8_1 is a union of anonymous structs (ggml-common.h), so its implicit copy assignment is deleted: copy the
+// fields (the half2 ds and the 32 quants).
+__device__ __forceinline__ void copy_q8_1(block_q8_1& dst, const block_q8_1& src) {
+    dst.ds = src.ds;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) dst.qs[j] = src.qs[j];
+}
+
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
 __global__ void __launch_bounds__(128) mmvq_multi_tiled_kernel(const uint8_t* const* __restrict__ w,
                                                                const int32_t* __restrict__ woff,
@@ -1618,7 +1626,7 @@ __global__ void __launch_bounds__(128) mmvq_multi_tiled_kernel(const uint8_t* co
         const int blocks = wb * kBlkPerW;
         for (int idx = tid; idx < NC * blocks; idx += 128) {
             const int c = idx / blocks, b = idx - c * blocks;
-            s_x[c][b] = x[(size_t) c * xb + kb0 * kBlkPerW + b];
+            copy_q8_1(s_x[c][b], x[(size_t) c * xb + kb0 * kBlkPerW + b]);
         }
         __syncthreads();
         const int calls = wb * F::ipb;
@@ -1692,7 +1700,7 @@ __global__ void __launch_bounds__(128) grouped_mmvq_multi_tiled_kernel(
         const int blocks = wb * kBlkPerW;
         for (int idx = tid; idx < NC * blocks; idx += 128) {
             const int c = idx / blocks, b = idx - c * blocks;
-            s_x[c][b] = x[(size_t) off[c] + kb0 * kBlkPerW + b];
+            copy_q8_1(s_x[c][b], x[(size_t) off[c] + kb0 * kBlkPerW + b]);
         }
         __syncthreads();
         const int calls = wb * F::ipb;
