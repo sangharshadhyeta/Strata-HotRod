@@ -2899,6 +2899,10 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
+    if cfg.get("arch") == "nemochonk":
+        print("[strata] NemoChonk does not support tail-role checkpoints: reasoning effort stays at the start",
+              flush=True)
+        return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
             known = b"--tail-role-token" in f.read()
@@ -3125,6 +3129,9 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
               flush=True)
         return []
     if n <= 1:
+        return []
+    if cfg.get("arch") == "nemochonk":
+        print("[strata] NemoChonk currently runs one request at a time; parallel requests are queued", flush=True)
         return []
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '

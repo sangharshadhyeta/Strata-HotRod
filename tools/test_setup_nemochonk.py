@@ -117,6 +117,9 @@ class Install(unittest.TestCase):
         self.assertEqual(self.cfg["arch"], "nemochonk")
         self.assertEqual(self.cfg["model_name"], "nemochonk-nano-95b-a7b-iq3_s")
         self.assertIn("--native", self.cfg["args"])
+        a = self.cfg["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertEqual(a[a.index("--expert-cache") + 1], "auto")
         self.assertNotIn("--mtp", self.cfg["args"])
         self.assertNotIn("--vision", self.cfg["args"])
         self.assertNotIn("parallel", self.cfg)
@@ -128,12 +131,14 @@ class Install(unittest.TestCase):
     def test_kv_is_written_for_the_family(self):
         gpu = {"index": 0, "count": 1, "vram_gb": 8.0, "name": "Test GPU"}
         rc, out = run(setup.install_own_path,
-                      args(models_dir=str(self.root / "models"), model="IQ3_S", context=8192, kv="int8"),
+                      args(models_dir=str(self.root / "models"), model="IQ3_S", context=8192, kv="int8", vram_reserve_mib=600),
                       "nemochonk", gpu, False, [], 13, [], 8080, 64.0, None)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("does not use them", out)
         a = self.cfg["args"]
         self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "600")
+        self.assertNotIn("--expert-vram", a)
 
 
 if __name__ == "__main__":

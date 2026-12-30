@@ -4318,7 +4318,7 @@ def prebuilt_vision(meta: dict, gpu: dict, vision: str) -> str:
     return vision
 
 
-def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
+def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     """Compile the engine (and, for images, the encoder) for this GPU; the results go to engine/.  A compiled
     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes.
     toolkit 12 (default: 12 for a card older than CUDA 13 supports): the experimental CUDA 12 engine, in
@@ -4326,7 +4326,8 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     if toolkit is None:
         toolkit = 12 if min(int(x) for x in gpu.get("archs", [gpu["arch"]])) < CUDA13_MIN_ARCH else 13
     t12 = int(toolkit) == 12
-    eng = engine_dir(toolkit)
+    # Keep Nano's incremental executable separate from every existing model's installed engine.
+    eng = (ROOT / ("build-hotrod-nano-cuda12" if t12 else "build-hotrod-nano")) if nemo else engine_dir(toolkit)
     eng.mkdir(exist_ok=True)
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
@@ -4350,6 +4351,8 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
     cuda_archs = ";".join(str(x) for x in archs)
     bdir, vdir = (ROOT / "build-cuda12", ROOT / "build-vision-cuda12") if t12 else (ROOT / "build", ROOT / "build-vision")
+    if nemo:
+        bdir = eng
     if not engine_ok:
         say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a card it had no code for; "
             "10-20 minutes, once) ..." if new_arch else
@@ -4360,17 +4363,19 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
                      f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
                      f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DSTRATA_GGML_DIR={llama}",
                      *host_compiler_defs(True), *engine_defs(archs, toolkit),
-                     *isa_floor_defs(floor, bdir, meta)],
+                     *isa_floor_defs(floor, bdir, meta),
+                     *(["-DSTRATA_NEMOCHONK=ON", "-DSTRATA_NATIVE_EXPERTS=ON"] if nemo else [])],
                     vcvars, "build-strata-cuda12.bat" if t12 else "build-strata.bat")
         if stale_binary(bdir / EXE):                      # #2054: the stamp below is written only for a binary of this source
             fail(f"the engine build finished without a new engine ({EXE} is version {binary_engine_version(bdir / EXE)}, "
                  f"this source is {source_version()}): the installed engine and its stamp are left as they were",
                  "the build folder " + str(bdir) + " may be configured for something else: delete it and run this again")
-        shutil.copy2(bdir / EXE, eng / EXE)
-        if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
-            shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
-        elif (eng / KQ_LIB).exists():                     # an older one of another build would only be refused
-            (eng / KQ_LIB).unlink()
+        if not nemo:
+            shutil.copy2(bdir / EXE, eng / EXE)
+            if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
+                shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
+            elif (eng / KQ_LIB).exists():                     # an older one of another build would only be refused
+                (eng / KQ_LIB).unlink()
     if not vision_ok:
         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
         defs = [f"-DLLAMA_DIR={llama}", f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}",
@@ -5764,6 +5769,10 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     card gets the engine compiled for all of them, before the start.  A Pascal / Volta card added to a model on the
     CUDA 13 engine moves the model to the experimental CUDA 12 engine (CUDA 13 has no code for it)."""
     tk = config_toolkit(cfg)
+    if cfg.get("arch") == "nemochonk":
+        if len(cards) != 1:
+            fail("NemoChonk currently supports one CUDA GPU", "rerun setup with one --gpu")
+        return cfg   # do not redirect Nano to the shared installed engine
     if tk == 13 and any(int(g["arch"]) < CUDA13_MIN_ARCH for g in cards):
         return use_cuda12(cards, cfg_path, cfg, yes)
     missing = [g for g in cards if not (engine_runs_on(g) if tk == 13 else engine_runs_on(g, tk))]
@@ -5916,6 +5925,12 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
     BUILD.json, its library folders, the GPU (AMD on Windows: as the engine sees it), the image-encoder choice)."""
     llama = get_llama_cpp()
     ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py, ggml, mtmd)")
+    if getattr(a, "family", None) == "nemochonk":
+        if hip or sys.platform != "linux" or os.uname().machine not in ("x86_64", "amd64"):
+            fail("NemoChonk currently needs native Linux x86-64 and CUDA", "choose a supported backend/model")
+        eng = build_engine(gpu, "none", a.yes, llama, toolkit=cuda_tk, nemo=True)
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+        return llama, eng, meta, meta.get("cuda_dirs") or cuda_lib_dirs(cuda_tk), gpu, "none"
     if hip and WIN:                                    # AMD on Windows: the ready-made HIP engine (no compiler)
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)
         if eng is None:
@@ -6093,6 +6108,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     script.  The engine places the experts itself (every one in VRAM when they fit, else the most-used ones there and
     the rest on the CPU), so there is no pack, profile or RAM budget to choose."""
     fam = OWN_PATH_FAMILIES[family]
+    if family == "nemochonk":
+        a.family = family   # interactive choice takes the dedicated native build path too
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
@@ -6128,8 +6145,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     else:
         ctxs = [c for c in CONTEXTS if c <= 262144]   # the model's trained length; no rope scaling on this path yet
         say()
-        say("  Context length = how much text the model can see at once. Its cache takes "
-            f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
+        if family == "nemochonk":
+            kv_bpt = {"f32": 20480, "fp16": 10240, "int8": 5440, "q4_0": 3392, "k8v4": 4416}[a.kv or "int8"]
+            say(f"  Context length: KV cache uses {kv_bpt * 32768 / 2**30:.2f} GiB per 32K tokens.")
+        else:
+            say("  Context length = how much text the model can see at once. Its cache takes "
+                f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
         for i, c in enumerate(ctxs, 1):
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(rec_ctx) + 1),
@@ -6215,12 +6236,17 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     step(7, "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto",
             *([] if a.no_mtp or not fam.get("mtp") else ["--mtp", str(fam["mtp"])])]   # --no-mtp: no drafts
-    if a.kv and fam.get("kv"):                     # --kv int8|q4_0|k8v4: the family's own engine keeps the cache that way
+    if family == "nemochonk":
+        args += ["--kv", a.kv or "int8", "--expert-cache", "auto"]
+    elif a.kv and fam.get("kv"):
         args += ["--kv", a.kv]
-    if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
-        vram = gpu.get("vram_gb", 0.0)
-        if vram > 0:
-            args += ["--expert-vram", f"{max(vram - 3.0 - a.vram_reserve_mib / 1024, 0):.1f}"]
+    if a.vram_reserve_mib is not None:
+        if family == "nemochonk":
+            args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
+        else:
+            vram = gpu.get("vram_gb", 0.0)
+            if vram > 0:
+                args += ["--expert-vram", f"{max(vram - 3.0 - a.vram_reserve_mib / 1024, 0):.1f}"]
         ok(f"VRAM kept free for other programs: about {a.vram_reserve_mib} MiB (the experts' share is set lower)")
     cfg = {"exe": str(eng / EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
@@ -6341,7 +6367,7 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor (default: the final context over the trained 262144, at least 1 - "
                          "1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "f32", "fp16"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) or k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
@@ -6770,6 +6796,8 @@ def main() -> int:
         allf = fams + list(OWN_PATH_FAMILIES)
         family = allf[int(ask("Which model?", [str(i) for i in range(1, len(allf) + 1)],
                               str(allf.index(rec_fam) + 1), a.yes)) - 1]
+    if a.kv in ("f32", "fp16") and family != "nemochonk":
+        ap.error("--kv f32/fp16 is a NemoChonk setup option; use int8, q4_0 or k8v4 for other families")
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]

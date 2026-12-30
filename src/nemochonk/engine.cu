@@ -1128,6 +1128,7 @@ bool load_model(const std::string& path, Model& m, std::string& err) {
         auto mat = [&](const std::string& name) -> Mat {
             size_t s = 0;
             const strata::TensorInfo* t = find(name, s);
+            if (t->shape.size() != 2) throw std::runtime_error(name + ": expected a matrix");
             Mat w;
             w.type = (int)t->type;
             w.n_in = (int)t->shape[0];
@@ -1641,8 +1642,8 @@ struct Engine {
 
     static size_t align256(size_t v) { return (v + 255) / 256 * 256; }
 
-    // GPU expert slots: `want` per MoE layer (0: none, <0: as many as free VRAM allows after a 512 MiB reserve).
-    void init_slots(int want) {
+    // GPU expert slots per MoE layer: size after dense weights and KV, respecting the configured reserve.
+    void init_slots(int want, int reserve_mib, double expert_vram_gib) {
         slots.assign(NL, SlotLayer{});
         int nmoe = 0;
         size_t per_round = 0;
@@ -1658,14 +1659,19 @@ struct Engine {
             slots[i].slot_of.assign(NE, -1);
         }
         int S = want;
-        if (S < 0) {
-            size_t freeb = 0, totalb = 0;
-            CK(cudaMemGetInfo(&freeb, &totalb));
-            const size_t reserve = size_t(512) << 20;
-            const size_t avail = freeb > reserve ? freeb - reserve : 0;
-            S = per_round ? (int)std::min<size_t>(NE, avail / per_round) : 0;
+        size_t freeb = 0, totalb = 0;
+        CK(cudaMemGetInfo(&freeb, &totalb));
+        const size_t reserve = size_t(reserve_mib) << 20;
+        size_t avail = freeb > reserve ? freeb - reserve : 0;
+        if (expert_vram_gib >= 0.0)
+            avail = (size_t)std::min<double>((double)avail, expert_vram_gib * (1ull << 30));
+        const int capacity = per_round ? (int)std::min<size_t>(NE, avail / per_round) : 0;
+        if (S < 0) S = capacity;
+        if (S > capacity) {
+            std::fprintf(stderr, "nemochonk: expert-cache: requested %d slots per layer, %d fit with %d MiB reserved\n",
+                         S, capacity, reserve_mib);
+            S = capacity;
         }
-        if (S > NE) S = NE;
         n_slots = S;
         if (S == 0) return;
         for (int i = 0; i < NL; ++i)
@@ -1686,6 +1692,16 @@ struct Engine {
     // The slot holding expert e of layer li, admitting it when there is a free slot or (from its second miss) by
     // evicting the least recently used slot not touched by the current token; -1 = compute on the CPU (also for the
     // token that admits it: its copy is still in flight, see admit_worker).
+    // Protect all current routes before admitting any misses: a graph may already hold their pointers.
+    void protect_routes(int li, const int32_t* ids, int n) {
+        SlotLayer& sl = slots[li];
+        if (!sl.base) return;
+        for (int k = 0; k < n; ++k) {
+            const int slot = sl.slot_of[(size_t)ids[k]];
+            if (slot >= 0 && sl.ready[(size_t)slot]) sl.last_use[(size_t)slot] = token_no;
+        }
+    }
+
     int slot_for(int li, int e) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return -1;
@@ -1803,7 +1819,15 @@ struct Engine {
             std::lock_guard<std::mutex> lk(admit_mu);
             done.swap(admit_done);
         }
+        std::vector<AdmitDone> pending;
         for (const AdmitDone& a : done) {
+            // An enqueued DMA is not a completed DMA. Pending experts continue on the CPU.
+            const cudaError_t state = cudaEventQuery(a.ev);
+            if (state == cudaErrorNotReady) {
+                pending.push_back(a);
+                continue;
+            }
+            CK(state);
             CK(cudaStreamWaitEvent(stream, a.ev));
             uint8_t* base = slots[a.li].base + (size_t)a.s * slots[a.li].stride;
             const int t = p_tab_next;
@@ -1815,6 +1839,21 @@ struct Engine {
             slots[a.li].ready[(size_t)a.s] = 1;
             ev_retire.push_back(a.ev);
         }
+        if (!pending.empty()) {
+            std::lock_guard<std::mutex> lk(admit_mu);
+            admit_done.insert(admit_done.end(), pending.begin(), pending.end());
+        }
+    }
+
+    // Explicit warmup/profile load only: wait for all queued admission copies, then install them.
+    void finish_admissions() {
+        {
+            std::unique_lock<std::mutex> lk(admit_mu);
+            admit_cv.wait(lk, [&] { return admit_q.empty() && !admit_busy; });
+        }
+        CK(cudaStreamSynchronize(copy_stream));
+        drain_admissions();
+        CK(cudaStreamSynchronize(stream));
     }
 
     // Wait for the route kernel's flag (written before the grouped-expert launch, so the host wakes while the
@@ -2273,6 +2312,7 @@ struct Engine {
     // width), the misses on the CPU pool at the same time; both write d_parts and one GPU combine sums the ten
     // weighted parts per token.
     void moe_prompt_gpu(const Layer& L, int li, int T) {
+        protect_routes(li, h_route_ids.data(), T * TOPK);
         int exp_idx[NE];
         for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
         int ng_exp = 0, gsel = 0;   // distinct resident experts; GPU selections so far
@@ -2440,6 +2480,7 @@ struct Engine {
         route_host(L, li, T);
         if (T == 1 && n_slots > 0) {
             // decode: the experts in VRAM slots on the GPU, the rest on the CPU pool, at the same time
+            protect_routes(li, h_route_ids.data(), TOPK);
             int gpu_k[TOPK], gpu_s[TOPK], ngpu = 0, cpu_k[TOPK], ncpu = 0;
             for (int k = 0; k < TOPK; ++k) {
                 const int e = h_route_ids[(size_t)k];
@@ -2555,9 +2596,12 @@ struct Engine {
                 const auto s0 = Clock::now();
                 route_wait();
                 stat_sync_ms += ms_since(s0);
+                int32_t routed[TOPK];
+                for (int j = 0; j < TOPK; ++j) routed[j] = ((volatile int32_t*)p_route_ids)[j];
+                protect_routes(li, routed, TOPK);
                 int cpu_k[TOPK], ncpu = 0;
                 for (int j = 0; j < TOPK; ++j) {
-                    const int e = ((volatile int32_t*)p_route_ids)[j];
+                    const int e = routed[j];
                     ++counts[(size_t)li * NE + e];
                     const int s = slot_for(li, e);
                     if (s >= 0) {
@@ -2612,6 +2656,8 @@ struct Engine {
 
     // Process `n` tokens (prompt or a single decode token); logits of the last token land in d_logits.
     int64_t process(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
+        if (n < 0 || pos < 0 || pos > ctx || n > (int64_t)ctx - pos)
+            throw std::runtime_error("token processing exceeds the context");
         int64_t done = 0;
         while (done < n) {
             const int T = (int)std::min<int64_t>(chunk_max, n - done);
@@ -2930,12 +2976,9 @@ struct Engine {
     // The held prefix a new prompt can reuse: it must extend what the state holds, and leave at least one token
     // to process (the logits of the last prompt token come from that token's own step).
     size_t match_prefix(const std::vector<int32_t>& ids) const {
-        const size_t n = std::min(live.size(), ids.size());
-        size_t i = 0;
-        while (i < n && live[i] == ids[i]) ++i;
-        size_t r = std::min(i, (size_t)pos);
-        if (r >= ids.size()) r = 0;
-        return r;
+        const size_t held = (size_t)pos;
+        if (held != live.size() || held >= ids.size()) return 0;
+        return std::equal(live.begin(), live.end(), ids.begin()) ? held : 0;
     }
 
     void copy_logits_host() {
@@ -2962,6 +3005,9 @@ struct Serve {
     std::deque<std::string> lines;
     bool eof = false;
     std::atomic<bool> stop{false};
+    std::string profile_save;
+    double profile_save_every = 10.0; // minutes; zero saves only on shutdown
+    Clock::time_point last_profile_save = Clock::now();
 
     static void out(const std::string& s) {
         std::printf("%s\n", s.c_str());
@@ -3009,7 +3055,7 @@ struct Serve {
             err("bad request: max_new or the ids");
             return;
         }
-        if ((int64_t)ids.size() + max_new > E.ctx) {
+        if (ids.size() > (size_t)E.ctx || max_new > E.ctx - (int64_t)ids.size()) {
             err("prompt + max_new exceeds the context");
             return;
         }
@@ -3031,7 +3077,7 @@ struct Serve {
         E.live.resize(reuse);
         E.live.insert(E.live.end(), ids.begin() + (long)reuse, ids.end());
         bool cancelled = false;
-        E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
+        const int64_t processed = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
             const double ms = ms_since(t0);
             char buf[160];
             std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)done, (long long)fresh, ms,
@@ -3043,17 +3089,19 @@ struct Serve {
             }
             return true;
         });
+        E.live.resize(reuse + (size_t)processed);
         const double prompt_ms = ms_since(t0);
         int generated = 0;
         std::string finish = cancelled ? "cancel" : "length";
-        std::vector<int32_t> reply;
+        std::vector<int32_t> reply{ids.back()}; // same penalty window as the other HotRod engines
+        const bool penalty_prompt = K::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
         const auto d0 = Clock::now();
         while (!cancelled) {
             if (stop.load()) {
                 finish = "cancel";
                 break;
             }
-            const int tok = E.pick(smp, generated, reply);
+            const int tok = E.pick(smp, generated, penalty_prompt ? E.live : reply);
             char buf[64];
             std::snprintf(buf, sizeof buf, "T %d", tok);
             out(buf);
@@ -3096,6 +3144,7 @@ struct Serve {
                     lines.push_back(l);
                 }
                 cv.notify_one();
+                if (l == "QUIT") break; // allow the reader to be joined before destroying Serve
             }
             {
                 std::lock_guard<std::mutex> g(mu);
@@ -3114,8 +3163,14 @@ struct Serve {
             }
             if (line == "QUIT") break;
             request(line);
+            if (!profile_save.empty() && profile_save_every > 0 &&
+                ms_since(last_profile_save) >= profile_save_every * 60000.0) {
+                if (!E.save_profile(profile_save))
+                    std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
+                last_profile_save = Clock::now();
+            }
         }
-        if (reader.joinable()) reader.detach();
+        if (reader.joinable()) reader.join();
     }
 };
 
@@ -3128,6 +3183,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::string model_path, profile, profile_save;
         int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
+        int reserve_mib = 512;
+        double expert_vram_gib = -1.0, profile_save_every = 10.0;
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
         int kv_mode = 0;
         std::vector<int32_t> ids;
@@ -3143,11 +3200,14 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--max-context") ctx = std::stoi(val());
             else if (a == "--prefill") {
                 const std::string v = val();
-                // auto / auto:N (the N is the other engines' prompt chunk cap; this path's chunk is capped at TMAX)
-                chunk = (v == "auto" || v.rfind("auto:", 0) == 0) ? 512 : std::stoi(v);
+                // Respect smaller caps; the native microbatch has at most TMAX rows.
+                chunk = v == "auto" ? TMAX : v.rfind("auto:", 0) == 0 ? std::stoi(v.substr(5)) : std::stoi(v);
             } else if (a == "--chunk") {
                 chunk = std::stoi(val());
-            } else if (a == "--pool-workers" || a == "-t" || a == "--threads") threads = std::stoi(val());
+            } else if (a == "--pool-workers" || a == "-t" || a == "--threads") {
+                const std::string v = val();
+                if (v != "auto") threads = std::stoi(v);
+            }
             else if (a == "--tokens") ids = parse_ids(val().c_str());
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
@@ -3156,9 +3216,22 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--bench-pp-varied") pp_varied = true;
             else if (a == "--bench-warmup") bench_warmup = std::stoi(val());
             else if (a == "--bench-gpu") bench_gpu = std::stoi(val());
-            else if (a == "--expert-slots") expert_slots = std::stoi(val());
+            else if (a == "--expert-slots" || a == "--expert-cache") {
+                const std::string v = val();
+                expert_slots = v == "auto" ? -1 : std::stoi(v);
+            } else if (a == "--vram-reserve-mib") reserve_mib = std::stoi(val());
+            else if (a == "--expert-vram") {
+                expert_vram_gib = std::stod(val());
+                if (!std::isfinite(expert_vram_gib) || expert_vram_gib < 0)
+                    throw std::runtime_error("--expert-vram must be a non-negative GiB budget");
+            }
             else if (a == "--expert-profile") profile = val();
             else if (a == "--expert-profile-save") profile_save = val();
+            else if (a == "--expert-profile-save-every") {
+                profile_save_every = std::stod(val());
+                if (!std::isfinite(profile_save_every) || profile_save_every < 0)
+                    throw std::runtime_error("--expert-profile-save-every must be non-negative");
+            }
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--bench-no-cpu") no_cpu = true;
             else if (a == "--kv") {
@@ -3181,7 +3254,13 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
         if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
-        if (chunk < 1) chunk = 512;
+        if (chunk < 1 || threads < 1 || expert_slots < -1 || reserve_mib < 0 ||
+            predict < 1 || bench_tg < 0 || bench_pp < 0 || bench_warmup < 0 || bench_gpu < 0)
+            throw std::runtime_error("invalid negative or zero engine option");
+        if (bench_pp > ctx || (bench_tg > 0 && (int64_t)bench_tg + bench_warmup > ctx))
+            throw std::runtime_error("benchmark exceeds --max-context");
+        if (no_cpu && !bench_gpu && !bench_tg && !bench_pp)
+            throw std::runtime_error("--bench-no-cpu is diagnostic only");
         const int chunk_rows = std::max(1, std::min(chunk, TMAX));   // --chunk N: prompt rows per pass (<= TMAX)
 
         Model model;
@@ -3202,13 +3281,14 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
-        E.init_slots(expert_slots);
+        E.init_slots(expert_slots, reserve_mib, expert_vram_gib);
         if (!profile.empty()) {
             std::string perr;
             if (!E.load_profile(profile, perr)) {
                 std::fprintf(stderr, "nemochonk: %s\n", perr.c_str());
                 return 2;
             }
+            E.finish_admissions();
         }
         static const char* const kv_names[] = {"f32", "fp16", "int8", "q4_0", "k8v4"};
         const int kv_bpt = 8 * (kv_row_bytes(kv_mode, false) + kv_row_bytes(kv_mode, true) + idx_row_bytes(kv_mode));
@@ -3227,6 +3307,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (serve_mode) {
             E.reset();
             Serve sv{E};
+            sv.profile_save = profile_save;
+            sv.profile_save_every = profile_save_every;
             sv.run();
             finish();
             return 0;
@@ -3265,8 +3347,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                 int32_t tk = 1 + (int32_t)((i * 37) % 997);
                 E.process(&tk, 1, nullptr);
             }
-            E.drain_admissions();
-            CK(cudaStreamSynchronize(E.stream));
+            E.finish_admissions();
             E.bench_gpu(bench_gpu);
             finish();
             return 0;
@@ -3278,8 +3359,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                 int32_t tk = 1 + (int32_t)((i * 37) % 997);
                 E.process(&tk, 1, nullptr);
             }
-            E.drain_admissions();
-            CK(cudaStreamSynchronize(E.stream));
+            E.finish_admissions();
             E.stat_cpu_ms = 0;
             E.stat_sync_ms = 0;
             E.stat_hit = 0;

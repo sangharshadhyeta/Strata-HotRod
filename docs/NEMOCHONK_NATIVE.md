@@ -97,6 +97,23 @@ reference `--check` on the model.  After an incremental edit only `engine.cu` ch
 cmake --build build-hotrod-nano --target strata --parallel 8
 ```
 
+### Existing server config after an incremental build
+
+The native setup path uses its own build directory, not the shared `engine/strata` installed for other
+models. For an existing configuration pointing at the old executable, migrate just that config:
+
+```bash
+python3 tools/nemo_rebind.py --config strata-nemochonk-iq3_s.json --kv int8 --reserve 600
+./run-nemochonk-iq3_s.sh
+```
+
+The migration verifies the binary's family list, makes a backup and leaves every other model's config untouched.
+For deterministic cache validation after a build:
+
+```bash
+python3 tools/test_nemochonk_serve.py --model "$MODEL" --kv int8
+```
+
 ## First runs
 
 ```bash
@@ -147,10 +164,11 @@ does.  The model's chat template is the one embedded in the GGUF (Tekken v15: `[
 `[THINK]`, `[TOOL_CALLS]`), rendered by the server's Jinja renderer.
 
 The config keys (written by setup; `strata-nemochonk-<size>.json`): `exe`, `args` (`--native MODEL --max-context N
---prefill auto --pool-workers N`, plus `--kv int8|q4_0|k8v4` when setup was given `--kv`), `cwd`, `tokenizer`,
+--prefill auto --pool-workers N`, plus `--kv int8` by default (explicit `f32|fp16|int8|q4_0|k8v4` overrides it)
+and `--expert-cache auto`), `cwd`, `tokenizer`,
 `model_name`, `arch` (`"nemochonk"`), `log`, `port`.  The About page's engine switches are the Qwen engine's; for
 `arch` `"nemochonk"` the server offers only the ones this engine reads: `--prefill` (`auto`, `auto:N`, `N`), `--kv`
-and `--max-context`.
+`--max-context` and `--expert-cache`. The VRAM-reserve setting also works with this engine.
 
 For a model file you already have, the same steps by hand:
 
@@ -168,3 +186,26 @@ python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --p
   (`GENI` refused).
 * Prompt chunk is at most 8 tokens (`--chunk N` 1..8; no tensor-core MMQ prompt path yet).
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).
+
+## Native cache budget and admission
+
+`--expert-cache auto` (or `--expert-slots auto`) sizes the per-MoE-layer GPU slots **after** allocating dense
+weights and KV. `--expert-cache N` caps the slots per layer; `--vram-reserve-mib N` leaves room for other processes
+(default 512 MiB), and `--expert-vram GIB` optionally caps the expert allocation. The engine clamps requested
+slots to what's available. Setup defaults NemoChonk to INT8 KV; the bare native CLI retains FP32 for parity.
+
+| KV format | Bytes/token (8 DSA layers) | MiB at 128000 tokens |
+| --- | ---: | ---: |
+| f32 | 20480 | 2500 |
+| fp16 | 10240 | 1250 |
+| int8 | 5440 | 664 |
+| q4_0 | 3392 | 414 |
+| k8v4 | 4416 | 539 |
+
+These figures are KV only, not total VRAM. The cache is preallocated; host KV spill and elastic KV growth are
+not implemented. For correctness, every currently routed resident expert is protected before eviction, even
+when its pointer was selected by a CUDA graph before CPU routing is processed. Pending DMA admissions do not
+block decode; the CPU handles misses until the GPU copy is ready. Profile preload and benchmark warmup explicitly
+wait for admitted experts before timing. Sampling uses the same shared HotRod sampler (top-k capped at 64).
+Multi-request batching, speculative decoding, larger tensor-core prompt microbatches and elastic KV require
+separate parity and performance work.
