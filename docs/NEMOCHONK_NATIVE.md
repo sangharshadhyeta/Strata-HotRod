@@ -41,8 +41,9 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
   `forward` orders every copy before the compute stream.
 * **CUDA graphs for decode** (T == 1, position < 2048; `--no-graph` turns them off): per layer a `pre` graph
-  (attention, hyper-connection writes, shared expert, or the whole dense / no-FFN layer), a `gpu` graph (the
-  grouped resident experts) and a `tail` graph (combine .. hc_write).  The host routes between `pre` and `gpu`.
+  (attention, hyper-connection writes, router and latent; the whole FFN for a dense / no-FFN layer), a `gpu`
+  graph (the shared expert, then the grouped resident experts) and a `tail` graph (combine .. hc_write).  The
+  host routes between `pre` and `gpu`; the shared expert sits after the sync so it overlaps the CPU misses.
 * **`--bench-tg` warm-up**: the first tokens also fill the slots; `--bench-warmup N` (default 1) runs N tokens
   before timing, and the line prints route / admission time, the slot hit rate and the captured `pre` graph count.
 

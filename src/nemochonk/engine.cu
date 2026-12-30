@@ -1244,20 +1244,22 @@ struct Engine {
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
 
-    // MoE decode pieces (T == 1), each a graph body: pre (router, latent, shared expert), gpu (the grouped
-    // resident experts, fixed width TOPK with a null-pointer mask), tail (combine .. hc_write).
+    // MoE decode pieces (T == 1), each a graph body: pre (router, latent), gpu (the shared expert, which does
+    // not depend on the routing, then the grouped resident experts: fixed width TOPK with a null-pointer mask),
+    // tail (combine .. hc_write).  The shared expert runs after the host sync so the GPU has ~220 us of work
+    // per layer to overlap with the CPU misses instead of idling behind the ~90 us grouped launch.
     void moe_pre(const Layer& L) {
         mm(L.gate_inp, d_rx, 1, d_router);
         quant(d_rx, H, 1, d_q8rx);
         mm_q(L.latent_down, d_rx, d_q8rx, 1, d_latent);
+    }
+
+    void moe_gpu(const Layer& L) {
         quant(d_x, H, 1, d_q8h);
         mm_q(L.up_shexp, d_x, d_q8h, 1, d_y);
         k_relu2<<<(unsigned)((FF + 255) / 256), 256, 0, stream>>>(d_y, FF);
         quant(d_y, FF, 1, d_q8sh);
         mm_q(L.down_shexp, d_y, d_q8sh, 1, d_u);
-    }
-
-    void moe_gpu(const Layer& L) {
         quant(d_latent, LAT, 1, d_q8lat);
         K::iq_grouped(L.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, TOPK, 0, stream);
         k_relu2<<<(unsigned)((TOPK * FF + 255) / 256), 256, 0, stream>>>(d_ff, (int64_t)TOPK * FF);
@@ -1275,7 +1277,7 @@ struct Engine {
     }
 
     // The graph body of the first part of a decode layer: attention, the hyper-connection writes, and for a
-    // dense / no-FFN layer the whole FFN (for a MoE layer it stops after the shared expert).
+    // dense / no-FFN layer the whole FFN (for a MoE layer it stops after the router and the latent).
     void layer_pre(int li) {
         const Layer& L = m->layers[li];
         hc_read(L.hc_attn_read, L.attn_norm, d_x, 1);
