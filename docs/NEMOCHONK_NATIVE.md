@@ -15,9 +15,9 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 
 * **Dense weights on the GPU.** Every projection, the shared experts and the head (~2.5 GiB for IQ3_S) are
   uploaded at load; the token embedding (BF16, 1.6 GiB) stays in the mapped GGUF and is read on the host.
-* **Routed experts on the CPU.** The 512 experts per MoE layer stay in the mapped GGUF; the 10 the router picks
-  are computed with HotRod's AVX2 i-quant rows (`iq256_rows`, Q8_K activations) on an OpenMP pool, while the
-  shared expert runs on the GPU.  A GPU expert cache is the next step.
+* **Routed experts: GPU slots + CPU pool.** The 512 experts per MoE layer stay in the mapped GGUF; the ones held
+  in GPU slots run there (`iq_grouped`), the rest run with HotRod's AVX2 i-quant rows (`iq256_rows`, Q8_K
+  activations) on an OpenMP pool at the same time.  Prompt chunks (T > 1) run all routed experts on the CPU pool.
 * **GPU kernels** (in `engine.cu`): the hyper-connection read/write, GDP (4-tap conv + SiLU, 3 Householder
   updates per group, decay, gate, RMSNorm), DSA (K/V/indexer append, indexer scores, sparse attention over the
   selected cells), MoE routing and combine, dense FFN, head.  Quantized matvecs go through `iq_mmvq`
@@ -33,10 +33,18 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 * **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` multi-column kernels); decode is one token.
 * **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 700 MiB
   reserve; `0` = none).  Each slot holds one expert's up and down matrices; on decode the selected experts in
-  slots run on the GPU with `iq_mmvq` while the rest run on the CPU pool at the same time, and a GPU combine
-  kernel sums all ten weighted parts.  Slots fill on first use, or from a STRP v1 profile
-  (`--expert-profile FILE`, the same format `strata nemo --expert-profile-save` writes); `--expert-profile-save
-  FILE` writes the routing counts of the run.  Prompt chunks (T > 1) still run all experts on the CPU.
+  slots run on the GPU (`iq_grouped`, one launch for all resident experts of the layer, a null-pointer mask for
+  the rest) while the misses run on the CPU pool at the same time, and a GPU combine kernel sums all ten
+  weighted parts.  Slots fill on first use, or from a STRP v1 profile (`--expert-profile FILE`, the same format
+  `strata nemo --expert-profile-save` writes); `--expert-profile-save FILE` writes the routing counts of the run.
+  An admission stages the expert in pinned memory and copies it to its slot on a second stream (a worker
+  thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
+  `forward` orders every copy before the compute stream.
+* **CUDA graphs for decode** (T == 1, position < 2048; `--no-graph` turns them off): per layer a `pre` graph
+  (attention, hyper-connection writes, shared expert, or the whole dense / no-FFN layer), a `gpu` graph (the
+  grouped resident experts) and a `tail` graph (combine .. hc_write).  The host routes between `pre` and `gpu`.
+* **`--bench-tg` warm-up**: the first tokens also fill the slots; `--bench-warmup N` (default 1) runs N tokens
+  before timing, and the line prints route / admission time, the slot hit rate and the captured `pre` graph count.
 
 ## Build
 
@@ -64,8 +72,10 @@ build-hotrod-nano/strata --native "$MODEL" --check
 build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 8 --pool-workers 9
 build-hotrod-nano/strata --native "$MODEL" --tokens 1 --predict 8 --pool-workers 9 --max-context 4096
 
-# 3. speed: decode and prompt (the bench line prints the CPU expert ms, GPU wait ms and the slot hit rate)
+# 3. speed: decode and prompt (the bench line prints the CPU expert ms, GPU wait ms and the slot hit rate;
+#    --bench-warmup 16 fills the slots before the timed tokens, for the steady-state decode rate)
 build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --max-context 8192
+build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --bench-warmup 16 --pool-workers 9 --max-context 8192
 build-hotrod-nano/strata --native "$MODEL" --bench-pp 256 --pool-workers 9 --max-context 8192
 
 # 4. expert profile: save the routing counts of a real prompt, then stage the hottest experts at start
@@ -107,10 +117,10 @@ orders); the greedy tokens should agree.  Report any divergent first token.
 
 ## Not done yet
 
-* No GPU expert cache yet (every routed expert is computed on the CPU; dense weights take ~2.5 GiB of the 8 GiB,
-  the rest is free for expert slots) and no profile/look-ahead.
-* No CUDA graph, no multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only),
-  no vision (`GENI` refused), f32 KV only (`--kv f32`), no quantized KV.
+* No slot eviction yet (the slots are static once filled) and no look-ahead; prompt chunks run all experts on
+  the CPU pool (no GPU experts, no tensor-core MMQ path).
+* No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
+  (`GENI` refused), f32 KV only (`--kv f32`), no quantized KV.
 * Prompt chunk is fixed at 8 tokens (no tensor-core MMQ prompt path yet).
 * `setup.py` does not offer the family; the config is written by hand as above.
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).

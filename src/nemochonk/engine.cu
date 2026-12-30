@@ -769,6 +769,27 @@ struct Engine {
     };
     std::vector<SlotLayer> slots;
     int n_slots = 0;
+    // Slot admissions: the main thread only queues (li, e, s); a worker thread stages the expert's bytes in
+    // pinned memory and DMAs them to the slot on a second stream, so the copy overlaps the compute stream.
+    // (A pageable copy from the mapped GGUF drains the compute stream and blocks the host: ~0.3 ms per expert,
+    // ~5 ms/token over the first tokens while the slots fill.)  slot_of learns the slot at once; the expert is
+    // used from the next token on, after drain_admissions() (top of forward) orders the copy before the stream.
+    static constexpr int kAdmitStage = 4;
+    cudaStream_t copy_stream = nullptr;
+    uint8_t* p_stage = nullptr;
+    size_t p_stage_stride = 0;
+    std::thread admit_thread;
+    std::mutex admit_mu;
+    std::condition_variable admit_cv;
+    struct AdmitReq {
+        int li, e, s;
+    };
+    std::deque<AdmitReq> admit_q;
+    bool admit_stop = false, admit_busy = false;
+    std::vector<cudaEvent_t> admit_done;
+    std::atomic<double> stat_admit_ms{0};
+    std::atomic<uint64_t> stat_admits{0};
+    double stat_route_ms = 0;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
     float *d_q8h = nullptr, *d_q8rx = nullptr, *d_q8c = nullptr, *d_q8sh = nullptr, *d_q8ffd = nullptr;
     void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
@@ -888,6 +909,15 @@ struct Engine {
         g_pre.assign(NL, Graph{});
         g_gpu.assign(NL, Graph{});
         g_tail.assign(NL, Graph{});
+        CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        {
+            size_t maxs = 0;
+            for (const Layer& L : m->layers)
+                if (L.ffn == 2) maxs = std::max(maxs, align256(L.up_exps.stride) + align256(L.down_exps.stride));
+            p_stage_stride = align256(maxs);
+            if (p_stage_stride) p_stage = (uint8_t*)pin((size_t)kAdmitStage * p_stage_stride);
+        }
+        admit_thread = std::thread([this] { admit_worker(); });
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -940,9 +970,9 @@ struct Engine {
         }
     }
 
-    // The slot holding expert e of layer li, admitting it into a free slot (a copy from the mapped GGUF) when
-    // there is one; -1 = compute on the CPU.
-    int slot_for(int li, const Layer& L, int e) {
+    // The slot holding expert e of layer li, admitting it into a free slot when there is one; -1 = compute on
+    // the CPU (also for the token that admits it: its copy is still in flight, see admit_worker).
+    int slot_for(int li, int e) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return -1;
         int s = sl.slot_of[(size_t)e];
@@ -950,12 +980,82 @@ struct Engine {
         if (sl.next >= n_slots) return -1;
         s = sl.next++;
         sl.slot_of[(size_t)e] = (int16_t)s;
-        uint8_t* dst = sl.base + (size_t)s * sl.stride;
-        CK(cudaMemcpyAsync(dst + sl.up_off, L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride,
-                           cudaMemcpyHostToDevice, stream));
-        CK(cudaMemcpyAsync(dst + sl.dn_off, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride,
-                           cudaMemcpyHostToDevice, stream));
-        return s;
+        {
+            std::lock_guard<std::mutex> lk(admit_mu);
+            admit_q.push_back(AdmitReq{li, e, s});
+        }
+        admit_cv.notify_one();
+        return -1;
+    }
+
+    void admit_worker() {
+        cudaEvent_t stage_ev[kAdmitStage] = {};
+        int next = 0;
+        for (;;) {
+            AdmitReq r;
+            {
+                std::unique_lock<std::mutex> lk(admit_mu);
+                admit_cv.wait(lk, [&] { return !admit_q.empty() || admit_stop; });
+                if (admit_q.empty()) break;   // admit_stop
+                r = admit_q.front();
+                admit_q.pop_front();
+                admit_busy = true;
+            }
+            const Layer& L = m->layers[r.li];
+            SlotLayer& sl = slots[r.li];
+            const size_t ub = L.up_exps.stride, db = L.down_exps.stride;
+            const size_t ub_a = align256(ub);
+            const int b = next;
+            next = (next + 1) % kAdmitStage;
+            const auto c0 = Clock::now();
+            if (stage_ev[b]) {
+                CK(cudaEventSynchronize(stage_ev[b]));
+                CK(cudaEventDestroy(stage_ev[b]));
+                stage_ev[b] = nullptr;
+            }
+            uint8_t* st = p_stage + (size_t)b * p_stage_stride;
+            std::memcpy(st, L.up_exps.h + (size_t)r.e * ub, ub);
+            std::memcpy(st + ub_a, L.down_exps.h + (size_t)r.e * db, db);
+            uint8_t* dst = sl.base + (size_t)r.s * sl.stride;
+            CK(cudaMemcpyAsync(dst + sl.up_off, st, ub, cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaMemcpyAsync(dst + sl.dn_off, st + ub_a, db, cudaMemcpyHostToDevice, copy_stream));
+            cudaEvent_t ev = nullptr;
+            CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            CK(cudaEventRecord(ev, copy_stream));
+            stage_ev[b] = ev;
+            stat_admit_ms += ms_since(c0);
+            stat_admits += 1;
+            {
+                std::lock_guard<std::mutex> lk(admit_mu);
+                admit_done.push_back(ev);
+                admit_busy = false;
+            }
+            admit_cv.notify_all();
+        }
+        for (int b = 0; b < kAdmitStage; ++b)
+            if (stage_ev[b]) CK(cudaEventDestroy(stage_ev[b]));
+    }
+
+    // Every admission queued so far has been issued; order its copy before the compute stream.
+    void drain_admissions() {
+        std::vector<cudaEvent_t> evs;
+        {
+            std::unique_lock<std::mutex> lk(admit_mu);
+            admit_cv.wait(lk, [&] { return admit_q.empty() && !admit_busy; });
+            evs.swap(admit_done);
+        }
+        for (cudaEvent_t ev : evs) CK(cudaStreamWaitEvent(stream, ev));
+    }
+
+    ~Engine() {
+        if (admit_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(admit_mu);
+                admit_stop = true;
+            }
+            admit_cv.notify_all();
+            admit_thread.join();
+        }
     }
 
     // STRP v1 (the reference decoder's format: "STRP", {1, 40, 512, n, n}, n pairs (block, expert), counts[40*512]):
@@ -993,7 +1093,7 @@ struct Engine {
                               [&](int a, int b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
             for (int k = 0; k < take; ++k) {
                 if (c[order[k]] == 0) break;
-                slot_for(i, L, order[k]);
+                slot_for(i, order[k]);
             }
         }
         return true;
@@ -1249,6 +1349,7 @@ struct Engine {
 
     // routing on the host: sigmoid, + bias, top-10, weights / sum * scale (p_router -> h_route_ids, p_wts, counts)
     void route_host(const Layer& L, int li, int T) {
+        const auto r0 = Clock::now();
         for (int t = 0; t < T; ++t) {
             const float* rl = p_router + (size_t)t * NE;
             float prob[NE], score[NE];
@@ -1270,6 +1371,7 @@ struct Engine {
                 ++counts[(size_t)li * NE + ids[k]];
             }
         }
+        stat_route_ms += ms_since(r0);
     }
 
     void moe_layer(const Layer& L, int li, int T) {
@@ -1295,7 +1397,7 @@ struct Engine {
             int gpu_k[TOPK], gpu_s[TOPK], ngpu = 0, cpu_k[TOPK], ncpu = 0;
             for (int k = 0; k < TOPK; ++k) {
                 const int e = h_route_ids[(size_t)k];
-                const int s = slot_for(li, L, e);
+                const int s = slot_for(li, e);
                 if (s >= 0) {
                     gpu_k[ngpu] = k;
                     gpu_s[ngpu] = s;
@@ -1369,6 +1471,7 @@ struct Engine {
     }
 
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
+        drain_admissions();
         for (int t = 0; t < T; ++t) {
             const uint8_t* row = m->embd + (size_t)toks[t] * m->embd_row;
             float* dst = p_streams + (size_t)t * 3 * H;
@@ -1399,7 +1502,7 @@ struct Engine {
                 int cpu_k[TOPK], ncpu = 0;
                 for (int k = 0; k < TOPK; ++k) {
                     const int e = h_route_ids[(size_t)k];
-                    const int s = slot_for(li, L, e);
+                    const int s = slot_for(li, e);
                     p_dst[k] = k;
                     if (s >= 0) {
                         uint8_t* base = slots[li].base + (size_t)s * slots[li].stride;
@@ -1701,7 +1804,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         bool serve_mode = false, check = false, no_graph = false;
         std::vector<int32_t> ids;
-        int predict = 32, bench_tg = 0, bench_pp = 0;
+        int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto val = [&]() -> std::string {
@@ -1720,6 +1823,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--check") check = true;
             else if (a == "--bench-tg") bench_tg = std::stoi(val());
             else if (a == "--bench-pp") bench_pp = std::stoi(val());
+            else if (a == "--bench-warmup") bench_warmup = std::stoi(val());
             else if (a == "--expert-slots") expert_slots = std::stoi(val());
             else if (a == "--expert-profile") profile = val();
             else if (a == "--expert-profile-save") profile_save = val();
@@ -1795,13 +1899,20 @@ int strata::nemochonk::run(int argc, char** argv) {
         }
         if (bench_tg > 0) {
             E.reset();
-            int32_t one = 1;
-            E.process(&one, 1, nullptr);
+            // warm-up tokens fill the GPU expert slots (their admission copies are not part of the timing)
+            for (int i = 0; i < bench_warmup; ++i) {
+                int32_t tk = 1 + (int32_t)((i * 37) % 997);
+                E.process(&tk, 1, nullptr);
+            }
+            E.drain_admissions();
             CK(cudaStreamSynchronize(E.stream));
             E.stat_cpu_ms = 0;
             E.stat_sync_ms = 0;
             E.stat_hit = 0;
             E.stat_miss = 0;
+            E.stat_route_ms = 0;
+            E.stat_admit_ms = 0;
+            E.stat_admits = 0;
             const auto t0 = Clock::now();
             for (int i = 0; i < bench_tg; ++i) {
                 int32_t tk = 1 + (int32_t)((i * 37) % 997);  // varied ids: the routing is not one fixed token's
@@ -1815,11 +1926,14 @@ int strata::nemochonk::run(int argc, char** argv) {
                 if (g.ex) ++ngraphs;
             std::fprintf(stderr,
                          "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
-                         "ms, rest %.1f ms; expert slots %llu/%llu = %.0f%%; pre graphs %d)\n",
+                         "ms, rest %.1f ms; route %.1f ms, admit %.1f ms / %llu; expert slots %llu/%llu = %.0f%%; "
+                         "pre graphs %d; warmup %d)\n",
                          bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
                          E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg,
-                         (unsigned long long)E.stat_hit, (unsigned long long)tot,
-                         tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, ngraphs);
+                         E.stat_route_ms / bench_tg, E.stat_admit_ms.load() / bench_tg,
+                         (unsigned long long)E.stat_admits.load(), (unsigned long long)E.stat_hit,
+                         (unsigned long long)tot, tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, ngraphs,
+                         bench_warmup);
             finish();
             return 0;
         }
