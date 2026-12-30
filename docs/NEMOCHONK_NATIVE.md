@@ -309,3 +309,29 @@ similarity on the same 96-token prefix. GPU/CPU expert residency can differ betw
 passes; it is a regression signal, not proof of equivalence to llama.cpp.
 The benchmark prints actual dense and grouped expert MMQ product counts, so an unsupported
 matrix cannot silently be mistaken for a tensor-core speedup.
+
+### Isolating prompt precision
+
+The 32-row MMQ path is still opt-in. To isolate which products contribute to numerical
+drift, `--prefill-kernel mmq-dense` enables only dense MMQ and `--prefill-kernel mmq-expert`
+enables only resident expert MMQ. Both retain the other projection class on MMVQ.
+`--test-prefill-parity` now warms the expert cache once and freezes its resident set
+across all variants, including an identical 8-row repeat, 16/32-row MMVQ and the three
+MMQ choices. It prints hits/misses and product counts alongside final-logit similarity.
+The repeat is a determinism control, not a llama.cpp reference.
+
+`--test-mmq-products` independently compares actual model weight matrices and
+deterministic activations (32 rows), including two-expert grouped up/down products,
+without recurrence or routing. It builds no GPU expert cache. The reported relative
+RMSE and cosine distinguish raw matrix differences from differences amplified through
+the full model. Nonfinite outputs fail; finite outputs are diagnostic, not a pass/fail
+accuracy guarantee.
+
+```bash
+build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --test-mmq-products
+build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-prefill-parity
+for mode in mmq-dense mmq-expert; do
+  build-hotrod-nano/strata --native "$MODEL" --max-context 128000 --kv int8 \
+    --pool-workers 9 --prefill-kernel "$mode" --chunk 32 --bench-pp 4096 --bench-pp-varied
+done
+```

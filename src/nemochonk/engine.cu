@@ -38,6 +38,7 @@
 #include <memory>
 #include <map>
 #include <tuple>
+#include <set>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
@@ -1606,6 +1607,7 @@ struct Engine {
     float *d_dsa_partial = nullptr, *d_dsa_stats = nullptr;
     bool split_dsa = true;
     bool prefill_mmq = false;
+    bool mmq_dense = true, mmq_experts = true;
     std::unique_ptr<MMQ::Context> mmq_ctx;
     uint8_t *d_mmq_q = nullptr, *d_mmq_w = nullptr;
     int32_t *d_mmq_bounds = nullptr, *d_mmq_ident = nullptr, *d_mmq_src = nullptr, *d_mmq_dst = nullptr;
@@ -1649,6 +1651,7 @@ struct Engine {
     std::vector<SlotLayer> slots;
     int n_slots = 0;
     bool adaptive_cache = true;
+    bool freeze_slots = false;  // diagnostic: preserve the identical resident set across parity passes
     int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
     void* p_null = nullptr;           // pinned nullptr for clearing a residency-table entry on eviction
     cudaEvent_t ev_slot_free = nullptr;   // recorded at the top of forward: prior tokens' graphs are done
@@ -2063,6 +2066,7 @@ struct Engine {
             }
             return -1;   // in flight: the token runs it on the CPU
         }
+        if (freeze_slots) return -1;
         const uint8_t mc = sl.misses[(size_t)e] < 255 ? (uint8_t)(sl.misses[(size_t)e] + 1) : 255;
         sl.misses[(size_t)e] = mc;
         int ns = -1;
@@ -2363,7 +2367,7 @@ struct Engine {
     }
 
     bool mm_prompt(const Mat& w, const float* x, int ncols, float* y) {
-        if (ncols < 16 || w.n_in > FFD || !can_mmq(w.type, w.n_out, w.n_in)) return false;
+        if (!mmq_dense || ncols < 16 || w.n_in > FFD || !can_mmq(w.type, w.n_out, w.n_in)) return false;
         MMQ::quantize(x, nullptr, d_mmq_q, w.type, w.n_in, w.n_in, ncols, stream);
         k_mmq_dense_bounds<<<1, 1, 0, stream>>>(d_mmq_bounds, ncols);
         MMQ::Product p;
@@ -2772,7 +2776,7 @@ struct Engine {
     void moe_prompt_gpu(const Layer& L, int li, int T) {
         if (T < 1 || T > TMAX) throw std::runtime_error("nemochonk: invalid prompt microbatch");
         protect_routes(li, h_route_ids.data(), T * TOPK);
-        const bool use_mmq = T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
+        const bool use_mmq = mmq_experts && T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
                                          can_mmq(L.down_exps.type, LAT, FF, true);
         const int group_cap = use_mmq ? TMAX : TLEGACY;
         int exp_idx[NE], gpu_group[TOPK * TMAX];
@@ -3462,6 +3466,98 @@ std::vector<int> topk(const std::vector<float>& v, int n) {
     return idx;
 }
 
+// Isolate matrix products from recurrence, routing and changing GPU/CPU residency.
+// Compare the existing MMVQ math and MMQ on the exact same input and weight bytes.
+int test_mmq_products(Engine& E, const Model& model) {
+    constexpr int T = TMAX;
+    float* x = dalloc_t<float>((size_t)T * FFD);
+    float* legacy = dalloc_t<float>((size_t)T * FFD);
+    float* result = dalloc_t<float>((size_t)T * FFD);
+    std::vector<float> hx((size_t)T * FFD);
+    uint32_t rng = 123456789u;
+    for (float& f : hx) {
+        rng = rng * 1664525u + 1013904223u;
+        f = ((int)(rng >> 16) - 32768) / 32768.f;
+    }
+    CK(cudaMemcpy(x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    int cases = 0;
+    bool finite = true;
+    std::set<std::tuple<int,int,int,int>> seen;
+    auto compare = [&](const char* label, int type, int rows, int cols, const uint8_t* weights,
+                       size_t stride, int groups, bool guarded) {
+        if (rows > FFD || cols > FFD || !E.can_mmq(type, rows, cols, guarded)) return;
+        if (!seen.emplace(type, rows, cols, groups).second) return;
+        const int per = T / groups;
+        // Same deterministic 32 activation rows, partitioned between either one or two matrices.
+        for (int g = 0; g < groups; ++g) {
+            for (int j = 0; j < per; j += TLEGACY) {
+                const int n = std::min(TLEGACY, per - j), o = g * per + j;
+                K::quantize_q8_1_rows(x + (size_t)o * cols, n, cols, E.d_q8, E.stream);
+                K::iq_mmvq(type, weights + (size_t)g * stride, E.d_q8,
+                           legacy + (size_t)o * rows, cols, rows, n, E.stream);
+            }
+        }
+        int32_t bounds[3] = {0, per, T};
+        CK(cudaMemcpyAsync(E.d_mmq_bounds, bounds, (groups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, E.stream));
+        MMQ::quantize(x, nullptr, E.d_mmq_q, type, cols, cols, T, E.stream);
+        MMQ::Product p;
+        p.w = weights; p.type = type; p.w_rows = rows; p.w_cols = cols;
+        p.expert_bytes = stride; p.n = groups; p.xq = E.d_mmq_q;
+        p.bounds = E.d_mmq_bounds; p.ids = E.d_mmq_ident;
+        p.total_rows = T; p.max_rows = per; p.dst = result; p.ld_dst = rows;
+        E.mmq_ctx->run(p, E.stream);
+        const size_t n = (size_t)T * rows;
+        std::vector<float> a(n), b(n);
+        CK(cudaMemcpyAsync(a.data(), legacy, n * 4, cudaMemcpyDeviceToHost, E.stream));
+        CK(cudaMemcpyAsync(b.data(), result, n * 4, cudaMemcpyDeviceToHost, E.stream));
+        CK(cudaStreamSynchronize(E.stream));
+        double diff2 = 0., norm2 = 0., got2 = 0., dot = 0.;
+        float mx = 0.f;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) { finite = false; mx = INFINITY; break; }
+            const double d = (double)b[i] - a[i];
+            diff2 += d*d; norm2 += (double)a[i]*a[i]; got2 += (double)b[i]*b[i]; dot += (double)a[i]*b[i];
+            mx = std::max(mx, (float)std::abs(d));
+        }
+        ++cases;
+        std::fprintf(stderr, "mmq-product %s %s %dx%d groups=%d: max_abs=%g rel_rmse=%g cosine=%.8f\n",
+                     label, strata::ggml_type_name(type), rows, cols, groups, mx,
+                     std::sqrt(diff2 / std::max(1e-30, norm2)),
+                     dot / std::sqrt(std::max(1e-30, norm2 * got2)));
+    };
+    auto dense = [&](const char* label, const Mat& w) {
+        if (w.d) compare(label, w.type, w.n_out, w.n_in, w.d, mat_bytes(w), 1, false);
+    };
+    for (const Layer& l : model.layers) {
+        if (l.attn == 0) {
+            dense("gdp-q", l.wq); dense("gdp-k", l.wk); dense("gdp-v", l.wv);
+            dense("gdp-gate", l.wg); dense("gdp-out", l.wo);
+        } else {
+            dense("dsa-q", l.aq); dense("dsa-k", l.ak); dense("dsa-v", l.av);
+            dense("dsa-out", l.ao); dense("index-q", l.iq_b); dense("index-k", l.iq_k);
+        }
+        if (l.ffn == 1) { dense("dense-up", l.ffn_up); dense("dense-down", l.ffn_down); }
+        if (l.ffn == 2) {
+            dense("shared-up", l.up_shexp); dense("shared-down", l.down_shexp);
+            dense("latent-down", l.latent_down); dense("latent-up", l.latent_up);
+            dense("router", l.gate_inp);
+            auto expert = [&](const char* label, const ExpMat& m, int rows, int cols) {
+                if (!E.can_mmq(m.type, rows, cols, true) || seen.count(std::make_tuple(m.type, rows, cols, 2))) return;
+                // Two actual experts, one contiguous guarded matrix group.
+                CK(cudaMemcpyAsync(E.d_mmq_w, m.h, 2 * m.stride, cudaMemcpyHostToDevice, E.stream));
+                CK(cudaMemsetAsync(E.d_mmq_w + 2 * m.stride, 0, MMQ::kSlotGuard, E.stream));
+                compare(label, m.type, rows, cols, E.d_mmq_w, m.stride, 2, true);
+            };
+            expert("expert-up", l.up_exps, FF, LAT);
+            expert("expert-down", l.down_exps, LAT, FF);
+        }
+    }
+    CK(cudaFree(x)); CK(cudaFree(legacy)); CK(cudaFree(result));
+    std::fprintf(stderr, "mmq-products: %d distinct cases, finite=%s (diagnostic, not an accuracy threshold)\n",
+                 cases, finite ? "yes" : "no");
+    return cases && finite ? 0 : 2;
+}
+
 // ------------------------------------------------------------------------------------------------ serve
 
 struct Serve {
@@ -3655,6 +3751,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
         bool ram_experts = false, prefill_mmq = false, auto_chunk = false, test_prefill = false;
+        bool mmq_dense = true, mmq_experts = true, test_products = false;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
@@ -3674,9 +3771,12 @@ int strata::nemochonk::run(int argc, char** argv) {
                 chunk = v == "auto" ? TMAX : v.rfind("auto:", 0) == 0 ? std::stoi(v.substr(5)) : std::stoi(v);
             } else if (a == "--prefill-kernel") {
                 const std::string v = val();
-                if (v == "mmq") prefill_mmq = true;
-                else if (v == "mmvq") prefill_mmq = false;
-                else throw std::runtime_error("--prefill-kernel must be mmq or mmvq");
+                if (v == "mmq" || v == "mmq-dense" || v == "mmq-expert") {
+                    prefill_mmq = true;
+                    mmq_dense = v != "mmq-expert";
+                    mmq_experts = v != "mmq-dense";
+                } else if (v == "mmvq") prefill_mmq = false;
+                else throw std::runtime_error("--prefill-kernel must be mmvq, mmq, mmq-dense or mmq-expert");
             } else if (a == "--chunk") {
                 auto_chunk = false;
                 chunk = std::stoi(val());
@@ -3688,6 +3788,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
             else if (a == "--test-prefill-parity") test_prefill = true;
+            else if (a == "--test-mmq-products") test_products = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
             else if (a == "--test-dsa-attn") test_attention = true;
             else if (a == "--dsa-attn") {
@@ -3756,6 +3857,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             if (ctx < 96) throw std::runtime_error("--test-prefill-parity requires context >=96");
             prefill_mmq = true;
         }
+        if (test_products) prefill_mmq = true;
         if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TLEGACY || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
         if (chunk < 1 || threads < 1 || expert_slots < -1 || reserve_mib < 0 ||
@@ -3787,10 +3889,13 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.adaptive_cache = adaptive_cache;
         E.split_dsa = split_dsa;
         E.prefill_mmq = prefill_mmq;
+        E.mmq_dense = mmq_dense;
+        E.mmq_experts = mmq_experts;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
+        if (test_products) return test_mmq_products(E, model);
         E.init_slots(expert_slots, reserve_mib, expert_vram_gib);
         if (!profile.empty()) {
             std::string perr;
@@ -3808,7 +3913,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      profile.empty() ? " (first use)" : " (from profile)");
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
                      adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy",
-                     prefill_mmq ? "mmq" : "mmvq", chunk_rows);
+                     prefill_mmq ? (mmq_dense && mmq_experts ? "mmq" : mmq_dense ? "mmq-dense" : "mmq-expert") : "mmvq", chunk_rows);
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -3818,8 +3923,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             return 0;
         }
         if (test_prefill) {
-            // End-to-end final-logit comparison; caches can change CPU/GPU placement slightly.
-            // Report drift rather than claiming exact equivalence to a different quantization backend.
+            // Compare identical input and resident expert set. First warm the cache,
+            // then prohibit any admissions/evictions while the test takes place.
             std::vector<int32_t> prompt(96);
             for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (int32_t)((i * 37) % 997);
             E.prefill_mmq = false;
@@ -3827,19 +3932,27 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.reset();
             E.process(prompt.data(), prompt.size(), nullptr);
             E.finish_admissions();
-            auto compare_run = [&](int chunk, bool use_mmq) {
-                E.prefill_mmq = use_mmq;
+            E.freeze_slots = true;
+            std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
+            auto compare_run = [&](int chunk, bool dense, bool experts) {
+                E.prefill_mmq = dense || experts;
+                E.mmq_dense = dense;
+                E.mmq_experts = experts;
                 E.chunk_max = chunk;
                 E.reset();
                 E.stat_mmq_dense = E.stat_mmq_expert = 0;
+                E.stat_hit = E.stat_miss = 0;
                 E.process(prompt.data(), prompt.size(), nullptr);
                 E.copy_logits_host();
-                E.finish_admissions();
                 return E.h_logits;
             };
-            const auto ref = compare_run(TLEGACY, false);
-            for (bool mmq : {false, true}) {
-                const auto got = compare_run(TMAX, mmq);
+            const auto ref = compare_run(TLEGACY, false, false);
+            struct Variant { const char* name; int chunk; bool dense, experts; };
+            const Variant variants[] = {{"mmvq-repeat",8,false,false}, {"mmvq",16,false,false},
+                {"mmvq",32,false,false}, {"mmq-dense",32,true,false},
+                {"mmq-expert",32,false,true}, {"mmq",32,true,true}};
+            for (const auto& v : variants) {
+                const auto got = compare_run(v.chunk, v.dense, v.experts);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {
@@ -3854,11 +3967,12 @@ int strata::nemochonk::run(int argc, char** argv) {
                 int overlap = 0;
                 for (int id : a) if (std::find(b.begin(), b.end(), id) != b.end()) ++overlap;
                 std::fprintf(stderr, "prefill-parity %s:%d vs mmvq:%d: top1 %d/%d, top5 overlap %d/5, "
-                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu\n",
-                             mmq ? "mmq" : "mmvq", TMAX, TLEGACY, a[0], b[0], overlap, max_abs,
+                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu; hits=%llu misses=%llu\n",
+                             v.name, v.chunk, TLEGACY, a[0], b[0], overlap, max_abs,
                              std::sqrt(diff2 / std::max(1e-30, norm2)),
                              dot / std::sqrt(std::max(1e-30, norm2 * got2)),
-                             (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert);
+                             (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
+                             (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
             return 0;
         }
