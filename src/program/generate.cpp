@@ -3312,7 +3312,15 @@ static bool resolve_state_gate(Options& o) {
     return true;
 }
 
+#ifdef STRATA_HAVE_NEMOCHONK
+namespace strata::nemo { int run(int, char**); }
+#endif
+
 int main(int argc, char** argv) {
+#ifdef STRATA_HAVE_NEMOCHONK
+    if (argc > 1 && std::strcmp(argv[1], "nemo") == 0)
+        return strata::nemo::run(argc, argv);
+#endif
     g_start_argv.assign(argv, argv + argc);
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
