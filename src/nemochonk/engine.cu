@@ -1200,20 +1200,20 @@ struct Engine {
         if (g.tried) return false;
         g.tried = true;
         if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            cudaGetLastError();
+            std::fprintf(stderr, "nemochonk: graph capture begin failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         body();
         cudaGraph_t raw = nullptr;
         if (cudaStreamEndCapture(stream, &raw) != cudaSuccess) {
-            cudaGetLastError();
+            std::fprintf(stderr, "nemochonk: graph capture end failed: %s\n", cudaGetErrorString(cudaGetLastError()));
             return false;
         }
         cudaGraphExec_t ex = nullptr;
         const cudaError_t st = cudaGraphInstantiate(&ex, raw, 0);
         cudaGraphDestroy(raw);
         if (st != cudaSuccess) {
-            cudaGetLastError();
+            std::fprintf(stderr, "nemochonk: graph instantiate failed: %s\n", cudaGetErrorString(st));
             return false;
         }
         g.ex = ex;
@@ -1810,13 +1810,16 @@ int strata::nemochonk::run(int argc, char** argv) {
             CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
             const uint64_t tot = E.stat_hit + E.stat_miss;
+            int ngraphs = 0;
+            for (const auto& g : E.g_pre)
+                if (g.ex) ++ngraphs;
             std::fprintf(stderr,
                          "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
-                         "ms, rest %.1f ms; expert slots %llu/%llu = %.0f%%)\n",
+                         "ms, rest %.1f ms; expert slots %llu/%llu = %.0f%%; pre graphs %d)\n",
                          bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
                          E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg,
                          (unsigned long long)E.stat_hit, (unsigned long long)tot,
-                         tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
+                         tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, ngraphs);
             finish();
             return 0;
         }
