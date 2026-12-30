@@ -770,6 +770,7 @@ struct Engine {
     std::vector<SlotLayer> slots;
     int n_slots = 0;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
+    float *d_q8h = nullptr, *d_q8rx = nullptr, *d_q8c = nullptr, *d_q8sh = nullptr, *d_q8ffd = nullptr;
     void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
     int32_t* d_dst_row = nullptr;
     // pinned host staging for the per-layer small transfers (pageable cudaMemcpyAsync syncs the stream)
@@ -845,6 +846,11 @@ struct Engine {
         d_ff = dalloc_t<float>((size_t)TOPK * FF);
         d_q8lat = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
         d_q8ff = dalloc_t<float>((size_t)TOPK * (FF / 32) * 36 / 4 + 8);
+        d_q8h = dalloc_t<float>((H / 32) * 36 / 4 + 8);
+        d_q8rx = dalloc_t<float>((H / 32) * 36 / 4 + 8);
+        d_q8c = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
+        d_q8sh = dalloc_t<float>((FF / 32) * 36 / 4 + 8);
+        d_q8ffd = dalloc_t<float>((FFD / 32) * 36 / 4 + 8);
         d_up_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dn_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dst_row = dalloc_t<int32_t>((size_t)TOPK);
@@ -1023,6 +1029,17 @@ struct Engine {
         }
     }
 
+    // Quantize `ncols` rows of `n_in` floats into q8_1 blocks, then matvecs sharing that input read the copy
+    // (one quantize launch per input vector instead of one per matrix).
+    void quant(const float* x, int n_in, int ncols, void* dst) { K::quantize_q8_1_rows(x, ncols, n_in, dst, stream); }
+    void mm_q(const Mat& w, const float* x, const void* xq8, int ncols, float* y) {
+        if (w.type == 0 || w.type == 30) {
+            mm(w, x, ncols, y);
+            return;
+        }
+        K::iq_mmvq(w.type, w.d, xq8, y, w.n_in, w.n_out, ncols, stream);
+    }
+
     void hc_read(const float* r, const float* w, float* out, int T) {
         k_hc_read<<<T, 256, 0, stream>>>(d_streams, r, w, out, H, m->eps_rms);
     }
@@ -1032,10 +1049,11 @@ struct Engine {
     }
 
     void gdp_layer(const Layer& L, int li, int T) {
-        mm(L.wq, d_x, T, d_q);
-        mm(L.wk, d_x, T, d_k);
-        mm(L.wv, d_x, T, d_v);
-        mm(L.wg, d_x, T, d_gate);
+        quant(d_x, H, T, d_q8h);
+        mm_q(L.wq, d_x, d_q8h, T, d_q);
+        mm_q(L.wk, d_x, d_q8h, T, d_k);
+        mm_q(L.wv, d_x, d_q8h, T, d_v);
+        mm_q(L.wg, d_x, d_q8h, T, d_gate);
         mm(L.walpha, d_x, T, d_alpha);
         mm(L.wbeta, d_x, T, d_beta);
         k_gdp_gb<<<(T * 72 + 255) / 256, 256, 0, stream>>>(d_alpha, d_beta, L.ssm_dt, L.ssm_a, d_g, T, m->decay_min,
@@ -1047,10 +1065,11 @@ struct Engine {
     }
 
     void dsa_layer(const Layer& L, int li, int T, int pos0) {
-        mm(L.aq, d_x, T, d_dsaq);
-        mm(L.ak, d_x, T, d_dsak);
-        mm(L.av, d_x, T, d_dsav);
-        mm(L.iq_k, d_x, T, d_idx);
+        quant(d_x, H, T, d_q8h);
+        mm_q(L.aq, d_x, d_q8h, T, d_dsaq);
+        mm_q(L.ak, d_x, d_q8h, T, d_dsak);
+        mm_q(L.av, d_x, d_q8h, T, d_dsav);
+        mm_q(L.iq_k, d_x, d_q8h, T, d_idx);
         for (int t = 0; t < T; ++t)
             k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
                                         m->eps_ln);
@@ -1085,7 +1104,8 @@ struct Engine {
         }
         CK(cudaMemcpyAsync(d_counts, h_counts.data(), (size_t)T * 4, cudaMemcpyHostToDevice, stream));
         k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
-        mm(L.ao, d_dsaout, T, d_u);
+        quant(d_dsaout, 4096, T, d_q8sh);
+        mm_q(L.ao, d_dsaout, d_q8sh, T, d_u);
     }
 
     // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> h_parts (raw, unweighted).
@@ -1111,16 +1131,19 @@ struct Engine {
         // d_x = read(hc_ffn_read, ffn_norm) feeds the shared expert; d_rx = read(hc_moe_read, ffn_pre_exp_norm)
         // feeds the router and latent_down (llama.cpp build_moe(cur, routed, il))
         mm(L.gate_inp, d_rx, T, d_router);
-        mm(L.latent_down, d_rx, T, d_latent);
+        quant(d_rx, H, T, d_q8rx);
+        mm_q(L.latent_down, d_rx, d_q8rx, T, d_latent);
         CK(cudaMemcpyAsync(p_router, d_router, (size_t)T * NE * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaMemcpyAsync(p_latent, d_latent, (size_t)T * LAT * 4, cudaMemcpyDeviceToHost, stream));
         const auto s0 = Clock::now();
         CK(cudaStreamSynchronize(stream));
         stat_sync_ms += ms_since(s0);
         // the shared expert on the GPU while the routed experts run
-        mm(L.up_shexp, d_x, T, d_y);
+        quant(d_x, H, T, d_q8h);
+        mm_q(L.up_shexp, d_x, d_q8h, T, d_y);
         k_relu2<<<(unsigned)(((int64_t)T * FF + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FF);
-        mm(L.down_shexp, d_y, T, d_u);
+        quant(d_y, FF, T, d_q8sh);
+        mm_q(L.down_shexp, d_y, d_q8sh, T, d_u);
         // routing on the host: sigmoid, + bias, top-10, weights / sum * scale
         for (int t = 0; t < T; ++t) {
             const float* rl = p_router + (size_t)t * NE;
@@ -1188,7 +1211,8 @@ struct Engine {
             }
             k_moe_combine<<<(unsigned)((LAT + 255) / 256), 256, 0, stream>>>(d_parts, d_wts, d_combine, TOPK, LAT);
             K::rms_norm_weighted(d_combine, L.routed_norm, 1, LAT, m->eps_rms, stream);
-            mm(L.latent_up, d_combine, 1, d_u2);
+            quant(d_combine, LAT, 1, d_q8c);
+            mm_q(L.latent_up, d_combine, d_q8c, 1, d_u2);
             k_add<<<(unsigned)((H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, H);
             return;
         }
@@ -1207,14 +1231,17 @@ struct Engine {
             }
         CK(cudaMemcpyAsync(d_combine, p_combine, (size_t)T * LAT * 4, cudaMemcpyHostToDevice, stream));
         K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
-        mm(L.latent_up, d_combine, T, d_u2);
+        quant(d_combine, LAT, T, d_q8c);
+        mm_q(L.latent_up, d_combine, d_q8c, T, d_u2);
         k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
     }
 
     void dense_ffn(const Layer& L, int T) {
-        mm(L.ffn_up, d_x, T, d_y);
+        quant(d_x, H, T, d_q8h);
+        mm_q(L.ffn_up, d_x, d_q8h, T, d_y);
         k_relu2<<<(unsigned)(((int64_t)T * FFD + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FFD);
-        mm(L.ffn_down, d_y, T, d_u);
+        quant(d_y, FFD, T, d_q8ffd);
+        mm_q(L.ffn_down, d_y, d_q8ffd, T, d_u);
     }
 
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
@@ -1251,7 +1278,8 @@ struct Engine {
         if (want_head) {
             k_hc_read<<<1, 256, 0, stream>>>(d_streams + (size_t)(T - 1) * 3 * H, m->hc_head_read, m->out_norm, d_x, H,
                                              m->eps_rms);
-            mm(m->head, d_x, 1, d_logits);
+            quant(d_x, H, 1, d_q8h);
+            mm_q(m->head, d_x, d_q8h, 1, d_logits);
         }
     }
 
