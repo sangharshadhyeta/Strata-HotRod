@@ -197,15 +197,7 @@ __global__ void k_f32mm(const float* w, const float* x, float* y, int n_in, int 
         for (int c = 0; c < ncols; ++c) y[(size_t)c * n_out + r] = sh[c][0];
 }
 
-// relu(16 * tanh(x / 16))^2, in place.
-__global__ void k_relu2(float* x, int64_t n) {
-    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float v = x[i] > 0.f ? x[i] : 0.f;
-        const float c = 16.f * tanhf(v * 0.0625f);
-        x[i] = c * c;
-    }
-}
+// relu(16 * tanh(x / 16))^2 then the q8_1 quantization of the same values: K::relu2_q8_1_rows (iq_kernels.cu).
 
 __global__ void k_add(float* a, const float* b, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -567,22 +559,6 @@ size_t mat_bytes(const Mat& w) {
     return K::iq_row_bytes(w.type, w.n_in) * (size_t)w.n_out;
 }
 
-// The bytes a decode token reads from the dense weights of one layer (for the --bench-gpu bandwidth line).
-size_t layer_dense_bytes(const Layer& L) {
-    size_t b = 0;
-    if (L.attn == 0)
-        b += mat_bytes(L.wq) + mat_bytes(L.wk) + mat_bytes(L.wv) + mat_bytes(L.wg) + mat_bytes(L.wo) +
-             mat_bytes(L.walpha) + mat_bytes(L.wbeta);
-    else
-        b += mat_bytes(L.aq) + mat_bytes(L.ak) + mat_bytes(L.av) + mat_bytes(L.ao) + mat_bytes(L.iq_k) +
-             mat_bytes(L.iq_b) + mat_bytes(L.iproj);
-    if (L.ffn == 1) b += mat_bytes(L.ffn_up) + mat_bytes(L.ffn_down);
-    if (L.ffn == 2)
-        b += mat_bytes(L.gate_inp) + mat_bytes(L.latent_down) + mat_bytes(L.latent_up) + mat_bytes(L.up_shexp) +
-             mat_bytes(L.down_shexp);
-    return b;
-}
-
 float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     std::vector<float> h((size_t)t.elements());
     if (t.type == 0) {
@@ -881,6 +857,7 @@ struct Engine {
     std::atomic<double> stat_admit_ms{0};
     std::atomic<uint64_t> stat_admits{0};
     double stat_route_ms = 0;
+    double stat_drain_ms = 0;
     // Device-side decode routing: per MoE layer the residency table (expert -> slot up/dn pointers, null = CPU)
     // and the router bias; k_route_topk fills the grouped-expert pointer arrays and publishes the ids to pinned
     // memory with a flag, so the host runs the CPU misses without a stream sync between pre and gpu.
@@ -976,13 +953,14 @@ struct Engine {
         d_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
         d_wts = dalloc_t<float>((size_t)TMAX * TOPK);
         d_ff = dalloc_t<float>((size_t)TOPK * FF);
+        // prompt chunks (T up to TMAX) quantize T rows into each of these: size every one for TMAX rows
         d_q8lat = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
         d_q8ff = dalloc_t<float>((size_t)TOPK * (FF / 32) * 36 / 4 + 8);
-        d_q8h = dalloc_t<float>((H / 32) * 36 / 4 + 8);
-        d_q8rx = dalloc_t<float>((H / 32) * 36 / 4 + 8);
-        d_q8c = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
-        d_q8sh = dalloc_t<float>((FF / 32) * 36 / 4 + 8);
-        d_q8ffd = dalloc_t<float>((FFD / 32) * 36 / 4 + 8);
+        d_q8h = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
+        d_q8rx = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
+        d_q8c = dalloc_t<float>((size_t)TMAX * (LAT / 32) * 36 / 4 + 8);
+        d_q8sh = dalloc_t<float>((size_t)TMAX * (FF / 32) * 36 / 4 + 8);
+        d_q8ffd = dalloc_t<float>((size_t)TMAX * (FFD / 32) * 36 / 4 + 8);
         d_up_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dn_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dst_row = dalloc_t<int32_t>((size_t)TOPK);
@@ -1408,13 +1386,11 @@ struct Engine {
     void moe_gpu(const Layer& L) {
         quant(d_x, H, 1, d_q8h);
         mm_q(L.up_shexp, d_x, d_q8h, 1, d_y);
-        k_relu2<<<(unsigned)((FF + 255) / 256), 256, 0, stream>>>(d_y, FF);
-        quant(d_y, FF, 1, d_q8sh);
+        K::relu2_q8_1_rows(d_y, 1, FF, d_q8sh, stream);
         mm_q(L.down_shexp, d_y, d_q8sh, 1, d_u);
         quant(d_latent, LAT, 1, d_q8lat);
         K::iq_grouped(L.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, TOPK, 0, stream);
-        k_relu2<<<(unsigned)((TOPK * FF + 255) / 256), 256, 0, stream>>>(d_ff, (int64_t)TOPK * FF);
-        K::quantize_q8_1_rows(d_ff, TOPK, FF, d_q8ff, stream);
+        K::relu2_q8_1_rows(d_ff, TOPK, FF, d_q8ff, stream);
         K::iq_grouped(L.down_exps.type, d_dn_ptrs, d_q8ff, d_parts, d_dst_row, FF, LAT, TOPK, FF / 32, stream);
     }
 
@@ -1555,8 +1531,7 @@ struct Engine {
         // the shared expert on the GPU while the routed experts run
         quant(d_x, H, T, d_q8h);
         mm_q(L.up_shexp, d_x, d_q8h, T, d_y);
-        k_relu2<<<(unsigned)(((int64_t)T * FF + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FF);
-        quant(d_y, FF, T, d_q8sh);
+        K::relu2_q8_1_rows(d_y, T, FF, d_q8sh, stream);
         mm_q(L.down_shexp, d_y, d_q8sh, T, d_u);
         route_host(L, li, T);
         if (T == 1 && n_slots > 0) {
@@ -1592,8 +1567,7 @@ struct Engine {
                 // each: 4 launches a layer instead of 4 x 10)
                 K::quantize_q8_1_rows(d_latent, 1, LAT, d_q8lat, stream);
                 K::iq_grouped(L.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, ngpu, 0, stream);
-                k_relu2<<<(unsigned)(((int64_t)ngpu * FF + 255) / 256), 256, 0, stream>>>(d_ff, (int64_t)ngpu * FF);
-                K::quantize_q8_1_rows(d_ff, ngpu, FF, d_q8ff, stream);
+                K::relu2_q8_1_rows(d_ff, ngpu, FF, d_q8ff, stream);
                 K::iq_grouped(L.down_exps.type, d_dn_ptrs, d_q8ff, d_parts, d_dst_row, FF, LAT, ngpu, FF / 32, stream);
             }
             if (ncpu > 0) {
@@ -1632,13 +1606,16 @@ struct Engine {
     void dense_ffn(const Layer& L, int T) {
         quant(d_x, H, T, d_q8h);
         mm_q(L.ffn_up, d_x, d_q8h, T, d_y);
-        k_relu2<<<(unsigned)(((int64_t)T * FFD + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FFD);
-        quant(d_y, FFD, T, d_q8ffd);
+        K::relu2_q8_1_rows(d_y, T, FFD, d_q8ffd, stream);
         mm_q(L.ffn_down, d_y, d_q8ffd, T, d_u);
     }
 
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
-        drain_admissions();
+        {
+            const auto d0 = Clock::now();
+            drain_admissions();
+            stat_drain_ms += ms_since(d0);
+        }
         for (int t = 0; t < T; ++t) {
             const uint8_t* row = m->embd + (size_t)toks[t] * m->embd_row;
             float* dst = p_streams + (size_t)t * 3 * H;
@@ -1812,31 +1789,92 @@ struct Engine {
             mm_test("latent_up", LM.latent_up, d_combine, d_u2);
             mm_test("gate_inp", LM.gate_inp, d_rx, d_router);
         }
-        // every layer's residency table points at its slot 0, so the replay runs ten GPU experts per MoE layer
+        // every layer's residency table maps expert e to slot e % n_slots, so the replay runs ten distinct
+        // experts per MoE layer (no L2 reuse of one slot)
         std::vector<uint8_t*> tab((size_t)NE);
         for (int li = 0; li < NL; ++li) {
             if (m->layers[li].ffn != 2) continue;
             uint8_t* base = slots[li].base;
-            for (int e = 0; e < NE; ++e) tab[(size_t)e] = base ? base + slots[li].up_off : nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const size_t s = base ? (size_t)(e % std::max(1, n_slots)) : 0;
+                tab[(size_t)e] = base ? base + s * slots[li].stride + slots[li].up_off : nullptr;
+            }
             CK(cudaMemcpy(d_up_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
-            for (int e = 0; e < NE; ++e) tab[(size_t)e] = base ? base + slots[li].dn_off : nullptr;
+            for (int e = 0; e < NE; ++e) {
+                const size_t s = base ? (size_t)(e % std::max(1, n_slots)) : 0;
+                tab[(size_t)e] = base ? base + s * slots[li].stride + slots[li].dn_off : nullptr;
+            }
             CK(cudaMemcpy(d_dn_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
         }
         CK(cudaStreamSynchronize(stream));
         if (moe_li >= 0) {
             const Layer& LM = m->layers[moe_li];
-            layer_main(moe_li);   // its route kernel points d_up_ptrs at this layer's slot 0
+            layer_main(moe_li);   // its route kernel points d_up_ptrs at this layer's slots
             CK(cudaStreamSynchronize(stream));
             const double b = (double)TOPK * (LM.up_exps.stride + LM.down_exps.stride) + mat_bytes(LM.up_shexp) +
                              mat_bytes(LM.down_shexp);
             timeit("moe_gpu", b, [&] { moe_gpu(LM); });
         }
+        // per-graph breakdown: each decode graph replayed on its own, summed per layer type
+        auto attn_bytes = [&](const Layer& L) -> double {
+            if (L.attn == 0)
+                return (double)(mat_bytes(L.wq) + mat_bytes(L.wk) + mat_bytes(L.wv) + mat_bytes(L.wg) + mat_bytes(L.wo) +
+                                mat_bytes(L.walpha) + mat_bytes(L.wbeta));
+            return (double)(mat_bytes(L.aq) + mat_bytes(L.ak) + mat_bytes(L.av) + mat_bytes(L.ao) + mat_bytes(L.iq_k) +
+                            mat_bytes(L.iq_b) + mat_bytes(L.iproj));
+        };
+        auto moe_pre_bytes = [&](const Layer& L) -> double {
+            return (double)(mat_bytes(L.gate_inp) + mat_bytes(L.latent_down) + mat_bytes(L.up_shexp) +
+                            mat_bytes(L.down_shexp)) +
+                   (double)TOPK * (L.up_exps.stride + L.down_exps.stride);
+        };
+        struct Cat {
+            const char* name;
+            double ms = 0, bytes = 0;
+            int n = 0;
+        };
+        Cat cats[5] = {{"gdp+ffn pre"}, {"gdp moe pre"}, {"gdp none pre"}, {"dsa moe pre"}, {"moe tail"}};
+        auto graph_ms = [&](Graph& g, const std::function<void()>& body) -> double {
+            if (g.ex) {
+                CK(cudaGraphLaunch(g.ex, stream));
+                CK(cudaStreamSynchronize(stream));
+                CK(cudaEventRecord(e0, stream));
+                for (int i = 0; i < iters; ++i) CK(cudaGraphLaunch(g.ex, stream));
+            } else {
+                body();
+                CK(cudaStreamSynchronize(stream));
+                CK(cudaEventRecord(e0, stream));
+                for (int i = 0; i < iters; ++i) body();
+            }
+            CK(cudaEventRecord(e1, stream));
+            CK(cudaEventSynchronize(e1));
+            float t = 0.f;
+            CK(cudaEventElapsedTime(&t, e0, e1));
+            return t / (double)iters;
+        };
         double bytes = 0;
         for (int li = 0; li < NL; ++li) {
             const Layer& L = m->layers[li];
-            bytes += (double)layer_dense_bytes(L);
-            if (L.ffn == 2) bytes += (double)TOPK * (L.up_exps.stride + L.down_exps.stride);
+            const double ms = graph_ms(g_pre[li], [&] { layer_main(li); });
+            const int ci = L.ffn == 1 ? 0 : L.ffn == 0 ? 2 : L.attn == 0 ? 1 : 3;
+            cats[ci].ms += ms;
+            cats[ci].n += 1;
+            double b = attn_bytes(L);
+            if (L.ffn == 1) b += (double)(mat_bytes(L.ffn_up) + mat_bytes(L.ffn_down));
+            if (L.ffn == 2) b += moe_pre_bytes(L);
+            cats[ci].bytes += b;
+            bytes += b;
+            if (L.ffn != 2) continue;
+            const double tm = graph_ms(g_tail[li], [&] { moe_tail(L); });
+            cats[4].ms += tm;
+            cats[4].n += 1;
+            cats[4].bytes += (double)mat_bytes(L.latent_up);
+            bytes += (double)mat_bytes(L.latent_up);
         }
+        for (const Cat& c : cats)
+            if (c.n)
+                std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms (%2d graphs, %5.3f ms each)  %7.1f GB/s\n", c.name,
+                             c.ms, c.n, c.ms / c.n, c.bytes / (c.ms * 1e6));
         timeit("all-layers", bytes, [&] {
             for (int li = 0; li < NL; ++li) {
                 if (g_pre[li].ex)
@@ -2173,6 +2211,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.stat_route_ms = 0;
             E.stat_admit_ms = 0;
             E.stat_admits = 0;
+            E.stat_drain_ms = 0;
             const auto t0 = Clock::now();
             for (int i = 0; i < bench_tg; ++i) {
                 int32_t tk = 1 + (int32_t)((i * 37) % 997);  // varied ids: the routing is not one fixed token's
@@ -2186,12 +2225,13 @@ int strata::nemochonk::run(int argc, char** argv) {
                 if (g.ex) ++ngraphs;
             std::fprintf(stderr,
                          "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
-                         "ms, rest %.1f ms; route %.1f ms, admit %.1f ms / %llu; expert slots %llu/%llu = %.0f%%; "
-                         "pre graphs %d; warmup %d)\n",
+                         "ms, rest %.1f ms; route %.1f ms, admit %.1f ms / %llu, drain %.1f ms; expert slots "
+                         "%llu/%llu = %.0f%%; pre graphs %d; warmup %d)\n",
                          bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
                          E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg,
                          E.stat_route_ms / bench_tg, E.stat_admit_ms.load() / bench_tg,
-                         (unsigned long long)E.stat_admits.load(), (unsigned long long)E.stat_hit,
+                         (unsigned long long)E.stat_admits.load(), E.stat_drain_ms / bench_tg,
+                         (unsigned long long)E.stat_hit,
                          (unsigned long long)tot, tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0, ngraphs,
                          bench_warmup);
             finish();
