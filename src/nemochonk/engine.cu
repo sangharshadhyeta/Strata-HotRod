@@ -221,6 +221,70 @@ __global__ void k_moe_combine(const float* parts, const float* wts, float* out, 
     out[j] = s;
 }
 
+// Decode routing on the device (T == 1): prob = sigmoid(router), score = prob + bias, top-10 by score (ties:
+// lower id), weights = prob / max(sum, 2**-14) * scale.  The grouped-expert pointer arrays come from the
+// layer's residency tables (a null pointer = the expert runs on the CPU).  The ids go to pinned host memory,
+// then the flag: the host runs the CPU misses and queues the tail without a stream sync, while the GPU is busy
+// with the shared expert and the grouped experts.  One block; the same top-10 rule as route_host.
+__global__ void k_route_topk(const float* __restrict__ router, const float* __restrict__ bias, int ne,
+                             uint8_t* const* __restrict__ up_tab, uint8_t* const* __restrict__ dn_tab, float scale,
+                             float min_sum, float* __restrict__ wts, void** __restrict__ up_ptrs,
+                             void** __restrict__ dn_ptrs, int32_t* __restrict__ h_ids, int32_t* __restrict__ h_flag) {
+    __shared__ float s_prob[NE];
+    __shared__ float s_score[NE];
+    __shared__ float s_best[32];
+    __shared__ int s_id[32];
+    __shared__ int s_sel[TOPK];
+    const int tid = threadIdx.x, nt = blockDim.x;
+    for (int e = tid; e < ne; e += nt) {
+        const float p = 1.f / (1.f + expf(-router[e]));
+        s_prob[e] = p;
+        s_score[e] = p + bias[e];
+    }
+    __syncthreads();
+    for (int k = 0; k < TOPK; ++k) {
+        float best = -3.402823466e+38f;
+        int bi = ne;
+        for (int e = tid; e < ne; e += nt) {
+            const float s = s_score[e];
+            if (s > best || (s == best && e < bi)) { best = s; bi = e; }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float o = __shfl_down_sync(0xffffffffu, best, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (o > best || (o == best && oi < bi)) { best = o; bi = oi; }
+        }
+        if ((tid & 31) == 0) { s_best[tid >> 5] = best; s_id[tid >> 5] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float b = -3.402823466e+38f;
+            int idx = ne;
+            for (int w = 0; w < (nt >> 5); ++w) {
+                const float s = s_best[w];
+                const int id = s_id[w];
+                if (s > b || (s == b && id < idx)) { b = s; idx = id; }
+            }
+            s_sel[k] = idx;
+            s_score[idx] = -3.402823466e+38f;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.f;
+        for (int k = 0; k < TOPK; ++k) sum += s_prob[s_sel[k]];
+        sum = sum > min_sum ? sum : min_sum;
+        for (int k = 0; k < TOPK; ++k) {
+            const int e = s_sel[k];
+            wts[k] = s_prob[e] / sum * scale;
+            up_ptrs[k] = up_tab[e];
+            dn_ptrs[k] = dn_tab[e];
+            h_ids[k] = e;
+        }
+        __threadfence_system();
+        *(volatile int32_t*)h_flag = 1;
+    }
+}
+
 // beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt) (clamped to [decay_min, 0] when the model sets one).
 __global__ void k_gdp_gb(float* alpha, float* beta, const float* dt, const float* ssm_a, float* g, int T, float dmin,
                          int has_dmin) {
@@ -496,6 +560,28 @@ struct Model {
     bool has_dmin = false;
     size_t dense_bytes = 0;
 };
+
+size_t mat_bytes(const Mat& w) {
+    if (w.type == 0) return (size_t)w.n_in * w.n_out * 4;
+    if (w.type == 30) return (size_t)w.n_in * w.n_out * 2;
+    return K::iq_row_bytes(w.type, w.n_in) * (size_t)w.n_out;
+}
+
+// The bytes a decode token reads from the dense weights of one layer (for the --bench-gpu bandwidth line).
+size_t layer_dense_bytes(const Layer& L) {
+    size_t b = 0;
+    if (L.attn == 0)
+        b += mat_bytes(L.wq) + mat_bytes(L.wk) + mat_bytes(L.wv) + mat_bytes(L.wg) + mat_bytes(L.wo) +
+             mat_bytes(L.walpha) + mat_bytes(L.wbeta);
+    else
+        b += mat_bytes(L.aq) + mat_bytes(L.ak) + mat_bytes(L.av) + mat_bytes(L.ao) + mat_bytes(L.iq_k) +
+             mat_bytes(L.iq_b) + mat_bytes(L.iproj);
+    if (L.ffn == 1) b += mat_bytes(L.ffn_up) + mat_bytes(L.ffn_down);
+    if (L.ffn == 2)
+        b += mat_bytes(L.gate_inp) + mat_bytes(L.latent_down) + mat_bytes(L.latent_up) + mat_bytes(L.up_shexp) +
+             mat_bytes(L.down_shexp);
+    return b;
+}
 
 float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
     std::vector<float> h((size_t)t.elements());
@@ -784,12 +870,27 @@ struct Engine {
     struct AdmitReq {
         int li, e, s;
     };
+    struct AdmitDone {
+        int li, e, s;
+        cudaEvent_t ev;
+    };
+    static constexpr int kTabRing = 2048;   // pinned (up, dn) pairs for the residency-table installs
     std::deque<AdmitReq> admit_q;
     bool admit_stop = false, admit_busy = false;
-    std::vector<cudaEvent_t> admit_done;
+    std::vector<AdmitDone> admit_done;
     std::atomic<double> stat_admit_ms{0};
     std::atomic<uint64_t> stat_admits{0};
     double stat_route_ms = 0;
+    // Device-side decode routing: per MoE layer the residency table (expert -> slot up/dn pointers, null = CPU)
+    // and the router bias; k_route_topk fills the grouped-expert pointer arrays and publishes the ids to pinned
+    // memory with a flag, so the host runs the CPU misses without a stream sync between pre and gpu.
+    std::vector<uint8_t**> d_up_tab;
+    std::vector<uint8_t**> d_dn_tab;
+    std::vector<float*> d_bias;
+    int32_t* p_route_ids = nullptr;
+    int32_t* p_flag = nullptr;
+    void** p_tab = nullptr;
+    int p_tab_next = 0;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
     float *d_q8h = nullptr, *d_q8rx = nullptr, *d_q8c = nullptr, *d_q8sh = nullptr, *d_q8ffd = nullptr;
     void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
@@ -799,13 +900,14 @@ struct Engine {
     void **p_up = nullptr, **p_dn = nullptr;
     int32_t* p_dst = nullptr;
     int32_t *d_pos0 = nullptr, *p_pos0 = nullptr, *p_counts = nullptr, *d_ids_ident = nullptr;
-    // per-layer decode graphs: layer_pre (through the shared expert / full layer), moe_gpu (grouped experts),
-    // moe_tail (combine .. hc_write).  Captured on the first decode token; --no-graph turns them off.
+    // per-layer decode graphs: layer_main (the layer up to the routed experts: attention, router, device
+    // routing, shared + grouped experts) and moe_tail (combine .. hc_write).  Captured on the first decode
+    // token; --no-graph turns them off.
     struct Graph {
         cudaGraphExec_t ex = nullptr;
         bool tried = false;
     };
-    std::vector<Graph> g_pre, g_gpu, g_tail;
+    std::vector<Graph> g_pre, g_tail;
     bool use_graph = true;
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
     std::vector<int32_t> h_cpu_ids;
@@ -907,7 +1009,6 @@ struct Engine {
             CK(cudaMemcpy(d_ids_ident, id.data(), (size_t)IDX_TOPK * 4, cudaMemcpyHostToDevice));
         }
         g_pre.assign(NL, Graph{});
-        g_gpu.assign(NL, Graph{});
         g_tail.assign(NL, Graph{});
         CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         {
@@ -918,6 +1019,27 @@ struct Engine {
             if (p_stage_stride) p_stage = (uint8_t*)pin((size_t)kAdmitStage * p_stage_stride);
         }
         admit_thread = std::thread([this] { admit_worker(); });
+        // device-side decode routing: residency tables (all null at first), router biases, pinned flag/ids
+        d_up_tab.resize(NL, nullptr);
+        d_dn_tab.resize(NL, nullptr);
+        d_bias.resize(NL, nullptr);
+        for (int i = 0; i < NL; ++i) {
+            d_up_tab[i] = dalloc_t<uint8_t*>((size_t)NE);
+            d_dn_tab[i] = dalloc_t<uint8_t*>((size_t)NE);
+            d_bias[i] = dalloc_t<float>((size_t)NE);
+            if (!m->layers[i].bias_host.empty())
+                CK(cudaMemcpy(d_bias[i], m->layers[i].bias_host.data(), (size_t)NE * 4, cudaMemcpyHostToDevice));
+        }
+        {
+            std::vector<int32_t> dst((size_t)TOPK);
+            std::iota(dst.begin(), dst.end(), 0);
+            CK(cudaMemcpy(d_dst_row, dst.data(), (size_t)TOPK * 4, cudaMemcpyHostToDevice));
+        }
+        p_route_ids = (int32_t*)pin((size_t)TOPK * 4);
+        p_flag = (int32_t*)pin(4);
+        p_tab = (void**)pin((size_t)2 * kTabRing * sizeof(void*));
+        *p_flag = 0;
+        for (int k = 0; k < TOPK; ++k) p_route_ids[k] = -1;
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -1027,7 +1149,7 @@ struct Engine {
             stat_admits += 1;
             {
                 std::lock_guard<std::mutex> lk(admit_mu);
-                admit_done.push_back(ev);
+                admit_done.push_back(AdmitDone{r.li, r.e, r.s, ev});
                 admit_busy = false;
             }
             admit_cv.notify_all();
@@ -1036,15 +1158,44 @@ struct Engine {
             if (stage_ev[b]) CK(cudaEventDestroy(stage_ev[b]));
     }
 
-    // Every admission queued so far has been issued; order its copy before the compute stream.
+    // Every admission queued so far has been issued: order its copy before the compute stream and teach the
+    // device residency table the slot, so the next token's route kernel sees it.
     void drain_admissions() {
-        std::vector<cudaEvent_t> evs;
+        std::vector<AdmitDone> done;
         {
             std::unique_lock<std::mutex> lk(admit_mu);
             admit_cv.wait(lk, [&] { return admit_q.empty() && !admit_busy; });
-            evs.swap(admit_done);
+            done.swap(admit_done);
         }
-        for (cudaEvent_t ev : evs) CK(cudaStreamWaitEvent(stream, ev));
+        for (const AdmitDone& a : done) {
+            CK(cudaStreamWaitEvent(stream, a.ev));
+            uint8_t* base = slots[a.li].base + (size_t)a.s * slots[a.li].stride;
+            const int t = p_tab_next;
+            p_tab_next = (p_tab_next + 1) % kTabRing;
+            p_tab[2 * t + 0] = base + slots[a.li].up_off;
+            p_tab[2 * t + 1] = base + slots[a.li].dn_off;
+            CK(cudaMemcpyAsync(d_up_tab[a.li] + a.e, &p_tab[2 * t + 0], sizeof(void*), cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(d_dn_tab[a.li] + a.e, &p_tab[2 * t + 1], sizeof(void*), cudaMemcpyHostToDevice, stream));
+        }
+    }
+
+    // Wait for the route kernel's flag (written before the grouped-expert launch, so the host wakes while the
+    // GPU is still busy); the timeout falls back to a stream sync so a failed launch cannot hang the process.
+    void route_wait() {
+        const auto t0 = Clock::now();
+        int spins = 0;
+        while (*(volatile int32_t*)p_flag == 0) {
+            if ((++spins & 0x3ff) == 0 && ms_since(t0) > 200.0) {
+                CK(cudaStreamSynchronize(stream));
+                if (*(volatile int32_t*)p_flag == 0)
+                    throw std::runtime_error("nemochonk: the decode routing kernel did not publish its ids");
+                break;
+            }
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+            __builtin_ia32_pause();
+#endif
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
     }
 
     ~Engine() {
@@ -1297,6 +1448,20 @@ struct Engine {
         moe_pre(L);
     }
 
+    // The graph body of a whole decode layer up to the routed-expert combine: the pre part, and for a MoE layer
+    // the latent copy to pinned memory, the device routing kernel (which fills the grouped-expert pointer
+    // arrays and publishes the ids) and the shared + grouped experts.  The host is not between the router and
+    // the experts: it only spins for the ids and runs the CPU misses while the GPU executes the rest.
+    void layer_main(int li) {
+        layer_pre(li);
+        const Layer& L = m->layers[li];
+        if (L.ffn != 2) return;
+        CK(cudaMemcpyAsync(p_latent, d_latent, (size_t)LAT * 4, cudaMemcpyDeviceToHost, stream));
+        k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[li], NE, d_up_tab[li], d_dn_tab[li], m->expert_scale,
+                                            6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs, p_route_ids, p_flag);
+        moe_gpu(L);
+    }
+
     bool ensure_graph(Graph& g, const std::function<void()>& body) {
         if (g.ex) return true;
         if (g.tried) return false;
@@ -1488,43 +1653,33 @@ struct Engine {
         p_pos0[0] = pos0;
         CK(cudaMemcpyAsync(d_pos0, p_pos0, 4, cudaMemcpyHostToDevice, stream));
         if (use_graph && T == 1 && pos0 < IDX_TOPK) {
-            // decode: per-layer graphs, the host routing between the pre and gpu graphs of each MoE layer
+            // decode: per-layer graphs; the route kernel runs inside the pre graph and publishes the ids to
+            // pinned memory, so the host only spins for them, runs the CPU misses and queues the tail
             p_counts[0] = pos0 + 1;
             CK(cudaMemcpyAsync(d_counts, p_counts, 4, cudaMemcpyHostToDevice, stream));
             for (int li = 0; li < NL; ++li) {
                 const Layer& L = m->layers[li];
-                graph_launch(g_pre[li], [&] { layer_pre(li); });
-                if (L.ffn != 2) continue;
-                CK(cudaMemcpyAsync(p_router, d_router, (size_t)NE * 4, cudaMemcpyDeviceToHost, stream));
-                CK(cudaMemcpyAsync(p_latent, d_latent, (size_t)LAT * 4, cudaMemcpyDeviceToHost, stream));
+                const bool moe = L.ffn == 2;
+                if (moe) *(volatile int32_t*)p_flag = 0;
+                graph_launch(g_pre[li], [&] { layer_main(li); });
+                if (!moe) continue;
                 const auto s0 = Clock::now();
-                CK(cudaStreamSynchronize(stream));
+                route_wait();
                 stat_sync_ms += ms_since(s0);
-                route_host(L, li, 1);
                 int cpu_k[TOPK], ncpu = 0;
                 for (int k = 0; k < TOPK; ++k) {
-                    const int e = h_route_ids[(size_t)k];
+                    const int e = ((volatile int32_t*)p_route_ids)[k];
+                    ++counts[(size_t)li * NE + e];
                     const int s = slot_for(li, e);
-                    p_dst[k] = k;
                     if (s >= 0) {
-                        uint8_t* base = slots[li].base + (size_t)s * slots[li].stride;
-                        p_up[k] = base + slots[li].up_off;
-                        p_dn[k] = base + slots[li].dn_off;
                         ++stat_hit;
                     } else {
-                        p_up[k] = nullptr;
-                        p_dn[k] = nullptr;
                         h_cpu_ids[(size_t)ncpu] = e;
                         cpu_k[ncpu] = k;
                         ++ncpu;
                         ++stat_miss;
                     }
                 }
-                CK(cudaMemcpyAsync(d_up_ptrs, p_up, (size_t)TOPK * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_dn_ptrs, p_dn, (size_t)TOPK * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_dst_row, p_dst, (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_wts, p_wts, (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
-                graph_launch(g_gpu[li], [&] { moe_gpu(L); });
                 if (ncpu > 0) {
                     experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
                     for (int i = 0; i < ncpu; ++i)
@@ -1607,6 +1762,96 @@ struct Engine {
         CK(cudaMemcpyAsync(&tok, d_samp_out, 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
         return (int)tok;
+    }
+
+    // GPU-side diagnostic (--bench-gpu N): time single dense matvecs (quantize + mmvq), the shared + grouped
+    // experts of one MoE layer, and the whole decode graph sequence with no host syncs, and print GB/s of the
+    // bytes each reads.  The residency tables are filled with slot 0 so the replay runs all ten GPU experts.
+    void bench_gpu(int iters) {
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        auto timeit = [&](const char* name, double bytes, const std::function<void()>& fn) {
+            fn();
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaEventRecord(e0, stream));
+            for (int i = 0; i < iters; ++i) fn();
+            CK(cudaEventRecord(e1, stream));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            const double per = ms / (double)iters;
+            if (bytes > 0)
+                std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms  %7.1f GB/s\n", name, per, bytes / (per * 1e6));
+            else
+                std::fprintf(stderr, "bench-gpu: %-14s %8.3f ms\n", name, per);
+        };
+        auto mm_test = [&](const char* name, const Mat& w, const float* x, float* y) {
+            timeit(name, (double)mat_bytes(w), [&] { mm(w, x, 1, y); });
+        };
+        mm_test("ffn_up", m->layers[0].ffn_up, d_x, d_y);
+        mm_test("ffn_down", m->layers[0].ffn_down, d_y, d_u);
+        mm_test("dsa_aq", m->layers[3].aq, d_x, d_dsaq);
+        mm_test("dsa_ao", m->layers[3].ao, d_dsaout, d_u);
+        mm_test("gdp_wq", m->layers[2].wq, d_x, d_q);
+        mm_test("gdp_wk", m->layers[2].wk, d_x, d_k);
+        mm_test("gdp_wv", m->layers[2].wv, d_x, d_v);
+        mm_test("gdp_wo", m->layers[2].wo, d_gdp, d_u);
+        mm_test("head", m->head, d_x, d_logits);
+        int moe_li = -1;
+        for (int li = 0; li < NL; ++li)
+            if (m->layers[li].ffn == 2) {
+                moe_li = li;
+                break;
+            }
+        if (moe_li >= 0) {
+            const Layer& LM = m->layers[moe_li];
+            mm_test("shexp_up", LM.up_shexp, d_x, d_y);
+            mm_test("shexp_down", LM.down_shexp, d_y, d_u);
+            mm_test("latent_down", LM.latent_down, d_rx, d_latent);
+            mm_test("latent_up", LM.latent_up, d_combine, d_u2);
+            mm_test("gate_inp", LM.gate_inp, d_rx, d_router);
+        }
+        // every layer's residency table points at its slot 0, so the replay runs ten GPU experts per MoE layer
+        std::vector<uint8_t*> tab((size_t)NE);
+        for (int li = 0; li < NL; ++li) {
+            if (m->layers[li].ffn != 2) continue;
+            uint8_t* base = slots[li].base;
+            for (int e = 0; e < NE; ++e) tab[(size_t)e] = base ? base + slots[li].up_off : nullptr;
+            CK(cudaMemcpy(d_up_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            for (int e = 0; e < NE; ++e) tab[(size_t)e] = base ? base + slots[li].dn_off : nullptr;
+            CK(cudaMemcpy(d_dn_tab[li], tab.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+        }
+        CK(cudaStreamSynchronize(stream));
+        if (moe_li >= 0) {
+            const Layer& LM = m->layers[moe_li];
+            layer_main(moe_li);   // its route kernel points d_up_ptrs at this layer's slot 0
+            CK(cudaStreamSynchronize(stream));
+            const double b = (double)TOPK * (LM.up_exps.stride + LM.down_exps.stride) + mat_bytes(LM.up_shexp) +
+                             mat_bytes(LM.down_shexp);
+            timeit("moe_gpu", b, [&] { moe_gpu(LM); });
+        }
+        double bytes = 0;
+        for (int li = 0; li < NL; ++li) {
+            const Layer& L = m->layers[li];
+            bytes += (double)layer_dense_bytes(L);
+            if (L.ffn == 2) bytes += (double)TOPK * (L.up_exps.stride + L.down_exps.stride);
+        }
+        timeit("all-layers", bytes, [&] {
+            for (int li = 0; li < NL; ++li) {
+                if (g_pre[li].ex)
+                    CK(cudaGraphLaunch(g_pre[li].ex, stream));
+                else
+                    layer_main(li);
+                if (m->layers[li].ffn != 2) continue;
+                if (g_tail[li].ex)
+                    CK(cudaGraphLaunch(g_tail[li].ex, stream));
+                else
+                    moe_tail(m->layers[li]);
+            }
+        });
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
     }
 
     // The held prefix a new prompt can reuse: it must extend what the state holds, and leave at least one token
@@ -1806,7 +2051,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         bool serve_mode = false, check = false, no_graph = false;
         std::vector<int32_t> ids;
-        int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1;
+        int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto val = [&]() -> std::string {
@@ -1826,6 +2071,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--bench-tg") bench_tg = std::stoi(val());
             else if (a == "--bench-pp") bench_pp = std::stoi(val());
             else if (a == "--bench-warmup") bench_warmup = std::stoi(val());
+            else if (a == "--bench-gpu") bench_gpu = std::stoi(val());
             else if (a == "--expert-slots") expert_slots = std::stoi(val());
             else if (a == "--expert-profile") profile = val();
             else if (a == "--expert-profile-save") profile_save = val();
@@ -1896,6 +2142,18 @@ int strata::nemochonk::run(int argc, char** argv) {
             const double ms = ms_since(t0);
             std::fprintf(stderr, "bench-pp: %d tokens in %.1f ms = %.1f tok/s\n", bench_pp, ms,
                          bench_pp / std::max(1e-9, ms / 1000.0));
+            finish();
+            return 0;
+        }
+        if (bench_gpu > 0) {
+            E.reset();
+            for (int i = 0; i < 8; ++i) {
+                int32_t tk = 1 + (int32_t)((i * 37) % 997);
+                E.process(&tk, 1, nullptr);
+            }
+            E.drain_admissions();
+            CK(cudaStreamSynchronize(E.stream));
+            E.bench_gpu(bench_gpu);
             finish();
             return 0;
         }

@@ -41,9 +41,15 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
   `forward` orders every copy before the compute stream.
 * **CUDA graphs for decode** (T == 1, position < 2048; `--no-graph` turns them off): per layer a `pre` graph
-  (attention, hyper-connection writes, router and latent; the whole FFN for a dense / no-FFN layer), a `gpu`
-  graph (the shared expert, then the grouped resident experts) and a `tail` graph (combine .. hc_write).  The
-  host routes between `pre` and `gpu`; the shared expert sits after the sync so it overlaps the CPU misses.
+  (attention, hyper-connection writes, router and latent; the whole FFN for a dense / no-FFN layer), and a
+  `tail` graph (combine .. hc_write).  **Routing runs on the device** (`k_route_topk`, inside the pre graph):
+  sigmoid + bias + top-10, the weights, and the grouped-expert pointers from the layer's residency table; the
+  ids go to pinned memory with a flag, so the host only spins for them, runs the CPU misses (while the GPU
+  runs the shared expert and the grouped experts) and queues the tail.  No stream sync between the router and
+  the experts.
+* **`--bench-gpu N`**: GPU-side diagnostic.  Times single dense matvecs (`quantize + mmvq`), the shared +
+  grouped experts of one MoE layer, and the whole decode graph sequence with no host syncs, and prints the
+  GB/s of the bytes each reads.
 * **`--bench-tg` warm-up**: the first tokens also fill the slots; `--bench-warmup N` (default 1) runs N tokens
   before timing, and the line prints route / admission time, the slot hit rate and the captured `pre` graph count.
 
