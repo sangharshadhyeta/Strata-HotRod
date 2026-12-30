@@ -226,6 +226,17 @@ __global__ void k_moe_combine(const float* parts, const float* wts, float* out, 
     out[j] = s;
 }
 
+// The same combine for T prompt rows (blockIdx.y = token): parts[(t*topk + k)][lat], wts[t*topk + k].
+__global__ void k_moe_combine_t(const float* parts, const float* wts, float* out, int topk, int lat) {
+    const int t = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= lat) return;
+    float s = 0.f;
+    for (int k = 0; k < topk; ++k)
+        s += wts[(size_t)t * topk + k] * parts[((size_t)t * topk + k) * lat + j];
+    out[(size_t)t * lat + j] = s;
+}
+
 // Decode routing on the device (T == 1): prob = sigmoid(router), score = prob + bias, top-10 by score (ties:
 // lower id), weights = prob / max(sum, 2**-14) * scale.  The grouped-expert pointer arrays come from the
 // layer's residency tables (a null pointer = the expert runs on the CPU).  The ids go to pinned host memory,
@@ -826,7 +837,7 @@ struct Engine {
     int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
 
     // host scratch
-    std::vector<float> h_streams, h_router, h_latent, h_combine, h_parts, h_scores, h_logits, h_route_w;
+    std::vector<float> h_streams, h_router, h_latent, h_combine, h_scores, h_logits, h_route_w;
     std::vector<int32_t> h_ids, h_counts, h_route_ids, h_hist;
     std::vector<uint32_t> h_aq, h_fq;
     std::vector<float> h_ff;
@@ -888,6 +899,15 @@ struct Engine {
     void** p_tab = nullptr;
     int p_tab_next = 0;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
+    // Prompt-chunk GPU experts: the chunk's T*10 selections grouped by expert (m distinct resident experts, up
+    // to TMAX columns each): up/dn pointers, per-expert column count, activation rows (tokens for the up, compact
+    // rows of d_ff/d_q8ff for the down) and destination rows in d_parts (t*10 + k).
+    static constexpr int kGmCols = TMAX;
+    void **d_gm_up = nullptr, **d_gm_dn = nullptr;
+    int32_t *d_gm_ncols = nullptr, *d_gm_acol = nullptr, *d_gm_row = nullptr, *d_gm_dst = nullptr;
+    void **p_gm_up = nullptr, **p_gm_dn = nullptr;
+    int32_t *p_gm_ncols = nullptr, *p_gm_acol = nullptr, *p_gm_row = nullptr, *p_gm_dst = nullptr;
+    float* p_parts = nullptr;   // pinned host parts (the CPU expert pool writes here, the H2D copies read it)
     float *d_q8h = nullptr, *d_q8rx = nullptr, *d_q8c = nullptr, *d_q8sh = nullptr, *d_q8ffd = nullptr;
     void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
     int32_t* d_dst_row = nullptr;
@@ -956,7 +976,6 @@ struct Engine {
         h_router.resize((size_t)TMAX * NE);
         h_latent.resize((size_t)TMAX * LAT);
         h_combine.resize((size_t)TMAX * LAT);
-        h_parts.resize((size_t)TMAX * TOPK * LAT);
         h_scores.resize(ctx);
         h_logits.resize(VOCAB);
         h_route_w.resize((size_t)TMAX * TOPK);
@@ -971,10 +990,10 @@ struct Engine {
         counts.assign((size_t)NL * NE, 0);
         d_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
         d_wts = dalloc_t<float>((size_t)TMAX * TOPK);
-        d_ff = dalloc_t<float>((size_t)TOPK * FF);
+        d_ff = dalloc_t<float>((size_t)TMAX * TOPK * FF);
         // prompt chunks (T up to TMAX) quantize T rows into each of these: size every one for TMAX rows
-        d_q8lat = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
-        d_q8ff = dalloc_t<float>((size_t)TOPK * (FF / 32) * 36 / 4 + 8);
+        d_q8lat = dalloc_t<float>((size_t)TMAX * (LAT / 32) * 36 / 4 + 8);
+        d_q8ff = dalloc_t<float>((size_t)TMAX * TOPK * (FF / 32) * 36 / 4 + 8);
         d_q8h = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
         d_q8rx = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
         d_q8c = dalloc_t<float>((size_t)TMAX * (LAT / 32) * 36 / 4 + 8);
@@ -992,6 +1011,22 @@ struct Engine {
         p_latent = (float*)pin((size_t)TMAX * LAT * 4);
         p_wts = (float*)pin((size_t)TMAX * TOPK * 4);
         p_combine = (float*)pin((size_t)TMAX * LAT * 4);
+        p_parts = (float*)pin((size_t)TMAX * TOPK * LAT * 4);
+        {
+            const size_t gm = (size_t)TMAX * TOPK;
+            d_gm_up = dalloc_t<void*>(gm);
+            d_gm_dn = dalloc_t<void*>(gm);
+            d_gm_ncols = dalloc_t<int32_t>(gm);
+            d_gm_acol = dalloc_t<int32_t>(gm * kGmCols);
+            d_gm_row = dalloc_t<int32_t>(gm * kGmCols);
+            d_gm_dst = dalloc_t<int32_t>(gm * kGmCols);
+            p_gm_up = (void**)pin(gm * sizeof(void*));
+            p_gm_dn = (void**)pin(gm * sizeof(void*));
+            p_gm_ncols = (int32_t*)pin(gm * 4);
+            p_gm_acol = (int32_t*)pin(gm * kGmCols * 4);
+            p_gm_row = (int32_t*)pin(gm * kGmCols * 4);
+            p_gm_dst = (int32_t*)pin(gm * kGmCols * 4);
+        }
         p_streams = (float*)pin((size_t)TMAX * 3 * H * 4);
         p_up = (void**)pin((size_t)TOPK * sizeof(void*));
         p_dn = (void**)pin((size_t)TOPK * sizeof(void*));
@@ -1490,7 +1525,7 @@ struct Engine {
         body();
     }
 
-    // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> h_parts (raw, unweighted).
+    // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> p_parts (raw, unweighted, pinned).
     void experts_cpu(const Layer& L, int T, const int32_t* ids, int n) {
         const auto c0 = Clock::now();
         CpuExperts ce;
@@ -1505,7 +1540,7 @@ struct Engine {
         ce.latent = LAT;
         ce.ff = FF;
         ce.topk = n;
-        run_cpu_experts(ce, p_latent, ids, h_parts.data(), T, threads, h_aq.data(), h_fq.data(), h_ff.data());
+        run_cpu_experts(ce, p_latent, ids, p_parts, T, threads, h_aq.data(), h_fq.data(), h_ff.data());
         stat_cpu_ms += ms_since(c0);
     }
 
@@ -1592,7 +1627,7 @@ struct Engine {
             if (ncpu > 0) {
                 experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
                 for (int i = 0; i < ncpu; ++i)
-                    CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, h_parts.data() + (size_t)i * LAT,
+                    CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, p_parts + (size_t)i * LAT,
                                        (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
             }
             k_moe_combine<<<(unsigned)((LAT + 255) / 256), 256, 0, stream>>>(d_parts, d_wts, d_combine, TOPK, LAT);
@@ -1602,12 +1637,102 @@ struct Engine {
             k_add<<<(unsigned)((H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, H);
             return;
         }
-        // prompt chunks: all routed experts on the CPU pool, weighted sum on the host
+        if (T > 1 && n_slots > 0) {
+            // prompt chunk: the selections whose experts are in GPU slots run there, each expert's weight rows
+            // read once for all the tokens that picked it; the misses run on the CPU pool at the same time; both
+            // write d_parts and one GPU combine sums the ten weighted parts per token
+            int exp_idx[NE];
+            for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
+            int m = 0, gsel = 0;
+            int cpu_n[TMAX], cpu_ids[TOPK * TMAX], cpu_dst[TOPK * TMAX], ncpu_tot = 0;
+            for (int t = 0; t < T; ++t) {
+                int nt = 0;
+                for (int k = 0; k < TOPK; ++k) {
+                    const int s = t * TOPK + k;
+                    const int e = h_route_ids[(size_t)s];
+                    const int sl = slot_for(li, e);
+                    if (sl >= 0) {
+                        int y = exp_idx[e];
+                        if (y < 0) {
+                            y = m++;
+                            exp_idx[e] = y;
+                            uint8_t* base = slots[li].base + (size_t)sl * slots[li].stride;
+                            p_gm_up[y] = base + slots[li].up_off;
+                            p_gm_dn[y] = base + slots[li].dn_off;
+                            p_gm_ncols[y] = 0;
+                        }
+                        const int c = p_gm_ncols[y]++;
+                        p_gm_acol[y * kGmCols + c] = t;     // token row of d_q8lat (up projection)
+                        p_gm_row[y * kGmCols + c] = gsel;   // compact row of d_ff / d_q8ff
+                        p_gm_dst[y * kGmCols + c] = s;      // row of d_parts (t*10 + k)
+                        ++gsel;
+                        ++stat_hit;
+                    } else {
+                        cpu_ids[ncpu_tot] = e;
+                        cpu_dst[ncpu_tot] = s;
+                        ++ncpu_tot;
+                        ++nt;
+                        ++stat_miss;
+                    }
+                }
+                cpu_n[t] = nt;
+            }
+            if (m > 0) {
+                CK(cudaMemcpyAsync(d_gm_up, p_gm_up, (size_t)m * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_dn, p_gm_dn, (size_t)m * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_ncols, p_gm_ncols, (size_t)m * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_acol, p_gm_acol, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_row, p_gm_row, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_dst, p_gm_dst, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+                quant(d_latent, LAT, T, d_q8lat);
+                K::iq_grouped_multi(L.up_exps.type, d_gm_up, d_q8lat, d_ff, d_gm_ncols, d_gm_acol, d_gm_row, LAT, FF,
+                                    m, LAT / 32, stream);
+                K::relu2_q8_1_rows(d_ff, gsel, FF, d_q8ff, stream);
+                K::iq_grouped_multi(L.down_exps.type, d_gm_dn, d_q8ff, d_parts, d_gm_ncols, d_gm_row, d_gm_dst, FF, LAT,
+                                    m, FF / 32, stream);
+            }
+            if (ncpu_tot > 0) {
+                const auto c0 = Clock::now();
+                CpuExperts ce;
+                ce.up = L.up_exps.h;
+                ce.up_type = L.up_exps.type;
+                ce.up_row = L.up_exps.row_bytes;
+                ce.up_stride = L.up_exps.stride;
+                ce.down = L.down_exps.h;
+                ce.down_type = L.down_exps.type;
+                ce.down_row = L.down_exps.row_bytes;
+                ce.down_stride = L.down_exps.stride;
+                ce.latent = LAT;
+                ce.ff = FF;
+                int off = 0;
+                for (int t = 0; t < T; ++t) {
+                    const int nt = cpu_n[t];
+                    if (nt <= 0) continue;
+                    ce.topk = nt;
+                    run_cpu_experts(ce, p_latent + (size_t)t * LAT, cpu_ids + off, p_parts, 1, threads, h_aq.data(),
+                                    h_fq.data(), h_ff.data());
+                    for (int i = 0; i < nt; ++i)
+                        CK(cudaMemcpyAsync(d_parts + (size_t)cpu_dst[off + i] * LAT, p_parts + (size_t)i * LAT,
+                                           (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
+                    off += nt;
+                }
+                stat_cpu_ms += ms_since(c0);
+            }
+            CK(cudaMemcpyAsync(d_wts, p_wts, (size_t)T * TOPK * 4, cudaMemcpyHostToDevice, stream));
+            k_moe_combine_t<<<dim3((unsigned)((LAT + 255) / 256), (unsigned)T), 256, 0, stream>>>(d_parts, d_wts,
+                                                                                                 d_combine, TOPK, LAT);
+            K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
+            quant(d_combine, LAT, T, d_q8c);
+            mm_q(L.latent_up, d_combine, d_q8c, T, d_u2);
+            k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
+            return;
+        }
+        // prompt chunks with no GPU slots: all routed experts on the CPU pool, weighted sum on the host
         experts_cpu(L, T, h_route_ids.data(), TOPK);
         for (int t = 0; t < T; ++t)
             for (int k = 0; k < TOPK; ++k) {
                 const float w = p_wts[(size_t)t * TOPK + k];
-                const float* src = h_parts.data() + ((size_t)t * TOPK + k) * LAT;
+                const float* src = p_parts + ((size_t)t * TOPK + k) * LAT;
                 float* dst = p_combine + (size_t)t * LAT;
                 if (k == 0) {
                     for (int j = 0; j < LAT; ++j) dst[j] = w * src[j];
@@ -1679,7 +1804,7 @@ struct Engine {
                 if (ncpu > 0) {
                     experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
                     for (int i = 0; i < ncpu; ++i)
-                        CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, h_parts.data() + (size_t)i * LAT,
+                        CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, p_parts + (size_t)i * LAT,
                                            (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
                 }
                 graph_launch(g_tail[li], [&] { moe_tail(L); });

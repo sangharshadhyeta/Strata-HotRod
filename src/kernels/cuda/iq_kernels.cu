@@ -1443,6 +1443,44 @@ __global__ void __launch_bounds__(128) grouped_mmvq_sub8_kernel(const uint8_t* c
     if (t == 0 && ok) y[(size_t)(dst_row ? dst_row[e] : e) * n_out + row] = s;
 }
 
+// Grouped experts with several activation columns per expert (a prompt chunk): expert y (w_ptrs[y]) is applied
+// to ncols[y] activation rows, column c at x + acol[y*NC + c] * x_row_blocks (q8_1 blocks), and written to y rows
+// dst[y*NC + c].  Each weight block is decoded once and applied to all the expert's columns (the same
+// row_dot_multi as mmvq_multi_kernel's multi-column path, NC = 8 columns at most).  Block (x, y) = rows
+// 4*blockIdx.x..+3 of expert y.
+template<int TY, int NC>
+__global__ void __launch_bounds__(128) grouped_mmvq_multi_kernel(const uint8_t* const* __restrict__ w_ptrs,
+                                                                 size_t row_bytes, const block_q8_1* __restrict__ x,
+                                                                 float* __restrict__ y,
+                                                                 const int32_t* __restrict__ ncols,
+                                                                 const int32_t* __restrict__ acol,
+                                                                 const int32_t* __restrict__ dst, int n_in,
+                                                                 int n_out, int x_row_blocks) {
+    constexpr bool SG = kStageIqGrid<TY>;
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, SG>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, SG>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int e = blockIdx.y;
+    const uint8_t* wp = w_ptrs[e];
+    const int n = ncols[e];
+    if (wp == nullptr || n <= 0) return;   // uniform per block (blockIdx.y)
+    const int lane = threadIdx.x;
+    const int nb = n_in / Fmt<TY>::qk;
+    const uint8_t* wr = wp + (size_t)row * row_bytes;
+    int off[NC], dr[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const int cc = min(c, n - 1);
+        off[c] = acol[(size_t)e * NC + cc] * x_row_blocks;
+        dr[c] = dst[(size_t)e * NC + cc];
+    }
+    float s[NC];
+    row_dot_multi<TY, NC, false, SG>(wr, x, off, n, nb, lane, s, s_grid);
+    if (lane == 0)
+        for (int c = 0; c < n; ++c) y[(size_t)dr[c] * n_out + row] = s[c];
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -3668,6 +3706,32 @@ void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, 
         default: std::fprintf(stderr, "iq_grouped: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_grouped");
+}
+
+void iq_grouped_multi(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* ncols,
+                      const int32_t* acol, const int32_t* dst, int n_in, int n_out, int n_experts, int x_row_blocks,
+                      void* stream) {
+    if (n_experts <= 0) return;
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t* const*) w_ptrs;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts), block(32, 4);
+    switch (t) {
+#define STRATA_MMVQ_GM(T) \
+    case T: \
+        if constexpr (kSplit<T>) { \
+            grouped_mmvq_multi_kernel<T, 8><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, n_in, n_out, \
+                                                                    x_row_blocks); \
+            break; \
+        } \
+        std::fprintf(stderr, "iq_grouped_multi: type %d is not supported\n", t); \
+        std::exit(1);
+        STRATA_MMVQ_FMTS(STRATA_MMVQ_GM)
+#undef STRATA_MMVQ_GM
+        default: std::fprintf(stderr, "iq_grouped_multi: type %d is not supported\n", t); std::exit(1);
+    }
+    check("iq_grouped_multi");
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {

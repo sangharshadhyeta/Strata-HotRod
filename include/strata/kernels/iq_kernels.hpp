@@ -35,6 +35,13 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 void iq_grouped(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* dst_row,
                 int n_in, int n_out, int n_experts, int x_row_blocks, void* stream);
 
+/// Grouped experts with several activation columns per expert (a prompt chunk): expert y (w_ptrs[y]) is applied
+/// to ncols[y] (1..8) activation rows, column c at x_q8_1 + acol[y*8 + c] * x_row_blocks blocks, and written to
+/// y rows dst[y*8 + c].  Each weight row is decoded once and applied to all the expert's columns.
+void iq_grouped_multi(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y,
+                      const int32_t* ncols, const int32_t* acol, const int32_t* dst, int n_in, int n_out,
+                      int n_experts, int x_row_blocks, void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale = nullptr);

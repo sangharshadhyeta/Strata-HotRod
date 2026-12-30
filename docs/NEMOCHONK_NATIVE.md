@@ -16,8 +16,10 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 * **Dense weights on the GPU.** Every projection, the shared experts and the head (~2.5 GiB for IQ3_S) are
   uploaded at load; the token embedding (BF16, 1.6 GiB) stays in the mapped GGUF and is read on the host.
 * **Routed experts: GPU slots + CPU pool.** The 512 experts per MoE layer stay in the mapped GGUF; the ones held
-  in GPU slots run there (`iq_grouped`), the rest run with HotRod's AVX2 i-quant rows (`iq256_rows`, Q8_K
-  activations) on an OpenMP pool at the same time.  Prompt chunks (T > 1) run all routed experts on the CPU pool.
+  in GPU slots run there (`iq_grouped` for decode, `iq_grouped_multi` for a prompt chunk: each resident expert's
+  weight rows are read once and applied to every token of the chunk that picked it), the rest run with HotRod's
+  AVX2 i-quant rows (`iq256_rows`, Q8_K activations) on an OpenMP pool at the same time.  Both write the same
+  per-token parts buffer and one GPU combine kernel sums the ten weighted parts per token.
 * **GPU kernels** (in `engine.cu`): the hyper-connection read/write, GDP (4-tap conv + SiLU, 3 Householder
   updates per group, decay, gate, RMSNorm), DSA (K/V/indexer append, indexer scores, sparse attention over the
   selected cells), MoE routing and combine, dense FFN, head.  Quantized matvecs go through `iq_mmvq`
@@ -30,7 +32,8 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 * **Serve protocol** (`--serve`): `INFO context=N`, `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>`,
   `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
-* **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` multi-column kernels); decode is one token.
+* **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
+  decode is one token.  With `--expert-slots 0` a prompt chunk runs all its routed experts on the CPU pool.
 * **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 700 MiB
   reserve; `0` = none).  Each slot holds one expert's up and down matrices; on decode the selected experts in
   slots run on the GPU (`iq_grouped`, one launch for all resident experts of the layer, a null-pointer mask for
