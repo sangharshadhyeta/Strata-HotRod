@@ -128,6 +128,21 @@ class Install(unittest.TestCase):
         tok = [c for c in self.calls if c[0] == "run" and "strata_tokenizer.py" in " ".join(c[1])]
         self.assertEqual(len(tok), 1)
 
+    def test_migrates_legacy_launcher_to_existing_shared_engine(self):
+        eng = self.root / "engine"
+        eng.mkdir()
+        (eng / setup.EXE).touch()
+        old = self.root / "build-hotrod-nano" / setup.EXE
+        cfg = {"arch": "nemochonk", "exe": str(old), "args": ["--native", "model.gguf"]}
+        card = {"arch": 89, "index": 0}
+        with mock.patch.object(setup, "engine_runs_on", return_value=True), \
+             mock.patch.object(setup, "write_config") as write, \
+             mock.patch.object(setup, "build_engine") as build:
+            result = setup.ensure_engine_for([card], self.root / "nano.json", cfg, True)
+        self.assertEqual(result["exe"], str(eng / setup.EXE))
+        build.assert_not_called()
+        write.assert_called_once()
+
     def test_kv_is_written_for_the_family(self):
         gpu = {"index": 0, "count": 1, "vram_gb": 8.0, "name": "Test GPU"}
         rc, out = run(setup.install_own_path,

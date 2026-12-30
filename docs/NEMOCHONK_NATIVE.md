@@ -27,8 +27,9 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   (router, indexer.proj) through a small GEMV kernel.
 * **Arithmetic** follows llama.cpp b13804 `src/models/nemochonk.cpp` and the reference decoder (the two were
   compared when this engine was written: same GDP, DSA, MoE, relu-clamp-tanh activation, diagonal hc mix, no RoPE).
-* **Sampling** runs on the GPU with `sample_tokens` (temperature, top-p, top-k, min-p, penalties, seed, greedy),
-  the same sampler chain the Flash-Next path uses.
+* **Sampling** uses the same HotRod chain (penalties, top-k, top-p, min-p, temperature), with a full-vocabulary
+  GPU draw for Nemo's default untruncated top-k/top-p settings. Explicit small top-k and greedy use the shared
+  sampler; arbitrary wide top-k/nucleus and extended penalty windows use the host fallback.
 * **Serve protocol** (`--serve`): `INFO context=N`, `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>`,
   `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
@@ -90,20 +91,19 @@ export CUDA_ARCH=89 JOBS=8
 bash tools/build_nemo_native.sh "$MODEL"
 ```
 
-The script configures `build-hotrod-nano` with `STRATA_NEMOCHONK=ON`, builds `strata` and then runs the
+The script configures the common `build` directory with `STRATA_NEMOCHONK=ON`, builds `strata` and then runs the
 reference `--check` on the model.  After an incremental edit only `engine.cu` changes:
 
 ```bash
-cmake --build build-hotrod-nano --target strata --parallel 8
+cmake --build build --target strata --parallel 8
 ```
 
 ### Existing server config after an incremental build
 
-The native setup path uses its own build directory, not the shared `engine/strata` installed for other
-models. For an existing configuration pointing at the old executable, migrate just that config:
+Setup uses the common installed `engine/strata` (or `engine-cuda12/strata`), preserving existing model families and the vision encoder. For an existing config, normal setup/start migrates it after checking family support. A manual incremental build can use the common `build/strata` directly, or rebind to the installed executable:
 
 ```bash
-python3 tools/nemo_rebind.py --config strata-nemochonk-iq3_s.json --kv int8 --reserve 600
+python3 tools/nemo_rebind.py --config strata-nemochonk-iq3_s.json --exe build/strata --kv int8 --reserve 600
 ./run-nemochonk-iq3_s.sh
 ```
 
@@ -118,22 +118,22 @@ python3 tools/test_nemochonk_serve.py --model "$MODEL" --kv int8
 
 ```bash
 # 1. header / metadata / tensor-layout validation (no compute)
-build-hotrod-nano/strata --native "$MODEL" --check
+build/strata --native "$MODEL" --check
 
 # 2. parity: the same prompt through the reference (CPU) and the native engine (GPU dense + CPU experts)
-build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 8 --pool-workers 9
-build-hotrod-nano/strata --native "$MODEL" --tokens 1 --predict 8 --pool-workers 9 --max-context 4096
+build/strata nemo "$MODEL" --tokens 1 --predict 8 --pool-workers 9
+build/strata --native "$MODEL" --tokens 1 --predict 8 --pool-workers 9 --max-context 4096
 
 # 3. speed: decode and prompt (the bench line prints the CPU expert ms, GPU wait ms and the slot hit rate;
 #    --bench-warmup 16 fills the slots before the timed tokens, for the steady-state decode rate)
-build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --max-context 8192
-build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --bench-warmup 16 --pool-workers 9 --max-context 8192
-build-hotrod-nano/strata --native "$MODEL" --bench-pp 256 --pool-workers 9 --max-context 8192
+build/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --max-context 8192
+build/strata --native "$MODEL" --bench-tg 64 --bench-warmup 16 --pool-workers 9 --max-context 8192
+build/strata --native "$MODEL" --bench-pp 256 --pool-workers 9 --max-context 8192
 
 # 4. expert profile: save the routing counts of a real prompt, then stage the hottest experts at start
-build-hotrod-nano/strata --native "$MODEL" --tokens 1,36,3745,1322,3,16604,4 --predict 32 --pool-workers 9 \
+build/strata --native "$MODEL" --tokens 1,36,3745,1322,3,16604,4 --predict 32 --pool-workers 9 \
     --expert-profile-save "$HOME/Strata-data/nemo/nano.strp"
-build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --expert-profile "$HOME/Strata-data/nemo/nano.strp"
+build/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --expert-profile "$HOME/Strata-data/nemo/nano.strp"
 ```
 
 The top-5 logits of the two runs differ a little (Q8_K on the CPU against Q8_1 on the GPU, different summation
@@ -206,7 +206,7 @@ These figures are KV only, not total VRAM. The cache is preallocated; host KV sp
 not implemented. For correctness, every currently routed resident expert is protected before eviction, even
 when its pointer was selected by a CUDA graph before CPU routing is processed. Pending DMA admissions do not
 block decode; the CPU handles misses until the GPU copy is ready. Profile preload and benchmark warmup explicitly
-wait for admitted experts before timing. Sampling uses the same shared HotRod sampler (top-k capped at 64).
+wait for admitted experts before timing. Slot publication verifies the layer/expert mapping and protects the pinned pointer ring from wraparound; aligned up/down data is transferred together. The server reports the allocated expert cache in MiB.
 Multi-request batching, speculative decoding, larger tensor-core prompt microbatches and elastic KV require
 separate parity and performance work.
 
@@ -219,7 +219,7 @@ A standalone CUDA regression compares both kernels to CPU sorting, including tie
 mixed signs and guard words around the output; it does not load model weights:
 
 ```bash
-build-hotrod-nano/strata --native "$MODEL" --test-dsa-topk
+build/strata --native "$MODEL" --test-dsa-topk
 ```
 
 The default native expert-cache policy is now `adaptive`: decay route frequencies every 64
@@ -233,10 +233,10 @@ Compare both policies at the same context, KV and workers (run one at a time):
 
 ```bash
 for policy in lru adaptive; do
-  build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+  build/strata --native "$MODEL" --kv int8 --max-context 128000 \
     --pool-workers 9 --expert-cache-policy "$policy" --bench-warmup 128 --bench-tg 512
 done
-build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+build/strata --native "$MODEL" --kv int8 --max-context 128000 \
   --pool-workers 9 --bench-pp 512 --bench-pp-varied
 ```
 
@@ -255,13 +255,13 @@ Use `--dsa-attn legacy` to compare against the old attention reduction (both mod
 the new batched indexer).
 
 ```bash
-build-hotrod-nano/strata --native "$MODEL" --test-dsa-topk
-build-hotrod-nano/strata --native "$MODEL" --test-dsa-attn
+build/strata --native "$MODEL" --test-dsa-topk
+build/strata --native "$MODEL" --test-dsa-attn
 for attn in legacy split; do
-  build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+  build/strata --native "$MODEL" --kv int8 --max-context 128000 \
     --pool-workers 9 --dsa-attn "$attn" --bench-prefix 4096 --bench-warmup 32 --bench-tg 256
 done
-build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+build/strata --native "$MODEL" --kv int8 --max-context 128000 \
   --pool-workers 9 --bench-pp 4096 --bench-pp-varied
 ```
 
@@ -294,10 +294,10 @@ using in the server. The MMQ scratch (allocated only on opt-in) and the larger n
 prompt buffers may reduce the number of GPU expert slots.
 
 ```bash
-build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --kv int8 \
+build/strata --native "$MODEL" --max-context 4096 --kv int8 \
   --pool-workers 9 --test-prefill-parity
 for cfg in mmvq:8 mmvq:32 mmq:16 mmq:32; do
-  build-hotrod-nano/strata --native "$MODEL" --max-context 128000 --kv int8 \
+  build/strata --native "$MODEL" --max-context 128000 --kv int8 \
     --pool-workers 9 --prefill-kernel "${cfg%:*}" --chunk "${cfg#*:}" \
     --bench-pp 4096 --bench-pp-varied
 done
@@ -329,10 +329,10 @@ the full model. Nonfinite outputs fail; finite outputs are diagnostic, not a pas
 accuracy guarantee.
 
 ```bash
-build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --test-mmq-products
-build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-prefill-parity
+build/strata --native "$MODEL" --max-context 4096 --test-mmq-products
+build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-prefill-parity
 for mode in mmq-iq mmq-ffn; do
-  build-hotrod-nano/strata --native "$MODEL" --max-context 128000 --kv int8 \
+  build/strata --native "$MODEL" --max-context 128000 --kv int8 \
     --pool-workers 9 --prefill-kernel "$mode" --chunk 32 --bench-pp 4096 --bench-pp-varied
 done
 ```
@@ -353,3 +353,22 @@ ordering are unchanged. The top-k regression includes a 32-row chunk crossing 20
 MMVQ with fixed expert residency; it fails on any nonzero final-logit difference.
 It skips the experimental MMQ paths and their scratch allocation. The original
 `--test-prefill-parity` still includes MMQ diagnostics.
+
+### Model-specific sampling
+
+The [official Mistral model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+recommends temperature 1.0, top-p 1.0 and min-p 0.005. The server also explicitly sets
+`top_k=0` (disabled). The common 64-candidate GPU sampler is not silently used for
+that setting. With no penalties and top-p 1.0, a three-kernel GPU categorical draw
+uses all 262144 logits with the min-p threshold. Wider explicit top-k or nucleus
+sampling and penalty windows beyond 512 use the host fallback, with the same
+filter order as the common sampler. `penalty_last_n=-1` means all of the selected
+penalty history (reply by default, prompt plus reply with STRATA_PENALTY_PROMPT=1).
+The browser stores Nemo sampling separately and exposes min-p and top-k 0..262144.
+The random draw may differ from the other models' sampler for the same seed.
+
+```bash
+build/strata --native "$MODEL" --test-nemo-sampling
+build/strata --families
+```
+GDP legacy stays the default because tiled was bitwise correct but slightly slower on RTX 4060 Ti.

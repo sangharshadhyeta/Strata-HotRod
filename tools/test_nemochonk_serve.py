@@ -28,7 +28,7 @@ def request(proc, ids):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--exe", type=Path, default=Path("build-hotrod-nano/strata"))
+    ap.add_argument("--exe", type=Path, default=Path("build/strata"))
     ap.add_argument("--model", required=True)
     ap.add_argument("--kv", default="int8", choices=["f32", "fp16", "int8", "q4_0", "k8v4"])
     args = ap.parse_args()

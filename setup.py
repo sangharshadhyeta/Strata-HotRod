@@ -4326,11 +4326,16 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     if toolkit is None:
         toolkit = 12 if min(int(x) for x in gpu.get("archs", [gpu["arch"]])) < CUDA13_MIN_ARCH else 13
     t12 = int(toolkit) == 12
-    # Keep Nano's incremental executable separate from every existing model's installed engine.
-    eng = (ROOT / ("build-hotrod-nano-cuda12" if t12 else "build-hotrod-nano")) if nemo else engine_dir(toolkit)
+    # One installed executable per CUDA toolkit, including Nemo's native dispatcher.
+    eng = engine_dir(toolkit)
     eng.mkdir(exist_ok=True)
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    # A Nemo installation must not remove another model's existing image encoder
+    # or lose Nemo support on later ordinary updates of this shared executable.
+    with_nemo = nemo or bool(meta.get("nemochonk"))
+    if nemo and vision == "none" and (eng / VEXE).exists():
+        vision = meta.get("vision") or "gpu"
     want_vision = vision != "none"
     local = meta.get("source") == "local"
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
@@ -4342,8 +4347,13 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     floor = cpu_floor(cpu_info()[1])                     # "" on an AVX2 CPU: the normal engine
     engine_ok = local and (eng / EXE).exists() and meta.get("src") == src and not new_arch and \
         (meta.get("isa_floor") or "") == floor and not stale_binary(eng / EXE)
+    if with_nemo and engine_ok:
+        engine_ok = "nemochonk" in engine_families(eng)
     vision_ok = not want_vision or ((eng / VEXE).exists() and (not local or meta.get("vision_src") == vsrc))
     if engine_ok and vision_ok:
+        if with_nemo and not meta.get("nemochonk"):
+            meta["nemochonk"] = True
+            stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
         ok("engine already built for this PC")
         return eng
     if local:
@@ -4351,8 +4361,6 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit}, yes)
     cuda_archs = ";".join(str(x) for x in archs)
     bdir, vdir = (ROOT / "build-cuda12", ROOT / "build-vision-cuda12") if t12 else (ROOT / "build", ROOT / "build-vision")
-    if nemo:
-        bdir = eng
     if not engine_ok:
         say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a card it had no code for; "
             "10-20 minutes, once) ..." if new_arch else
@@ -4364,18 +4372,25 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
                      f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DSTRATA_GGML_DIR={llama}",
                      *host_compiler_defs(True), *engine_defs(archs, toolkit),
                      *isa_floor_defs(floor, bdir, meta),
-                     *(["-DSTRATA_NEMOCHONK=ON", "-DSTRATA_NATIVE_EXPERTS=ON"] if nemo else [])],
+                     *(["-DSTRATA_NEMOCHONK=ON", "-DSTRATA_NATIVE_EXPERTS=ON"] if with_nemo else [])],
                     vcvars, "build-strata-cuda12.bat" if t12 else "build-strata.bat")
         if stale_binary(bdir / EXE):                      # #2054: the stamp below is written only for a binary of this source
             fail(f"the engine build finished without a new engine ({EXE} is version {binary_engine_version(bdir / EXE)}, "
                  f"this source is {source_version()}): the installed engine and its stamp are left as they were",
                  "the build folder " + str(bdir) + " may be configured for something else: delete it and run this again")
-        if not nemo:
-            shutil.copy2(bdir / EXE, eng / EXE)
-            if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
-                shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
-            elif (eng / KQ_LIB).exists():                     # an older one of another build would only be refused
-                (eng / KQ_LIB).unlink()
+        # Check that the newly built executable supports every previously
+        # installed family before replacing the shared one.
+        if with_nemo:
+            expected = {"qwen4exp", "nemochonk"}
+            if (eng / EXE).exists():
+                expected |= engine_families(eng)
+            if not expected <= engine_families(bdir):
+                fail("the new shared engine is missing a model family", "keep the installed executable and inspect the build options")
+        shutil.copy2(bdir / EXE, eng / EXE)
+        if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
+            shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
+        elif (eng / KQ_LIB).exists():                     # an older one of another build would only be refused
+            (eng / KQ_LIB).unlink()
     if not vision_ok:
         say("  Compiling the image encoder" + (" with CUDA (10-20 minutes, once) ..." if vision == "gpu" else " ..."))
         defs = [f"-DLLAMA_DIR={llama}", f"-DSTRATA_VISION_CUDA={'ON' if vision == 'gpu' else 'OFF'}",
@@ -4390,6 +4405,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     dirs = [str(d) for d in (bindir, bindir / "x64", bindir.parent / "lib64") if d.is_dir()]
     stamp.write_text(json.dumps({"source": "local", "version": source_version(), "archs": archs,
                                  "vision": vision, **({"toolkit": 12} if t12 else {}),
+                                 **({"nemochonk": True} if with_nemo else {}),
                                  "cuda_dirs": dirs, "src": src, "vision_src": vsrc if want_vision else None,
                                  **({"isa_floor": floor} if floor else {})}, indent=1))
     ok(f"engine compiled: {eng / EXE}")
@@ -5323,7 +5339,10 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
     """keep: settings given on this start that the model keeps from now on (--host, --api-key, --draft-vocab,
     --vram-reserve-mib)."""
     cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
-    missing = [p for p in [cfg["exe"], *[a for a in cfg["args"] if a.endswith(".gguf")]] if not Path(p).exists()]
+    # A legacy Nano executable can be absent after migrating to the shared engine.
+    # ensure_engine_for below validates/builds and binds the shared executable.
+    paths = ([] if cfg.get("arch") == "nemochonk" else [cfg["exe"]]) + [a for a in cfg["args"] if a.endswith(".gguf")]
+    missing = [p for p in paths if not Path(p).exists()]
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
     keep = {k: v for k, v in (keep or {}).items() if v is not None}
@@ -5772,7 +5791,20 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     if cfg.get("arch") == "nemochonk":
         if len(cards) != 1:
             fail("NemoChonk currently supports one CUDA GPU", "rerun setup with one --gpu")
-        return cfg   # do not redirect Nano to the shared installed engine
+        eng = engine_dir(tk)
+        if not (eng / EXE).exists() or "nemochonk" not in engine_families(eng) or not engine_runs_on(cards[0], tk):
+            eng = build_engine(cards[0], "none", yes, get_llama_cpp(), toolkit=tk, nemo=True)
+        if "nemochonk" not in engine_families(eng):
+            fail("the shared engine does not support NemoChonk", "run setup with --build")
+        if Path(cfg["exe"]) != eng / EXE:
+            cfg["exe"] = str(eng / EXE)
+            meta_path = eng / "BUILD.json"
+            if meta_path.exists():
+                dirs = json.loads(meta_path.read_text(encoding="utf-8")).get("cuda_dirs") or []
+                cfg["lib_dirs"] = dirs + [d for d in cfg.get("lib_dirs") or [] if d not in dirs]
+            write_config(cfg_path, cfg)
+            ok("NemoChonk now uses the shared Strata engine")
+        return cfg
     if tk == 13 and any(int(g["arch"]) < CUDA13_MIN_ARCH for g in cards):
         return use_cuda12(cards, cfg_path, cfg, yes)
     missing = [g for g in cards if not (engine_runs_on(g) if tk == 13 else engine_runs_on(g, tk))]
@@ -6109,7 +6141,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     the rest on the CPU), so there is no pack, profile or RAM budget to choose."""
     fam = OWN_PATH_FAMILIES[family]
     if family == "nemochonk":
-        a.family = family   # interactive choice takes the dedicated native build path too
+        a.family = family   # interactive choice requests Nemo support in the shared build
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")

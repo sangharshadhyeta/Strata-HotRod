@@ -17,7 +17,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=root / "strata-nemochonk-iq3_s.json")
-    ap.add_argument("--exe", type=Path, default=root / "build-hotrod-nano" / "strata")
+    ap.add_argument("--exe", type=Path, default=root / "build" / "strata")
     ap.add_argument("--kv", choices=["f32", "fp16", "int8", "q4_0", "k8v4"])
     ap.add_argument("--reserve", type=int)
     args = ap.parse_args()

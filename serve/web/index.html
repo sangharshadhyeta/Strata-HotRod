@@ -345,6 +345,10 @@
       <label class="st-label" for="s-topk">Top-k <output id="o-topk"></output></label>
       <input class="st-slider" type="range" id="s-topk" min="1" max="64" step="1">
     </div>
+    <div class="st-field" id="s-minp-row" hidden>
+      <label class="st-label" for="s-minp">Min-p</label>
+      <input class="st-input" type="number" id="s-minp" min="0" max="1" step="0.001" required>
+    </div>
     <div class="st-field">
       <label class="st-label" for="s-max"><span data-i18n="drawer.maxTokens">Max tokens</span> <output data-i18n="drawer.maxTokensNote">empty = until done</output></label>
       <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="Until done" data-i18n-placeholder="drawer.untilDone">

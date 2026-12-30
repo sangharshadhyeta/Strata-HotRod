@@ -41,6 +41,7 @@
 #include <set>
 #include <mutex>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -117,6 +118,7 @@ bool dense_mmq(PrefillKernel k, int type, bool ffn) {
 }
 constexpr int EOS = 2;         // </s>
 constexpr int kHistMax = 512;
+constexpr int kFullSampleBlocks = 256;
 constexpr size_t kQ8Bytes = 256 * 1024;
 
 using Clock = std::chrono::steady_clock;
@@ -190,6 +192,83 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
         __syncthreads();
     }
     return sh[0];
+}
+
+// Nemo's usual card settings require sampling from the entire vocabulary, not
+// the common 64-candidate fast sampler. Gumbel-max is categorical sampling
+// without sorting or copying logits to the host. The token-keyed counter also
+// gives a stable seed independently of launch configuration.
+__host__ __device__ inline uint64_t sample_hash(uint64_t seed, uint64_t step, uint64_t tok) {
+    uint64_t x = seed ^ (step * 0x9e3779b97f4a7c15ULL) ^ (tok * 0xd6e8feb86659fd93ULL);
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+__host__ __device__ inline float sample_uniform(uint64_t seed, uint64_t step, int tok) {
+    return ((float)(sample_hash(seed, step, (uint64_t)tok) >> 41) + 0.5f) * (1.f / 8388608.f);
+}
+__global__ void k_full_max(const float* logits, float* maxima) {
+    __shared__ float sh[256];
+    float v = -INFINITY;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < VOCAB; i += gridDim.x * blockDim.x)
+        if (isfinite(logits[i])) v = fmaxf(v, logits[i]);
+    sh[threadIdx.x] = v;
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (threadIdx.x < off) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + off]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) maxima[blockIdx.x] = sh[0];
+}
+__device__ inline bool sample_better(float a, int ia, float b, int ib) {
+    return ia >= 0 && (ib < 0 || a > b || (a == b && ia < ib));
+}
+__global__ void k_full_sample(const float* logits, const float* maxima, float* scores, int32_t* ids,
+                              float temperature, float min_p, uint64_t seed, uint64_t step) {
+    __shared__ float sh[256];
+    __shared__ int si[256];
+    const int lane = threadIdx.x;
+    sh[lane] = maxima[lane];
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (lane < off) sh[lane] = fmaxf(sh[lane], sh[lane + off]);
+        __syncthreads();
+    }
+    const float mx = sh[0];
+    const float threshold = min_p > 0.f ? mx + logf(min_p) : -INFINITY;
+    float best = -INFINITY;
+    int id = -1;
+    for (int i = blockIdx.x * blockDim.x + lane; i < VOCAB; i += gridDim.x * blockDim.x) {
+        const float x = logits[i];
+        if (!isfinite(x) || x < threshold) continue;
+        const float u = sample_uniform(seed, step, i);
+        const float v = (x - mx) / temperature - logf(-logf(u));
+        if (sample_better(v, i, best, id)) { best = v; id = i; }
+    }
+    __syncthreads(); // all lanes have read the global maximum from sh[0]
+    sh[lane] = best; si[lane] = id;
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (lane < off && sample_better(sh[lane + off], si[lane + off], sh[lane], si[lane])) {
+            sh[lane] = sh[lane + off]; si[lane] = si[lane + off];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) { scores[blockIdx.x] = sh[0]; ids[blockIdx.x] = si[0]; }
+}
+__global__ void k_full_pick(const float* scores, const int32_t* ids, int32_t* out) {
+    __shared__ float sh[256];
+    __shared__ int si[256];
+    const int i = threadIdx.x;
+    sh[i] = scores[i]; si[i] = ids[i];
+    __syncthreads();
+    for (int off = 128; off; off >>= 1) {
+        if (i < off && sample_better(sh[i + off], si[i + off], sh[i], si[i])) {
+            sh[i] = sh[i + off]; si[i] = si[i + off];
+        }
+        __syncthreads();
+    }
+    if (i == 0) out[0] = si[0];
 }
 
 // One block per token row: x = sum_i r[i] * streams[i]; RMSNorm with w.
@@ -1692,6 +1771,101 @@ struct Sampling {
     unsigned long long seed = 0;
 };
 
+// Arbitrary top-k, top-p and long penalty windows: only the uncommon path
+// stages logits to the host. The order matches HotRod's shared sampler.
+int sample_full_host(std::vector<float>& logits, const Sampling& p, uint64_t step,
+                     const std::vector<int32_t>& hist) {
+    const size_t take = p.last_n < 0 ? hist.size() : std::min(hist.size(), (size_t)p.last_n);
+    if (take && (p.repeat != 1.f || p.freq != 0.f || p.present != 0.f)) {
+        std::map<int32_t, int> freq;
+        for (size_t i = hist.size() - take; i < hist.size(); ++i)
+            if (hist[i] >= 0 && (size_t)hist[i] < logits.size()) ++freq[hist[i]];
+        for (const auto& kv : freq) {
+            float& x = logits[(size_t)kv.first];
+            x = x <= 0.f ? x * p.repeat : x / p.repeat;
+            x -= (float)kv.second * p.freq + p.present;
+        }
+    }
+    std::vector<int> ids;
+    ids.reserve(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i) if (std::isfinite(logits[i])) ids.push_back((int)i);
+    if (ids.empty()) return -1;
+    auto better = [&](int a, int b) { return logits[a] != logits[b] ? logits[a] > logits[b] : a < b; };
+    const int max_id = *std::min_element(ids.begin(), ids.end(), better);
+    if (p.temperature <= 0.f || p.top_k == 1) return max_id;
+    const float mx = logits[max_id];
+    if (p.top_k > 0 && (size_t)p.top_k < ids.size()) {
+        std::nth_element(ids.begin(), ids.begin() + p.top_k, ids.end(), better);
+        ids.resize(p.top_k);
+    }
+    if (p.top_p < 1.f) {
+        std::sort(ids.begin(), ids.end(), better);
+        double sum = 0., cum = 0.;
+        for (int id : ids) sum += std::exp((double)logits[id] - mx);
+        size_t keep = 0;
+        do {
+            cum += std::exp((double)logits[ids[keep++]] - mx);
+        } while (keep < ids.size() && cum < (double)p.top_p * sum);
+        ids.resize(keep);
+    }
+    const float threshold = p.min_p > 0.f ? mx + std::log(p.min_p) : -INFINITY;
+    int chosen = max_id;
+    float best = -INFINITY;
+    for (int id : ids) {
+        if (logits[id] < threshold) continue;
+        const float u = sample_uniform(p.seed, step, id);
+        const float v = (logits[id] - mx) / p.temperature - std::log(-std::log(u));
+        if (v > best || (v == best && id < chosen)) { best = v; chosen = id; }
+    }
+    return chosen;
+}
+
+// No model weights needed: prove the default path can choose beyond the
+// old 64-candidate limit, and that min-p / arbitrary top-k boundaries hold.
+int test_nemo_sampling() {
+    std::vector<float> logits(VOCAB, -INFINITY);
+    for (int i = 0; i < 256; ++i) logits[i] = 0.f;
+    float* d = dalloc_t<float>(VOCAB);
+    float* mx = dalloc_t<float>(kFullSampleBlocks);
+    float* sc = dalloc_t<float>(kFullSampleBlocks);
+    int32_t* ids = dalloc_t<int32_t>(kFullSampleBlocks);
+    int32_t* out = dalloc_t<int32_t>(1);
+    CK(cudaMemcpy(d, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto draw = [&](float minp, uint64_t step) {
+        k_full_max<<<kFullSampleBlocks, 256>>>(d, mx);
+        k_full_sample<<<kFullSampleBlocks, 256>>>(d, mx, sc, ids, 1.f, minp, 12345, step);
+        k_full_pick<<<1, 256>>>(sc, ids, out);
+        CK(cudaGetLastError());
+        int32_t id = -1;
+        CK(cudaMemcpy(&id, out, sizeof(id), cudaMemcpyDeviceToHost));
+        return id;
+    };
+    bool ok = true, wide = false, host_wide = false;
+    Sampling p; p.temperature = 1.f; p.top_k = 128; p.seed = 12345;
+    for (int i = 0; i < 32; ++i) {
+        const int id = draw(0.005f, i);
+        ok &= id >= 0 && id < 256;
+        wide |= id >= 64;
+        const int hid = sample_full_host(logits, p, i, {});
+        ok &= hid >= 0 && hid < 128;
+        host_wide |= hid >= 64;
+    }
+    for (int i = 0; i < 256; ++i) logits[i] = i >= 100 && i < 130 ? 0.f : -3.f;
+    CK(cudaMemcpy(d, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    for (int i = 0; i < 32; ++i) {
+        const int id = draw(0.5f, i);
+        ok &= id >= 100 && id < 130;
+    }
+    Sampling greedy; greedy.repeat = 2.f; greedy.last_n = -1;
+    std::vector<float> tiny{5.f, 4.f, 1.f};
+    ok &= sample_full_host(tiny, greedy, 0, {0}) == 1;
+    CK(cudaFree(d)); CK(cudaFree(mx)); CK(cudaFree(sc)); CK(cudaFree(ids)); CK(cudaFree(out));
+    ok &= wide && host_wide;
+    std::fprintf(stderr, "nemochonk: full-vocab sampling %s (GPU >64=%s, host >64=%s)\n",
+                 ok ? "PASS" : "FAIL", wide ? "yes" : "no", host_wide ? "yes" : "no");
+    return ok ? 0 : 2;
+}
+
 struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
@@ -1727,6 +1901,8 @@ struct Engine {
     // Per-shape probe is cached because fits() examines device configurations.
     std::map<std::tuple<int,int,int,bool>, bool> mmq_fit;
     int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
+    float *d_sample_max = nullptr, *d_sample_scores = nullptr;
+    int32_t* d_sample_ids = nullptr;
 
     // host scratch
     std::vector<float> h_streams, h_router, h_latent, h_combine, h_scores, h_logits, h_route_w;
@@ -1805,6 +1981,7 @@ struct Engine {
     int32_t* p_flags = nullptr;       // pinned: one publish flag per token of a prompt chunk
     void** p_tab = nullptr;
     int p_tab_next = 0;
+    bool p_tab_wrapped = false;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
     // Prompt-chunk GPU experts: the chunk's T*10 selections grouped by expert (m distinct resident experts, up
     // to TMAX columns each): up/dn pointers, per-expert column count, activation rows (tokens for the up, compact
@@ -1923,6 +2100,9 @@ struct Engine {
         d_ids = dalloc_t<int32_t>((size_t)TMAX * IDX_TOPK);
         d_counts = dalloc_t<int32_t>(TMAX);
         d_samp_out = dalloc_t<int32_t>(1);
+        d_sample_max = dalloc_t<float>(kFullSampleBlocks);
+        d_sample_scores = dalloc_t<float>(kFullSampleBlocks);
+        d_sample_ids = dalloc_t<int32_t>(kFullSampleBlocks);
         d_hist = dalloc_t<int32_t>(kHistMax);
 
         h_streams.resize((size_t)TMAX * 3 * H);
@@ -2155,6 +2335,8 @@ struct Engine {
         SlotLayer& sl = slots[li];
         if (!sl.base) return;
         for (int k = 0; k < n; ++k) {
+            if (ids[k] < 0 || ids[k] >= NE)
+                throw std::runtime_error("nemochonk: router expert id out of range");
             const int slot = sl.slot_of[(size_t)ids[k]];
             if (slot >= 0 && sl.ready[(size_t)slot]) sl.last_use[(size_t)slot] = token_no;
         }
@@ -2163,6 +2345,7 @@ struct Engine {
     int slot_for(int li, int e) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return -1;
+        if (e < 0 || e >= NE) throw std::runtime_error("nemochonk: router expert id out of range");
         if (adaptive_cache) {
             if (token_no - sl.last_decay >= 64) {
                 for (auto& h : sl.heat) h >>= 1;
@@ -2177,6 +2360,8 @@ struct Engine {
         }
         const int s = sl.slot_of[(size_t)e];
         if (s >= 0) {
+            if (s >= n_slots || sl.slot_expert[(size_t)s] != e)
+                throw std::runtime_error("nemochonk: inconsistent expert residency mapping");
             if (sl.ready[(size_t)s]) {
                 sl.last_use[(size_t)s] = token_no;
                 return s;
@@ -2257,12 +2442,13 @@ struct Engine {
             }
             uint8_t* st = p_stage + (size_t)b * p_stage_stride;
             std::memcpy(st, L.up_exps.h + (size_t)r.e * ub, ub);
+            std::memset(st + ub, 0, ub_a - ub);
             std::memcpy(st + ub_a, L.down_exps.h + (size_t)r.e * db, db);
+            std::memset(st + ub_a + db, 0, sl.stride - ub_a - db);
             uint8_t* dst = sl.base + (size_t)r.s * sl.stride;
             // an evicted slot may still be read by the prior tokens' graphs: start the copy after them
             if (r.evict) CK(cudaStreamWaitEvent(copy_stream, ev_slot_free));
-            CK(cudaMemcpyAsync(dst + sl.up_off, st, ub, cudaMemcpyHostToDevice, copy_stream));
-            CK(cudaMemcpyAsync(dst + sl.dn_off, st + ub_a, db, cudaMemcpyHostToDevice, copy_stream));
+            CK(cudaMemcpyAsync(dst, st, sl.stride, cudaMemcpyHostToDevice, copy_stream));
             // two events on the same copy_stream: the worker's own (to know when staging slot b is free) and
             // the one handed to drain_admissions (which orders the compute stream and owns its lifetime)
             cudaEvent_t ev = nullptr;
@@ -2308,9 +2494,17 @@ struct Engine {
             }
             CK(state);
             CK(cudaStreamWaitEvent(stream, a.ev));
-            uint8_t* base = slots[a.li].base + (size_t)a.s * slots[a.li].stride;
+            SlotLayer& sl = slots[a.li];
+            if (a.s < 0 || a.s >= n_slots || a.e < 0 || a.e >= NE ||
+                sl.slot_of[(size_t)a.e] != a.s || sl.slot_expert[(size_t)a.s] != a.e)
+                throw std::runtime_error("nemochonk: stale expert admission");
+            uint8_t* base = sl.base + (size_t)a.s * sl.stride;
+            // A large warm profile can publish more than kTabRing entries. Never
+            // overwrite pinned source pointers while an earlier H2D is outstanding.
+            if (p_tab_next == 0 && p_tab_wrapped) CK(cudaStreamSynchronize(stream));
             const int t = p_tab_next;
             p_tab_next = (p_tab_next + 1) % kTabRing;
+            if (p_tab_next == 0) p_tab_wrapped = true;
             p_tab[2 * t + 0] = base + slots[a.li].up_off;
             p_tab[2 * t + 1] = base + slots[a.li].dn_off;
             CK(cudaMemcpyAsync(d_up_tab[a.li] + a.e, &p_tab[2 * t + 0], sizeof(void*), cudaMemcpyHostToDevice, stream));
@@ -3269,12 +3463,34 @@ struct Engine {
     }
 
     int pick(const Sampling& smp, int step, const std::vector<int32_t>& hist) {
+        const bool penalties = smp.last_n != 0 && (smp.repeat != 1.f || smp.freq != 0.f || smp.present != 0.f);
+        const bool full = smp.top_k <= 0 || smp.top_k >= VOCAB;
+        if (smp.temperature > 0.f && full && smp.top_p >= 1.f && !penalties) {
+            k_full_max<<<kFullSampleBlocks, 256, 0, stream>>>(d_logits, d_sample_max);
+            k_full_sample<<<kFullSampleBlocks, 256, 0, stream>>>(d_logits, d_sample_max, d_sample_scores,
+                d_sample_ids, smp.temperature, smp.min_p, smp.seed, (uint64_t)step);
+            k_full_pick<<<1, 256, 0, stream>>>(d_sample_scores, d_sample_ids, d_samp_out);
+            int32_t tok = -1;
+            CK(cudaMemcpyAsync(&tok, d_samp_out, sizeof(tok), cudaMemcpyDeviceToHost, stream));
+            CK(cudaStreamSynchronize(stream));
+            if (tok < 0) throw std::runtime_error("nemochonk: sampling has no finite logits");
+            return tok;
+        }
+        // Keep the common GPU fast path for greedy / explicitly small top-k.
+        // No silent clamp: wider top-k and full-vocabulary nucleus use the host path.
+        if ((smp.temperature > 0.f && (smp.top_k <= 0 || smp.top_k > 64)) ||
+            (penalties && (smp.last_n < 0 || smp.last_n > kHistMax))) {
+            copy_logits_host();
+            const int tok = sample_full_host(h_logits, smp, (uint64_t)step, hist);
+            if (tok < 0) throw std::runtime_error("nemochonk: sampling has no finite logits");
+            return tok;
+        }
         K::SamplerParams sp;
         sp.temperature = smp.temperature;
         sp.top_p = smp.top_p;
         sp.min_p = smp.min_p;
         sp.top_k = smp.top_k > 0 ? std::min(smp.top_k, 64) : 64;
-        sp.penalty_last_n = smp.last_n > 0 ? std::min(smp.last_n, kHistMax) : 0;
+        sp.penalty_last_n = penalties && smp.last_n > 0 ? smp.last_n : 0;
         sp.penalty_repeat = smp.repeat;
         sp.penalty_freq = smp.freq;
         sp.penalty_present = smp.present;
@@ -3736,6 +3952,19 @@ struct Serve {
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
         }
+        if (!std::isfinite(smp.temperature) || smp.temperature < 0.f ||
+            !std::isfinite(smp.top_p) || smp.top_p <= 0.f || smp.top_p > 1.f ||
+            !std::isfinite(smp.min_p) || smp.min_p < 0.f || smp.min_p > 1.f ||
+            smp.top_k < 0 || smp.top_k > VOCAB || smp.last_n < -1 ||
+            !std::isfinite(smp.repeat) || smp.repeat <= 0.f ||
+            !std::isfinite(smp.freq) || !std::isfinite(smp.present)) {
+            err("invalid NemoChonk sampling parameters");
+            return;
+        }
+        if (smp.temperature > 0.f && !smp.seed) {
+            std::random_device rng;
+            smp.seed = ((uint64_t)rng() << 32) | rng();
+        }
         if (geni) {
             err("vision (GENI) is not supported yet");
             return;
@@ -3818,7 +4047,10 @@ struct Serve {
 
     void run() {
         char buf[128];
-        std::snprintf(buf, sizeof buf, "INFO context=%d", E.ctx);
+        size_t cache_bytes = 0;
+        for (const auto& sl : E.slots) cache_bytes += (size_t)E.n_slots * sl.stride;
+        std::snprintf(buf, sizeof buf, "INFO arch=nemochonk context=%d expert_slots=%d expert_cache_mib=%zu",
+                      E.ctx, E.n_slots, cache_bytes >> 20);
         out(buf);
         std::snprintf(buf, sizeof buf, "READY %d stop", E.ctx);
         out(buf);
@@ -3878,7 +4110,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
-        bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false;
+        bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
         bool tiled_gdp = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
@@ -3916,6 +4148,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--test-exact-prefill") { test_prefill = true; test_exact = true; }
             else if (a == "--test-mmq-products") test_products = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
+            else if (a == "--test-nemo-sampling") test_sampling = true;
             else if (a == "--test-dsa-attn") test_attention = true;
             else if (a == "--dsa-attn") {
                 const std::string v = val();
@@ -3977,6 +4210,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
         }
         if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
+        if (test_sampling) return test_nemo_sampling();
         if (test_dsa) return test_dsa_topk();
         if (test_attention) return test_dsa_attention();
         if (test_prefill) {

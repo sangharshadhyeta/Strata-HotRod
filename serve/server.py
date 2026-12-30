@@ -1288,7 +1288,7 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, arch=None) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1297,9 +1297,12 @@ class StrataEngine:
         if isinstance(tp, (int, float)) and float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+        if isinstance(tk, int) and not isinstance(tk, bool):
+            if arch == "nemochonk":
+                # 0 / -1 disable top-k. A wide list is not the old 64-candidate sampler.
+                keys += f" top_k={0 if tk == -1 else tk}"
+            elif tk >= 0:
+                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1318,7 +1321,8 @@ class StrataEngine:
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
+            if isinstance(pln, int) and not isinstance(pln, bool) and (pln > 0 or
+                    (arch == "nemochonk" and pln in (-1, 0))):
                 keys += f" penalty_last_n={pln}"
             else:
                 keys += " penalty_last_n=64"
@@ -1762,7 +1766,7 @@ class StrataEngine:
         self._pp_reset()
         self.rb = None
         born = self.gen                                 # the engine process this request is sent to
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -2192,8 +2196,8 @@ class StrataEngine:
         # (the thinking budget's wrap-up) takes them, so its next prompt is exactly what the engine holds and is reused
         self.tail_ids = []
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))}"
         try:
             self._write_line(f"{head} {','.join(str(int(t)) for t in ids)}")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
@@ -4433,7 +4437,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, self.model_arch)
         if self.shared_path:
             try:
                 if self.shared:
@@ -5134,6 +5138,10 @@ class Service:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         defaults = {**model_card_sampling(self.model_arch, thinking), **self.sampling_defaults, **self.shared}
+        if self.model_arch == "nemochonk" and isinstance(sampling, dict) and sampling.get("penalty_last_n") is None:
+            rl = sampling.get("repeat_last_n")
+            if isinstance(rl, int) and not isinstance(rl, bool) and rl in (-1, 0):
+                sampling = {**sampling, "penalty_last_n": rl}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -6621,6 +6629,7 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
+                                 "arch": svc.model_arch,
                                  "image_generation": svc.images is not None,
                                  "efforts": svc.template.client_levels(),
                                  "loaded": svc.loaded(), "service": "strata"})
@@ -7802,7 +7811,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def clean_shared_defaults(d) -> dict:
+def clean_shared_defaults(d, arch=None) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -7823,9 +7832,14 @@ def clean_shared_defaults(d) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            lo, hi = (0, 262144) if arch == "nemochonk" else (1, 64)
+            if not number or not math.isfinite(value) or value != int(value) or not lo <= value <= hi:
+                raise ValueError(f"top_k: an integer {lo}..{hi}")
             value = int(value)
+        elif key == "min_p" and arch == "nemochonk":
+            if not number or not 0 <= value <= 1:
+                raise ValueError("min_p: 0..1")
+            value = float(value)
         elif key in ("seed", "max_tokens"):
             if not number or not math.isfinite(value) or value != int(value) or value <= 0:   # S-03: inf has no int()
                 raise ValueError(f"{key}: a positive integer")
@@ -7953,8 +7967,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            lo, hi = (0, 262144) if cfg.get("arch") == "nemochonk" else (1, 64)
+            if not number or not math.isfinite(value) or value != int(value) or not lo <= value <= hi:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: expected an integer {lo}..{hi}")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -7969,8 +7984,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not number or value != int(value) or value < 0:
-                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+            lo = -1 if cfg.get("arch") == "nemochonk" else 0
+            if not number or not math.isfinite(value) or value != int(value) or value < lo:
+                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected an integer >= {lo}")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
@@ -8090,8 +8106,8 @@ MODEL_CARD_SAMPLING = {
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
     # NemoChonk Nano 95B-A7B: the card's recommended sampling (temperature 1.0, top-p 1.0, min-p 0.005, top-k off)
-    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}},
 }
 
 
@@ -8472,7 +8488,7 @@ def main() -> int:
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
+            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")), svc.model_arch)
             if svc.shared:
                 print("[strata] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
