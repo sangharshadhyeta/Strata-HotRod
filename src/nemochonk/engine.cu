@@ -1001,6 +1001,8 @@ bool load_model(const std::string& path, Model& m, std::string& err) {
             e.stride = (size_t)rows * e.row_bytes;
             if (t->shape.size() != 3 || (int64_t)t->shape[2] != NE)
                 throw std::runtime_error(name + ": expected 512 experts");
+            if ((int64_t)t->shape[0] != cols || (int64_t)t->shape[1] != rows)
+                throw std::runtime_error(name + ": bad expert shape");
             return e;
         };
         auto need = [&](const Mat& w, int n_in, int n_out, const char* what) {
@@ -2791,8 +2793,13 @@ struct Serve {
             }
         stop.store(false);
         const auto t0 = Clock::now();
-        const size_t reuse = E.match_prefix(ids);
+        // The held prefix: the state (KV rows, the recurrent GDP state) sits at E.pos.  It can only be continued
+        // when the new prompt extends it exactly; a shorter shared prefix would need a rewind the recurrent state
+        // cannot do, so it is a fresh start (position 0).
+        size_t reuse = E.match_prefix(ids);
+        if (reuse < (size_t)E.pos) reuse = 0;
         if (reuse == 0) E.reset();
+        E.pos = (int)reuse;
         const int64_t fresh = (int64_t)ids.size() - (int64_t)reuse;
         E.live.resize(reuse);
         E.live.insert(E.live.end(), ids.begin() + (long)reuse, ids.end());
@@ -2835,6 +2842,7 @@ struct Serve {
                 break;
             }
             E.process(&tok, 1, nullptr);
+            E.live.push_back(tok);   // the state now holds it: the next prompt can extend this prefix
         }
         const double decode_ms = ms_since(d0);
         char buf[256];

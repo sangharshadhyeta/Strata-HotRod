@@ -168,8 +168,13 @@ class Tokenizer:
         model = md.get("tokenizer.ggml.model")
         if model != "gpt2":
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
-        special = {k: int(md[k]) for k in md
-                   if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
+        # the short names the server and the templates use (bos_token, eos_token, ...), not the GGUF keys
+        short = {"bos_token_id": "bos", "eos_token_id": "eos", "unknown_token_id": "unk",
+                 "padding_token_id": "pad"}
+        special = {}
+        for k, v in md.items():
+            if k.startswith("tokenizer.ggml.") and k.endswith("_token_id"):
+                special[short.get(k[len("tokenizer.ggml."):], k)] = int(v)
         return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)

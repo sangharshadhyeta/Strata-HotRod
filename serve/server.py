@@ -62,9 +62,9 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            tool_choice_of, unmark_think_literals)
+from serve.frontend import (CALL_START, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+                            anthropic_tools, forced_call, images_of, literal_tags, mark_think_literals,
+                            openai_to_messages, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
@@ -3829,7 +3829,13 @@ class Service:
         # texts that stay text inside a message (the control tokens and the template's own reasoning markers)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()),
                                      extra=(getattr(template, "think_start", ""), getattr(template, "think_end", "")))
-        self.reasoning_close = "\n" + (getattr(template, "think_end", THINK_END) or THINK_END) + "\n\n"
+        if getattr(template, "call_style", "xml") == "mistral":
+            # [THINK]...[/THINK]answer: the close is the tag alone and the answer follows it directly
+            self.reasoning_close = getattr(template, "think_end", THINK_END) or THINK_END
+            self.reasoning_wrap_up = "\nI have thought about this long enough; time to give my answer." + self.reasoning_close
+        else:
+            self.reasoning_close = "\n" + (getattr(template, "think_end", THINK_END) or THINK_END) + "\n\n"
+            self.reasoning_wrap_up = REASONING_WRAP_UP
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -4973,7 +4979,8 @@ class Service:
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        thinking = kwargs.get("enable_thinking", True) is not False or not getattr(self.template, "thinking_off", True)
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -5144,7 +5151,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
                               think_start=getattr(self.template, "think_start", ""),
-                              think_end=getattr(self.template, "think_end", "") or THINK_END)
+                              think_end=getattr(self.template, "think_end", "") or THINK_END,
+                              call_start=getattr(self.template, "call_start", CALL_START))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -5517,9 +5525,10 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = (force or "") if closed_itself else REASONING_WRAP_UP + (force or "")
+                            text = (force or "") if closed_itself else self.reasoning_wrap_up + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = force if getattr(self.template, "call_style", "xml") == "mistral" else \
+                                "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
@@ -7185,7 +7194,7 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
+            force = forced_call(req.get("tool_choice"), tools, svc.template.call_style)   # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
@@ -7441,7 +7450,7 @@ def make_handler(svc: Service):
             callable_tools, _deferred = anthropic_tools(req)   # #4663: the deferred tools are callable, though unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = callable_tools = None
-            force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            force = forced_call(req.get("tool_choice"), tools, svc.template.call_style)   # "any" / {"type": "tool", "name": N}
             max_new = output_limit(req.get("max_tokens") or 0)         # 0/-1: the rest of the context
             if warm:
                 max_new = 1                                   # 20 Oct: a warm reads the prompt and stops after one token
@@ -8285,8 +8294,9 @@ def main() -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     special = {}
-    for key in ("bos", "eos", "unk"):
-        idx = (getattr(tok, "special_ids", None) or {}).get(key)
+    sids = getattr(tok, "special_ids", None) or {}
+    for key, gguf in (("bos", "bos_token_id"), ("eos", "eos_token_id"), ("unk", "unknown_token_id")):
+        idx = sids.get(key, sids.get("tokenizer.ggml." + gguf))   # short name, or the GGUF key of older packs
         toks = getattr(tok, "tokens", None)
         if isinstance(idx, int) and toks and 0 <= idx < len(toks):
             special[key + "_token"] = toks[idx]

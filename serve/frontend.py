@@ -74,12 +74,21 @@ class ChatTemplate:
             self.think_start, self.think_end = "[THINK]", "[/THINK]"
         else:
             self.think_start, self.think_end = "", "</think>"
+        # the tool-call syntax the template writes: [TOOL_CALLS]name[ARGS]{json} (Mistral/Tekken v15) or the XML
+        # <tool_call><function=NAME>...</function></tool_call>; a template reading tool.function.* wants the
+        # OpenAI-shaped tool definitions, a flat one tool.name
+        if "[TOOL_CALLS]" in self.source:
+            self.call_style, self.call_start = "mistral", "[TOOL_CALLS]"
+        else:
+            self.call_style, self.call_start = "xml", CALL_START
+        self.tools_wrapped = "tool.function" in self.source
         self.template = env.from_string(self.source)
         # the tokenizer's own special-token strings (bos_token / eos_token / unk_token): a template that names
         # them (Mistral/Tekken templates start with {{ bos_token }}) gets the real strings instead of ""
         self.special = dict(special or {})
         self.caps = self._detect_caps()
         self.efforts = self._detect_efforts()
+        self.thinking_off = self._detect_thinking_off()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -90,13 +99,20 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
         level = kwargs.get("reasoning_effort")
-        if kwargs.get("enable_thinking") is False and not level and "none" in self.efforts:
-            # a template whose only way to turn thinking off is reasoning_effort="none" (Mistral's v15 style)
-            kwargs["reasoning_effort"] = "none"
+        if kwargs.get("enable_thinking") is False and not level:
+            if "none" in self.efforts:
+                # a template whose only way to turn thinking off is reasoning_effort="none" (Mistral's v15 style)
+                kwargs["reasoning_effort"] = "none"
+            elif not self.thinking_off and self.efforts:
+                # the template only takes low/high/max: the lowest level it takes is the closest thing
+                kwargs["reasoning_effort"] = self._lowest_effort()
         elif level is not None and self.efforts and level not in self.efforts:
             # The template does not take this level (a model card may ship xhigh/high/low/off with no medium):
             # render with the closest level it does take, rather than failing the request.
             kwargs["reasoning_effort"] = self._nearest_effort(level)
+        if tools and self.tools_wrapped:
+            tools = [t if (isinstance(t, dict) and t.get("type") == "function" and isinstance(t.get("function"), dict))
+                     else {"type": "function", "function": t} for t in tools]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **{**self.special, **kwargs})
 
@@ -122,17 +138,34 @@ class ChatTemplate:
         ranked = sorted(levels, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
         return ranked[0]
 
+    def _lowest_effort(self) -> str:
+        """The accepted thinking level with the least thinking (for a template that cannot turn thinking off)."""
+        levels = [e for e in self.efforts if e in EFFORT_ORDER]
+        return min(levels, key=EFFORT_ORDER.index) if levels else "low"
+
+    def _detect_thinking_off(self) -> bool:
+        """Whether enable_thinking=False changes the rendered prompt: a template that only takes low/high/max
+        (NemoChonk) cannot turn thinking off."""
+        user = {"role": "user", "content": "strata_effort_probe"}
+        try:
+            base = self.template.render(messages=[user], tools=None, add_generation_prompt=True)
+            off = self.template.render(messages=[user], tools=None, add_generation_prompt=True, enable_thinking=False)
+        except Exception:                # noqa: BLE001
+            return True
+        return off != base
+
     def client_levels(self) -> list[str]:
-        """The thinking levels a client (the web page) offers for this template: "none" (off) plus each accepted
-        effort under its client name (xhigh shows as high, max as max), in ascending order."""
-        names = ["none"]
+        """The thinking levels a client (the web page) offers for this template: "none" (off) when the template
+        can turn thinking off, plus each accepted effort under its client name (xhigh shows as high, max as max),
+        in ascending order."""
+        names = ["none"] if self.thinking_off else []
         for lv in ("low", "medium", "high", "xhigh", "max"):
             if lv in self.efforts:
                 c = "high" if lv == "xhigh" else lv
                 if c not in names:
                     names.append(c)
-        if len(names) == 1:                # a template without reasoning_effort: the fixed four as before
-            return ["none", "low", "medium", "high"]
+        if len(names) <= 1:                # a template without reasoning_effort: the fixed set as before
+            return (["none"] if self.thinking_off else []) + ["low", "medium", "high"]
         return names
 
     def _detect_caps(self) -> dict[str, bool]:
@@ -163,10 +196,14 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
-            bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
-                                prompt, re.S)
             try:
-                parsed = [parse_tool_call(body) for body in bodies]
+                if self.call_style == "mistral":
+                    found = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^}]*\})", prompt)
+                    parsed = [ToolCall(name=nm, arguments=json.loads(js)) for nm, js in found]
+                else:
+                    bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
+                                        prompt, re.S)
+                    parsed = [parse_tool_call(body) for body in bodies]
             except ValueError:
                 return False
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
@@ -174,8 +211,9 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
+        tool_markers = ("[AVAILABLE_TOOLS]",) if self.call_style == "mistral" else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description") + tool_markers),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -865,28 +903,76 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
-def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
+def forced_call(tool_choice, tools: list[dict] | None, style: str = "xml") -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  A value it cannot honour (an
     unknown shape, a name that is not one of the tools, "required" with no tools) is logged and acts as "auto",
-    not a 400: a client's odd choice must not stop its request.  "none" is handled by the caller (no tools)."""
+    not a 400: a client's odd choice must not stop its request.  "none" is handled by the caller (no tools).
+    `style`: "xml" (`<tool_call><function=NAME>`) or "mistral" (`[TOOL_CALLS]NAME[ARGS]`)."""
     kind, name = tool_choice_of(tool_choice)
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):
         return None
     if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
         kind, name = "named", next(iter(names))
-    if kind == "required" and names:
-        return CALL_START + "\n<function="
-    if kind == "named" and name in names:
-        return CALL_START + f"\n<function={name}>\n"
+    if style == "mistral":
+        if kind == "required" and names:
+            return "[TOOL_CALLS]"
+        if kind == "named" and name in names:
+            return f"[TOOL_CALLS]{name}{MISTRAL_ARGS}"
+    else:
+        if kind == "required" and names:
+            return CALL_START + "\n<function="
+        if kind == "named" and name in names:
+            return CALL_START + f"\n<function={name}>\n"
     print(f"[strata] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
     return None
 
 
 PARAM_START = "<parameter="
+MISTRAL_ARGS = "[ARGS]"
+
+
+def _json_value_end(text: str) -> tuple[int, object]:
+    """(end, value) of the JSON value at the start of `text` (leading whitespace skipped): `end` is just past it,
+    or -1 while the value is not complete yet.  Objects/arrays/strings are scanned with string and escape state;
+    a bare scalar ends at the first whitespace or comma."""
+    s = text.lstrip()
+    start = len(text) - len(s)
+    if not s:
+        return -1, None
+    if s[0] in "{[\"":
+        depth, instr, esc = 0, False, False
+        for k, ch in enumerate(s):
+            if instr:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
+                continue
+            if ch == '"':
+                instr = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return start + k + 1, json.loads(s[:k + 1])
+                    except ValueError:
+                        return start + k + 1, None
+        return -1, None
+    m = re.match(r"[^\s,\]}]+", s)
+    if not m:
+        return -1, None
+    try:
+        return start + m.end(), json.loads(m.group(0))
+    except ValueError:
+        return start + m.end(), None
 
 
 def function_end(text: str) -> int:
@@ -987,7 +1073,8 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, think_start: str = "", think_end: str = THINK_END):
+                 recover: bool = False, think_start: str = "", think_end: str = THINK_END,
+                 call_start: str = CALL_START):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -996,6 +1083,8 @@ class OutputParser:
         self.think_start = think_start
         self.think_end = think_end
         self.seen_think_start = not think_start
+        # the tool-call opener: [TOOL_CALLS]name[ARGS]{json} (Mistral/Tekken v15) or <tool_call> (XML)
+        self.call_start = call_start
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
@@ -1397,7 +1486,13 @@ class OutputParser:
                 self.buf = self.buf[i + len(self.think_end):]
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+            elif self.state == "mcall":
+                out += self._mistral_content()
+                return out
             elif self.state == "content":
+                if self.call_start != CALL_START:
+                    out += self._mistral_content()
+                    return out
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
@@ -1531,12 +1626,59 @@ class OutputParser:
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
 
+    def _mistral_content(self) -> list[Event]:
+        """The content state for the Mistral/Tekken v15 tool-call syntax: `[TOOL_CALLS]name[ARGS]{json}` (one or
+        more calls back to back, the arguments a JSON object or string).  Holds a partial marker, the name until
+        [ARGS], and the JSON until it closes."""
+        out: list[Event] = []
+        cs = self.call_start
+        while True:
+            if self.lead:
+                stripped = self.buf.lstrip("\n")
+                if not stripped:
+                    self.buf = ""
+                    return out
+                self.buf, self.lead = stripped, False
+            if self.state == "mcall":
+                ai = self.buf.find(MISTRAL_ARGS)
+                if ai < 0:
+                    if len(self.buf) > 128:          # not a call after all: back to content
+                        out.append(Event("content", self._track(cs + self.buf)))
+                        self.buf = ""
+                        self.state = "content"
+                    return out
+                name = self.buf[:ai].strip()
+                rest = self.buf[ai + len(MISTRAL_ARGS):]
+                end, value = _json_value_end(rest)
+                if end < 0:
+                    return out
+                args = value if isinstance(value, dict) else {"raw": rest[:end].strip()}
+                out.append(Event("tool_call", call=ToolCall(name=name, arguments=args)))
+                self.buf = rest[end:]
+                self.state = "content"
+                continue
+            i = self.buf.find(cs)
+            if i < 0:
+                j = len(self.buf) - self._hold(self.buf, (cs,))
+                if j > 0:
+                    out.append(Event("content", self._track(self.buf[:j])))
+                    self.buf = self.buf[j:]
+                return out
+            if i > 0:
+                out.append(Event("content", self._track(self.buf[:i])))
+            self.buf = self.buf[i + len(cs):]
+            self.state = "mcall"
+
     def finish(self, reason: str | None = None) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        if self.state == "mcall":               # a Mistral call cut off before its JSON closed: text, not a call
+            out.append(Event("content", self._track(self.call_start + self.buf)))
+            self.buf = ""
+            self.state = "content"
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
