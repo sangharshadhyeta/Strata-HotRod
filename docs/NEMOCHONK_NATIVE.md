@@ -51,9 +51,13 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   hundreds of admissions never waits for the worker; experts whose copy is still in flight run on the CPU).
   A slot is replaced least-recently-used on a second miss (the copy is ordered after the token that still reads
   it), so a real prompt keeps the hottest experts of each layer in VRAM.
-* **KV cache** (`--kv f32` default, `--kv f16` opt-in): the eight DSA layers keep K, V and the indexer row per
-  position (20.5 KB/token f32; 10.25 KB/token f16).  `f16` halves that VRAM and the bytes read per position by
-  `k_dsa_attn` and the indexer; the recurrent GDP state stays f32.  The logits change a little (rounding of the
+* **KV cache** (`--kv f32` default, `fp16`, `int8`, `q4_0`, `k8v4`): the eight DSA layers keep K (256), V (256)
+  and the indexer row (128) per position.  Bytes per token: f32 20.5 KB, fp16 10.25 KB, int8 5.44 KB (ggml q8_0
+  blocks of 32 for K, V and the indexer), q4_0 3.39 KB (K and V as ggml q4_0 blocks after the orthonormal
+  256-point Hadamard rotation: the query is rotated the same way and the attention output rotated back, so the
+  scores are unchanged; the indexer stays q8_0), k8v4 4.42 KB (int8 K for the attention scores, rotated q4_0 V, as
+  the main engine's k8v4).  The recurrent GDP state stays f32.  `fp16` is the About page's default word for
+  `--kv`; the engine's own default stays f32.  Quantized formats change the logits a little (rounding of the
   cached rows); the f32 path is byte-identical to before.
 * **CUDA graphs for decode** (T == 1; `--no-graph` turns them off): per MoE layer segment one graph
   (the previous MoE layer's tail, the non-MoE layers between, the next MoE layer up to the shared + grouped
@@ -143,7 +147,10 @@ does.  The model's chat template is the one embedded in the GGUF (Tekken v15: `[
 `[THINK]`, `[TOOL_CALLS]`), rendered by the server's Jinja renderer.
 
 The config keys (written by setup; `strata-nemochonk-<size>.json`): `exe`, `args` (`--native MODEL --max-context N
---prefill auto --pool-workers N`), `cwd`, `tokenizer`, `model_name`, `arch` (`"nemochonk"`), `log`, `port`.
+--prefill auto --pool-workers N`, plus `--kv int8|q4_0|k8v4` when setup was given `--kv`), `cwd`, `tokenizer`,
+`model_name`, `arch` (`"nemochonk"`), `log`, `port`.  The About page's engine switches are the Qwen engine's; for
+`arch` `"nemochonk"` the server offers only the ones this engine reads: `--prefill` (`auto`, `auto:N`, `N`), `--kv`
+and `--max-context`.
 
 For a model file you already have, the same steps by hand:
 
@@ -158,6 +165,6 @@ python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --p
 * No look-ahead; the prompt chunk's dense and expert kernels at 8 columns are activation-traffic bound (~2-3x
   slower per byte than the single-column decode kernels).
 * No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
-  (`GENI` refused), no quantized KV (f32 or f16 only).
+  (`GENI` refused).
 * Prompt chunk is at most 8 tokens (`--chunk N` 1..8; no tensor-core MMQ prompt path yet).
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).

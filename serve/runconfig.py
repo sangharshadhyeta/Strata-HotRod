@@ -282,11 +282,18 @@ def view(cfg: dict, path: str | Path) -> dict:
             "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
 
 
+# The About page's engine switches are the Qwen engine's (serve/engine_switches.py); the NemoChonk engine path
+# (arch "nemochonk", src/nemochonk/engine.cu) reads only these three of them.
+NEMOCHONK_ENGINE_KEYS = {"--prefill", "--max-context", "--kv"}
+
+
 def applies(key: str, cfg: dict) -> bool:
     """A switch that this engine reads (an arch-only switch is not offered for another model)."""
     arch = SWITCHES[key].get("arch")
     other = SWITCHES[key].get("not_arch")
     if other is not None and (cfg or {}).get("arch") == other:
+        return False
+    if "write" in SWITCHES[key] and (cfg or {}).get("arch") == "nemochonk" and key not in NEMOCHONK_ENGINE_KEYS:
         return False
     return arch is None or (cfg or {}).get("arch") == arch
 

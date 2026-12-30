@@ -125,6 +125,16 @@ class Install(unittest.TestCase):
         tok = [c for c in self.calls if c[0] == "run" and "strata_tokenizer.py" in " ".join(c[1])]
         self.assertEqual(len(tok), 1)
 
+    def test_kv_is_written_for_the_family(self):
+        gpu = {"index": 0, "count": 1, "vram_gb": 8.0, "name": "Test GPU"}
+        rc, out = run(setup.install_own_path,
+                      args(models_dir=str(self.root / "models"), model="IQ3_S", context=8192, kv="int8"),
+                      "nemochonk", gpu, False, [], 13, [], 8080, 64.0, None)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("does not use them", out)
+        a = self.cfg["args"]
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+
 
 if __name__ == "__main__":
     unittest.main()

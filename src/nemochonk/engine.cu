@@ -14,7 +14,9 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/q8_1_store.cuh"
 #include "strata/kernels/sampler.hpp"
 #include "strata/nemochonk/experts_cpu.hpp"
@@ -598,39 +600,169 @@ __global__ void k_ln(const float* x, const float* w, const float* b, float* y, i
     for (int i = tid; i < n; i += blockDim.x) y[i] = (x[i] - mean) * inv * w[i] + b[i];
 }
 
-// Append the K/V/indexer rows of a chunk to the layer's caches (pos0 on the device: capturable in a graph).  The
-// caches are f32, or f16 with --kv f16 (half the traffic in k_dsa_attn and half the VRAM).
+// ------------------------------------------------------------------------------------------------ KV formats
+// --kv f32 (default), fp16, int8, q4_0, k8v4.  Each DSA layer keeps per position a K row (256 values), a V row
+// (256) and an indexer row (128).  Bytes per row: f32 1024/1024/512, fp16 512/512/256; the quantized formats:
+//   int8 (2): K and V as 8 ggml q8_0 blocks (fp16 scale per 32 values, 34 B) -> 272 B, indexer 4 blocks -> 136 B
+//   q4_0 (3): K and V as 8 ggml q4_0 blocks (18 B) after the orthonormal 256-point Hadamard rotation (the query is
+//             rotated the same way and the attention output rotated back, so <Hq, Hk> = <q, k>) -> 144 B, indexer
+//             q8_0 -> 136 B
+//   k8v4 (4): int8 K (attention scores unrotated), rotated q4_0 V (as the main engine's k8v4) -> 272 + 144 B,
+//             indexer q8_0 -> 136 B
+struct KvQ8Block { uint16_t d; int8_t qs[32]; };    // 34 B, ggml block_q8_0 layout
+struct KvQ4Block { uint16_t d; uint8_t qs[16]; };   // 18 B, ggml block_q4_0 layout
+static_assert(sizeof(KvQ8Block) == 34, "KvQ8Block");
+static_assert(sizeof(KvQ4Block) == 18, "KvQ4Block");
+
+// One 32-value group in one warp (lane = element): q8_0, d = max|x| / 127, q = round(x / d).  Returns the fp16 scale bits.
+__device__ __forceinline__ uint16_t kv_q8_group(float x, int lane, int8_t& q) {
+    float amax = fabsf(x);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float d = amax / 127.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int qi = __float2int_rn(x * id);
+    q = (int8_t)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    (void)lane;
+    return strata::kernels::f16_from_f32(d);
+}
+
+// ggml's q4_0 group (the same as kv_q4.cu): d = (the value of largest |x|) / -8, q = clamp(trunc(x / d + 8.5), 0, 15).
+// Ties in |x| resolve to the larger value in every lane so all lanes agree on d.  `byte` is lane t's packed byte
+// for t < 16 (element t in the low nibble, t + 16 in the high one).
+__device__ __forceinline__ uint16_t kv_q4_group(float x, int lane, uint8_t& byte) {
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float d = mval / -8.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+    int qi = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = (uint8_t)(qi < 0 ? 0 : (qi > 15 ? 15 : qi));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    byte = (uint8_t)(qc | (qhi << 4));
+    (void)lane;
+    return strata::kernels::f16_from_f32(d);
+}
+
+// Write a 256-value row held as (lo = x[d], hi = x[128 + d]) by 128 threads (d = 0..127) at cache position `pos`.
+__device__ __forceinline__ void kv_write_row128(int mode, bool is_v, void* base, size_t pos, float lo, float hi,
+                                                int d) {
+    const int warp = d >> 5, lane = d & 31;
+    if (mode == 0) {
+        float* p = reinterpret_cast<float*>(base) + pos * 256;
+        p[d] = lo;
+        p[128 + d] = hi;
+    } else if (mode == 1) {
+        __half* p = reinterpret_cast<__half*>(base) + pos * 256;
+        p[d] = __float2half(lo);
+        p[128 + d] = __float2half(hi);
+    } else if (mode == 2 || (mode == 4 && !is_v)) {
+        KvQ8Block* blk = reinterpret_cast<KvQ8Block*>(reinterpret_cast<uint8_t*>(base) + pos * 272);
+        int8_t q0, q1;
+        const uint16_t d0 = kv_q8_group(lo, lane, q0), d1 = kv_q8_group(hi, lane, q1);
+        if (lane == 0) { blk[warp].d = d0; blk[warp + 4].d = d1; }
+        blk[warp].qs[lane] = q0;
+        blk[warp + 4].qs[lane] = q1;
+    } else {
+        KvQ4Block* blk = reinterpret_cast<KvQ4Block*>(reinterpret_cast<uint8_t*>(base) + pos * 144);
+        uint8_t b0, b1;
+        const uint16_t d0 = kv_q4_group(lo, lane, b0), d1 = kv_q4_group(hi, lane, b1);
+        if (lane == 0) { blk[warp].d = d0; blk[warp + 4].d = d1; }
+        if (lane < 16) { blk[warp].qs[lane] = b0; blk[warp + 4].qs[lane] = b1; }
+    }
+}
+
+// Indexer row (128 values) written by 128 threads (d = 0..127 holds x[d]).
+__device__ __forceinline__ void idx_write_row128(int mode, void* base, size_t pos, float x, int d) {
+    if (mode == 0) {
+        reinterpret_cast<float*>(base)[pos * 128 + d] = x;
+    } else if (mode == 1) {
+        reinterpret_cast<__half*>(base)[pos * 128 + d] = __float2half(x);
+    } else {
+        KvQ8Block* blk = reinterpret_cast<KvQ8Block*>(reinterpret_cast<uint8_t*>(base) + pos * 136);
+        int8_t q;
+        const uint16_t db = kv_q8_group(x, d & 31, q);
+        if ((d & 31) == 0) blk[d >> 5].d = db;
+        blk[d >> 5].qs[d & 31] = q;
+    }
+}
+
+__device__ __forceinline__ float idx_read(int mode, const void* base, size_t pos, int d) {
+    if (mode == 0) return reinterpret_cast<const float*>(base)[pos * 128 + d];
+    if (mode == 1) return __half2float(reinterpret_cast<const __half*>(base)[pos * 128 + d]);
+    const KvQ8Block* blk = reinterpret_cast<const KvQ8Block*>(reinterpret_cast<const uint8_t*>(base) + pos * 136);
+    const int b = d >> 5;
+    return (float)blk[b].qs[d & 31] * strata::kernels::f32_from_f16(blk[b].d);
+}
+
+// 8 contiguous values of a 256-value row at `off` (elements) as floats: any cache format.
+__device__ __forceinline__ void load8_kv(int mode, bool is_v, const void* base, size_t pos, int off, float (&o)[8]) {
+    if (mode == 0) {
+        const float* p = reinterpret_cast<const float*>(base) + pos * 256 + off;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) o[d] = p[d];
+    } else if (mode == 1) {
+        const __half2* p = reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(base) + pos * 256 + off);
+        const float2 a = __half22float2(p[0]), b = __half22float2(p[1]), c = __half22float2(p[2]),
+                     e = __half22float2(p[3]);
+        o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
+        o[4] = c.x; o[5] = c.y; o[6] = e.x; o[7] = e.y;
+    } else if (mode == 2 || (mode == 4 && !is_v)) {
+        const KvQ8Block* blk =
+            reinterpret_cast<const KvQ8Block*>(reinterpret_cast<const uint8_t*>(base) + pos * 272);
+        const int b = off >> 5, j = off & 31;
+        const float sc = strata::kernels::f32_from_f16(blk[b].d);
+#pragma unroll
+        for (int d = 0; d < 8; ++d) o[d] = (float)blk[b].qs[j + d] * sc;
+    } else {
+        const KvQ4Block* blk =
+            reinterpret_cast<const KvQ4Block*>(reinterpret_cast<const uint8_t*>(base) + pos * 144);
+        const int b = off >> 5, j = off & 31;
+        const float sc = strata::kernels::f32_from_f16(blk[b].d);
+        if (j < 16) {
+#pragma unroll
+            for (int d = 0; d < 8; ++d) o[d] = (float)((int)(blk[b].qs[j + d] & 0x0F) - 8) * sc;
+        } else {
+#pragma unroll
+            for (int d = 0; d < 8; ++d) o[d] = (float)((int)(blk[b].qs[j - 16 + d] >> 4) - 8) * sc;
+        }
+    }
+}
+
+// Bytes per position of one DSA layer's K row, V row and indexer row (k8v4: K int8 272, V q4_0 144).
+inline int kv_row_bytes(int mode, bool is_v) {
+    if (mode == 0) return 1024;
+    if (mode == 1) return 512;
+    if (mode == 2) return 272;
+    if (mode == 3) return 144;
+    return is_v ? 144 : 272;   // k8v4
+}
+inline int idx_row_bytes(int mode) {
+    if (mode == 0) return 512;
+    if (mode == 1) return 256;
+    return 136;
+}
+
+// Append the K/V/indexer rows of a chunk to the layer's caches (pos0 on the device: capturable in a graph).
 __global__ void k_dsa_append(const float* k, const float* v, const float* idx, void* kc, void* vc, void* idxc,
-                             const int32_t* pos0_dev, int f16) {
+                             const int32_t* pos0_dev, int mode) {
     const int t = blockIdx.x;
     const int pos = *pos0_dev + t;
     const int d = threadIdx.x;  // 0..127
-    if (f16) {
-        __half* hk = reinterpret_cast<__half*>(kc);
-        __half* hv = reinterpret_cast<__half*>(vc);
-        __half* hi = reinterpret_cast<__half*>(idxc);
-        hk[(size_t)pos * 256 + d] = __float2half(k[(size_t)t * 256 + d]);
-        hk[(size_t)pos * 256 + 128 + d] = __float2half(k[(size_t)t * 256 + 128 + d]);
-        hv[(size_t)pos * 256 + d] = __float2half(v[(size_t)t * 256 + d]);
-        hv[(size_t)pos * 256 + 128 + d] = __float2half(v[(size_t)t * 256 + 128 + d]);
-        hi[(size_t)pos * 128 + d] = __float2half(idx[(size_t)t * 128 + d]);
-    } else {
-        float* fk = reinterpret_cast<float*>(kc);
-        float* fv = reinterpret_cast<float*>(vc);
-        float* fi = reinterpret_cast<float*>(idxc);
-        fk[(size_t)pos * 256 + d] = k[(size_t)t * 256 + d];
-        fk[(size_t)pos * 256 + 128 + d] = k[(size_t)t * 256 + 128 + d];
-        fv[(size_t)pos * 256 + d] = v[(size_t)t * 256 + d];
-        fv[(size_t)pos * 256 + 128 + d] = v[(size_t)t * 256 + 128 + d];
-        fi[(size_t)pos * 128 + d] = idx[(size_t)t * 128 + d];
-    }
+    kv_write_row128(mode, false, kc, (size_t)pos, k[(size_t)t * 256 + d], k[(size_t)t * 256 + 128 + d], d);
+    kv_write_row128(mode, true, vc, (size_t)pos, v[(size_t)t * 256 + d], v[(size_t)t * 256 + 128 + d], d);
+    idx_write_row128(mode, idxc, (size_t)pos, idx[(size_t)t * 128 + d], d);
 }
 
 // k_ln on the indexer row and k_dsa_append for one decode token, one block of 128 threads (the T > 1 path keeps
 // the two launches).
 __global__ void k_ln_append(const float* x, const float* w, const float* b, float* y, const float* k,
                             const float* v, void* kc, void* vc, void* idxc, const int32_t* pos0_dev, float eps,
-                            int f16) {
+                            int mode) {
     __shared__ float sh[128];
     const int d = threadIdx.x;  // 0..127
     const float s = x[d];
@@ -651,49 +783,16 @@ __global__ void k_ln_append(const float* x, const float* w, const float* b, floa
     const float ln = (s - mean) * rsqrtf(sh[0] / 128.f + eps) * w[d] + b[d];
     y[d] = ln;
     const int pos = *pos0_dev;
-    if (f16) {
-        __half* hk = reinterpret_cast<__half*>(kc);
-        __half* hv = reinterpret_cast<__half*>(vc);
-        __half* hi = reinterpret_cast<__half*>(idxc);
-        hk[(size_t)pos * 256 + d] = __float2half(k[d]);
-        hk[(size_t)pos * 256 + 128 + d] = __float2half(k[128 + d]);
-        hv[(size_t)pos * 256 + d] = __float2half(v[d]);
-        hv[(size_t)pos * 256 + 128 + d] = __float2half(v[128 + d]);
-        hi[(size_t)pos * 128 + d] = __float2half(ln);
-    } else {
-        float* fk = reinterpret_cast<float*>(kc);
-        float* fv = reinterpret_cast<float*>(vc);
-        float* fi = reinterpret_cast<float*>(idxc);
-        fk[(size_t)pos * 256 + d] = k[d];
-        fk[(size_t)pos * 256 + 128 + d] = k[128 + d];
-        fv[(size_t)pos * 256 + d] = v[d];
-        fv[(size_t)pos * 256 + 128 + d] = v[128 + d];
-        fi[(size_t)pos * 128 + d] = ln;
-    }
-}
-
-// 8 contiguous cached values at `off` (elements) as floats: f32 or f16 cache
-__device__ __forceinline__ void load8_kv(const void* base, size_t off, int f16, float (&o)[8]) {
-    if (f16) {
-        const __half2* p = reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(base) + off);
-        const float2 a = __half22float2(p[0]), b = __half22float2(p[1]), c = __half22float2(p[2]),
-                     d = __half22float2(p[3]);
-        o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
-        o[4] = c.x; o[5] = c.y; o[6] = d.x; o[7] = d.y;
-    } else {
-        const float* p = reinterpret_cast<const float*>(base) + off;
-#pragma unroll
-        for (int d = 0; d < 8; ++d) o[d] = p[d];
-    }
+    kv_write_row128(mode, false, kc, (size_t)pos, k[d], k[128 + d], d);
+    kv_write_row128(mode, true, vc, (size_t)pos, v[d], v[128 + d], d);
+    idx_write_row128(mode, idxc, (size_t)pos, ln, d);
 }
 
 // Indexer scores for every position s in [0, S): sum_j mix[j] * relu(dot(iq[j], idx[s])). One block per s.
-__global__ void k_idx_scores(const float* iq, const float* mix, const void* idxc, float* scores, int S, int f16) {
+__global__ void k_idx_scores(const float* iq, const float* mix, const void* idxc, float* scores, int S, int mode) {
     const int s = blockIdx.x;
     const int d = threadIdx.x;
-    const size_t io = (size_t)s * 128 + d;
-    const float kv = f16 ? __half2float(reinterpret_cast<const __half*>(idxc)[io])
-                         : reinterpret_cast<const float*>(idxc)[io];
+    const float kv = idx_read(mode, idxc, (size_t)s, d);
     __shared__ float sh[IDX_H][128];
     for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
     __syncthreads();
@@ -711,7 +810,7 @@ __global__ void k_idx_scores(const float* iq, const float* mix, const void* idxc
 
 // Sparse attention over the selected cells: 16 heads x T tokens, one block (8 warps) each.
 __global__ void k_dsa_attn(const float* q, const void* kc, const void* vc, const int32_t* ids,
-                           const int32_t* counts, float* out, int f16) {
+                           const int32_t* counts, float* out, int mode) {
     const int h = blockIdx.x, t = blockIdx.y;
     const int count = counts[t];
     const int32_t* idt = ids + (size_t)t * IDX_TOPK;
@@ -725,7 +824,7 @@ __global__ void k_dsa_attn(const float* q, const void* kc, const void* vc, const
     for (int d = 0; d < 8; ++d) qr[d] = qh[lane * 8 + d];
     for (int i = warp; i < count; i += 8) {
         float k8[8];
-        load8_kv(kc, (size_t)idt[i] * 256 + lane * 8, f16, k8);
+        load8_kv(mode, false, kc, (size_t)idt[i], lane * 8, k8);
         float s = 0.f;
 #pragma unroll
         for (int d = 0; d < 8; ++d) s += qr[d] * k8[d];
@@ -764,7 +863,7 @@ __global__ void k_dsa_attn(const float* q, const void* kc, const void* vc, const
     for (int i = warp; i < count; i += 8) {
         const float p = sc[i];
         float v8[8];
-        load8_kv(vc, (size_t)idt[i] * 256 + lane * 8, f16, v8);
+        load8_kv(mode, true, vc, (size_t)idt[i], lane * 8, v8);
 #pragma unroll
         for (int d = 0; d < 8; ++d) acc[d] += p * v8[d];
     }
@@ -876,14 +975,12 @@ __global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __r
 // k_idx_scores over a device-side S (*pos0_dev + 1), a fixed grid (blockIdx.x strides over the positions): the
 // decode graph's long-context DSA layer (the grid size cannot depend on the position at capture time).
 __global__ void k_idx_scores_dev(const float* iq, const float* mix, const void* idxc, float* scores,
-                                 const int32_t* pos0_dev, int f16) {
+                                 const int32_t* pos0_dev, int mode) {
     const int S = *pos0_dev + 1;
     const int d = threadIdx.x;  // 0..127
     __shared__ float sh[IDX_H][128];
     for (int s = blockIdx.x; s < S; s += gridDim.x) {
-        const size_t io = (size_t)s * 128 + d;
-        const float kv = f16 ? __half2float(reinterpret_cast<const __half*>(idxc)[io])
-                             : reinterpret_cast<const float*>(idxc)[io];
+        const float kv = idx_read(mode, idxc, (size_t)s, d);
         for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
         __syncthreads();
         for (int off = 64; off > 0; off >>= 1) {
@@ -1194,7 +1291,10 @@ struct Engine {
     int ctx = 8192;
     int threads = 8;
     int chunk_max = TMAX;   // prompt chunk rows (--chunk N, 1..TMAX; 1 processes one token at a time)
-    bool kv_f16 = false;    // --kv f16: the DSA caches (K, V, indexer) in half precision
+    int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
+    bool kv_rot_k() const { return kv_mode == 3; }                  // q4_0: K rotated (and the query with it)
+    bool kv_rot_q() const { return kv_mode == 3; }
+    bool kv_rot_v() const { return kv_mode == 3 || kv_mode == 4; }  // q4_0 / k8v4: V rotated, output rotated back
     cudaStream_t stream = nullptr;
 
     // device scratch
@@ -1531,14 +1631,10 @@ struct Engine {
             if (m->layers[i].attn == 0) {
                 gdp[i].conv = dalloc_t<float>(GDP_CH * 3);
                 gdp[i].state = dalloc_t<float>((size_t)GDP_G * 64 * GDP_D);
-            } else if (kv_f16) {
-                dsa[i].kc = dalloc_t<__half>((size_t)ctx * DSA_HD);
-                dsa[i].vc = dalloc_t<__half>((size_t)ctx * DSA_HD);
-                dsa[i].idxc = dalloc_t<__half>((size_t)ctx * IDX_D);
             } else {
-                dsa[i].kc = dalloc_t<float>((size_t)ctx * DSA_HD);
-                dsa[i].vc = dalloc_t<float>((size_t)ctx * DSA_HD);
-                dsa[i].idxc = dalloc_t<float>((size_t)ctx * IDX_D);
+                dsa[i].kc = dalloc_t<uint8_t>((size_t)ctx * kv_row_bytes(kv_mode, false));
+                dsa[i].vc = dalloc_t<uint8_t>((size_t)ctx * kv_row_bytes(kv_mode, true));
+                dsa[i].idxc = dalloc_t<uint8_t>((size_t)ctx * idx_row_bytes(kv_mode));
             }
         }
     }
@@ -1933,8 +2029,10 @@ struct Engine {
         for (int t = 0; t < T; ++t)
             k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
                                         m->eps_ln);
+        if (kv_rot_k()) K::fwht256_cuda(d_dsak, d_dsak, T, stream);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsav, d_dsav, T, stream);
         k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0,
-                                            kv_f16 ? 1 : 0);
+                                            kv_mode);
         // the selected cells of every token are chosen on the device (no host sync): the cached positions while
         // pos < IDX_TOPK, the indexer's top-IDX_TOPK by score above it
         for (int t = 0; t < T; ++t) {
@@ -1946,12 +2044,14 @@ struct Engine {
                 mm(L.iq_b, d_tmp, 1, d_iqb);
                 mm(L.iproj, d_x + (size_t)t * H, 1, d_iproj);
                 const int S = pos + 1;
-                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S, kv_f16 ? 1 : 0);
+                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S, kv_mode);
                 k_idx_topk<<<1, 256, 0, stream>>>(d_scores, S, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             }
         }
+        if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, T * DSA_HEAD, stream);
         k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
-                                                         kv_f16 ? 1 : 0);
+                                                         kv_mode);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, T * DSA_HEAD, stream);
         quant(d_dsaout, 4096, T, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, T, d_u);
     }
@@ -1966,10 +2066,14 @@ struct Engine {
             mm_q(L.av, d_x, d_q8h, 1, d_dsav);
             mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
         }
+        if (kv_rot_k()) K::fwht256_cuda(d_dsak, d_dsak, 1, stream);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsav, d_dsav, 1, stream);
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
-                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_f16 ? 1 : 0);
+                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_mode);
+        if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, DSA_HEAD, stream);
         k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts,
-                                                         d_dsaout, kv_f16 ? 1 : 0);
+                                                         d_dsaout, kv_mode);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, DSA_HEAD, stream);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
@@ -1985,16 +2089,19 @@ struct Engine {
             mm_q(L.av, d_x, d_q8h, 1, d_dsav);
             mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
         }
+        if (kv_rot_k()) K::fwht256_cuda(d_dsak, d_dsak, 1, stream);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsav, d_dsav, 1, stream);
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
-                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_f16 ? 1 : 0);
+                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_mode);
         k_ln<<<1, 256, 0, stream>>>(d_x, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
         mm(L.iq_b, d_tmp, 1, d_iqb);
         mm(L.iproj, d_x, 1, d_iproj);
-        k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0,
-                                                      kv_f16 ? 1 : 0);
+        k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0, kv_mode);
         k_idx_topk_dev<<<1, 256, 0, stream>>>(d_scores, d_pos0, d_ids, d_counts);
+        if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, DSA_HEAD, stream);
         k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
-                                                         kv_f16 ? 1 : 0);
+                                                         kv_mode);
+        if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, DSA_HEAD, stream);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
@@ -3021,7 +3128,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::string model_path, profile, profile_save;
         int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
-        bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false, kv16 = false;
+        bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
+        int kv_mode = 0;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -3033,9 +3141,12 @@ int strata::nemochonk::run(int argc, char** argv) {
             if (a == "--native" || a == "--model") model_path = val();
             else if (a == "--serve") serve_mode = true;
             else if (a == "--max-context") ctx = std::stoi(val());
-            else if (a == "--prefill" || a == "--chunk") {
+            else if (a == "--prefill") {
                 const std::string v = val();
-                chunk = v == "auto" ? 512 : std::stoi(v);
+                // auto / auto:N (the N is the other engines' prompt chunk cap; this path's chunk is capped at TMAX)
+                chunk = (v == "auto" || v.rfind("auto:", 0) == 0) ? 512 : std::stoi(v);
+            } else if (a == "--chunk") {
+                chunk = std::stoi(val());
             } else if (a == "--pool-workers" || a == "-t" || a == "--threads") threads = std::stoi(val());
             else if (a == "--tokens") ids = parse_ids(val().c_str());
             else if (a == "--predict") predict = std::stoi(val());
@@ -3052,8 +3163,12 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--bench-no-cpu") no_cpu = true;
             else if (a == "--kv") {
                 const std::string v = val();
-                if (v == "f16") kv16 = true;
-                else if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported (f32 or f16)");
+                if (v == "f32") kv_mode = 0;
+                else if (v == "f16" || v == "fp16") kv_mode = 1;
+                else if (v == "int8") kv_mode = 2;
+                else if (v == "q4_0" || v == "q4") kv_mode = 3;
+                else if (v == "k8v4") kv_mode = 4;
+                else throw std::runtime_error("--kv " + v + " is not supported (f32, fp16, int8, q4_0, k8v4)");
             } else if (a == "--mtp") {
                 const std::string v = val();
                 if (v != "0") throw std::runtime_error("--mtp is not implemented yet");
@@ -3082,7 +3197,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      (int)std::count_if(model.layers.begin(), model.layers.end(),
                                         [](const Layer& l) { return l.attn == 1; }));
         Engine E;
-        E.kv_f16 = kv16;
+        E.kv_mode = kv_mode;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -3095,9 +3210,12 @@ int strata::nemochonk::run(int argc, char** argv) {
                 return 2;
             }
         }
-        std::fprintf(stderr, "nemochonk: KV %.0f MiB %s (context %d), threads %d, %d GPU expert slots per MoE layer%s\n",
-                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * (kv16 ? 2 : 4) / (1 << 20), kv16 ? "f16" : "f32", ctx,
-                     threads, E.n_slots, profile.empty() ? " (first use)" : " (from profile)");
+        static const char* const kv_names[] = {"f32", "fp16", "int8", "q4_0", "k8v4"};
+        const int kv_bpt = 8 * (kv_row_bytes(kv_mode, false) + kv_row_bytes(kv_mode, true) + idx_row_bytes(kv_mode));
+        std::fprintf(stderr,
+                     "nemochonk: KV %.0f MiB %s (context %d, %d B/token), threads %d, %d GPU expert slots per MoE layer%s\n",
+                     (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, threads, E.n_slots,
+                     profile.empty() ? " (first use)" : " (from profile)");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());

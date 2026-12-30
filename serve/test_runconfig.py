@@ -29,6 +29,20 @@ CFG = {"exe": "engine/strata.exe", "args": ["--pack", "data/packs/q2_0", "--kv",
        "cors_origins": ["http://localhost:3000"]}
 
 
+class NemochonkSwitches(unittest.TestCase):
+    """The About page's engine switches are the Qwen engine's; the nemochonk engine path reads only --prefill,
+    --max-context and --kv, so only those are offered for a nemochonk config."""
+
+    def test_only_the_engine_flags_it_reads_are_offered(self):
+        cfg = {"exe": "engine/strata", "args": ["--native", "m.gguf"], "arch": "nemochonk"}
+        offered = {k for k in runconfig.SWITCHES if runconfig.applies(k, cfg)}
+        self.assertLessEqual({"--prefill", "--max-context", "--kv"}, offered)
+        for k in ("--spec", "--draft", "--expert-cache", "--adapt-every", "--rope-scaling", "--mmap-experts"):
+            self.assertNotIn(k, offered)
+        self.assertIn("parallel", offered)
+        self.assertIn("--spec", {k for k in runconfig.SWITCHES if runconfig.applies(k, CFG)})
+
+
 class Apply(unittest.TestCase):
     def test_only_the_named_keys_change(self):
         new, changed = runconfig.apply(CFG, {"sampling.top_p": 0.95, "reasoning_budget_tokens": 4096,

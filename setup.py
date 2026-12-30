@@ -523,7 +523,7 @@ OWN_PATH_FAMILIES = {
                   # the engine's KV cache per context token: 8 DSA layers x (K 256 + V 256 + indexer 128) floats
                   "kv_bytes_per_token": 8 * (2 * 256 + 128) * 4,
                   "state_gb": 0.0,
-                  "vision": False, "parallel": False, "mtp": 0}
+                  "vision": False, "parallel": False, "mtp": 0, "kv": True}   # --kv fp16|int8|q4_0|k8v4 supported
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
@@ -6157,7 +6157,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             n = int(ask("How many requests at once (1 = one at a time)?", [str(i) for i in range(1, PARALLEL_MAX + 1)],
                         "1", a.yes))
             par = n if n > 1 else None
-    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+    if a.rope_scaling or a.rope_scale or (a.kv and not fam.get("kv")) or a.resident_budget_gib is not None \
+            or a.low_ram not in (None, "auto"):
         warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
              "does not use them")
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
@@ -6214,6 +6215,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     step(7, "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto",
             *([] if a.no_mtp or not fam.get("mtp") else ["--mtp", str(fam["mtp"])])]   # --no-mtp: no drafts
+    if a.kv and fam.get("kv"):                     # --kv int8|q4_0|k8v4: the family's own engine keeps the cache that way
+        args += ["--kv", a.kv]
     if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
         vram = gpu.get("vram_gb", 0.0)
         if vram > 0:
