@@ -33,7 +33,7 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 * **Serve protocol** (`--serve`): `INFO context=N`, `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>`,
   `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
-* **Prompt reading** runs in chunks of up to 32 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
+* **Prompt reading** defaults to chunks of 32 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
   decode is one token.  With `--expert-slots 0` a prompt chunk runs all its routed experts on the CPU pool.
   With slots, a prompt chunk routes on the device too (`k_route_topk_t`: one block per token, the weights to
   device memory, the ids and the latent rows to pinned memory, one publish flag per token) so the host builds
@@ -184,7 +184,7 @@ python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --p
   slower per byte than the single-column decode kernels).
 * No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
   (`GENI` refused).
-* Prompt chunk defaults to 32 tokens (`--chunk N` 1..32); MMQ is optional.
+* Prompt chunk defaults to 32 tokens; explicit `--chunk N` or numeric `--prefill N` enables up to 128 rows for MMVQ. MMQ and `auto[:N]` retain the 32-row cap.
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).
 
 ## Native cache budget and admission
@@ -279,11 +279,11 @@ model's loader or server config is changed.
 ### Experimental 32-row / tensor-core prompt backend
 
 The default is 32-row MMVQ (also `--prefill auto`); `--chunk 8` retains the old baseline.
-`--prefill-kernel mmvq-wide --chunk 32` is an opt-in exact IQ projection experiment:
-16 columns share decoded weights, without changing q8_1 quantization, per-column reductions,
-CPU experts or resident expert grouping. Other formats and short tails retain the legacy path.
-The existing shared MMVQ entry point and other model families are unchanged. Run
-`--test-exact-prefill` (which includes wide MMVQ) and benchmark before using it in production.
+Explicit `--chunk 64` and `--chunk 128` enable larger MMVQ batches, with scratch sized to the chosen
+capacity before allocating the expert cache. They also reuse the existing fused Q8 hyper-connection
+input blocks for the shared expert and latent projection, removing redundant quantization launches.
+The existing automatic policy and MMQ ceiling are unchanged. Benchmark each explicit size with
+`--bench-pp 4096 --bench-pp-varied` and run `--test-exact-prefill` first.
 Fixed-residency parity was bitwise identical at 8, 16 and 32 rows on the IQ3_S Nano build; legacy projection and expert kernels still receive
 at most eight columns and split hot experts into non-overlapping groups. Decode continues
 using the original single-row path. `--prefill-kernel mmq` enables the existing HotRod
@@ -354,8 +354,9 @@ hardware parity is verified. DSA prefill now selects each prompt row in a single
 batched launch rather than one launch per token; its causal limits and top-k tie
 ordering are unchanged. The top-k regression includes a 32-row chunk crossing 2048.
 
-`--test-exact-prefill` compares legacy 8-row MMVQ to legacy 32-row and tiled 8/32-row
-MMVQ with fixed expert residency; it fails on any nonzero final-logit difference.
+`--test-exact-prefill` compares legacy 8-row MMVQ to legacy 32-row, fused 32-row,
+larger 64/128-row and tiled 8/32-row MMVQ with fixed expert residency; it fails on any nonzero
+final-logit difference. The larger variants require a context of at least their batch size.
 It skips the experimental MMQ paths and their scratch allocation. The original
 `--test-prefill-parity` still includes MMQ diagnostics.
 

@@ -78,17 +78,17 @@ constexpr int IDX_D = 128;
 constexpr int IDX_TOPK = 2048;
 constexpr int DSA_TILE = 256;
 constexpr int DSA_TILES = IDX_TOPK / DSA_TILE;
-constexpr int TMAX = 32;       // maximum prompt microbatch; legacy projection launches still take <=8 rows
+constexpr int TDEFAULT = 32;   // existing automatic prompt microbatch
+constexpr int TMAX = 128;      // explicit larger MMVQ batches; projection launches still take <=8 rows
 constexpr int TLEGACY = 8;
 
 // One prompt policy for native Nemo; MMVQ and MMQ are the shared HotRod kernels.
 // Keep the verified exact microbatch path by default. The selective tensor-core
 // policies are diagnostic/opt-in until end-to-end quality has been established.
-enum class PrefillKernel { MMVQ, Wide, MMQ, Dense, Expert, IQDense, FFN };
+enum class PrefillKernel { MMVQ, MMQ, Dense, Expert, IQDense, FFN };
 const char* prefill_name(PrefillKernel k) {
     switch (k) {
         case PrefillKernel::MMVQ: return "mmvq";
-        case PrefillKernel::Wide: return "mmvq-wide";
         case PrefillKernel::MMQ: return "mmq";
         case PrefillKernel::Dense: return "mmq-dense";
         case PrefillKernel::Expert: return "mmq-expert";
@@ -98,12 +98,11 @@ const char* prefill_name(PrefillKernel k) {
     return "mmvq";
 }
 PrefillKernel parse_prefill_kernel(const std::string& name) {
-    for (auto k : {PrefillKernel::MMVQ, PrefillKernel::Wide, PrefillKernel::MMQ, PrefillKernel::Dense,
+    for (auto k : {PrefillKernel::MMVQ, PrefillKernel::MMQ, PrefillKernel::Dense,
                    PrefillKernel::Expert, PrefillKernel::IQDense, PrefillKernel::FFN})
         if (name == prefill_name(k)) return k;
-    throw std::runtime_error("--prefill-kernel must be mmvq, mmvq-wide, mmq, mmq-dense, mmq-expert, mmq-iq or mmq-ffn");
+    throw std::runtime_error("--prefill-kernel must be mmvq, mmq, mmq-dense, mmq-expert, mmq-iq or mmq-ffn");
 }
-bool exact_mmvq(PrefillKernel k) { return k == PrefillKernel::MMVQ || k == PrefillKernel::Wide; }
 bool expert_mmq(PrefillKernel k) { return k == PrefillKernel::MMQ || k == PrefillKernel::Expert; }
 bool iq_mmq_type(int type) {
     // GGML Q8_0 and tested IQ formats; K-quants have a different activation
@@ -1872,7 +1871,9 @@ struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
     int threads = 8;
-    int chunk_max = TMAX;   // prompt chunk rows (--chunk N, 1..TMAX; 1 processes one token at a time)
+    int chunk_max = TDEFAULT;   // prompt chunk rows (--chunk N, 1..TMAX)
+    int chunk_capacity = TDEFAULT;   // allocated rows, independent of diagnostic chunk changes
+    bool prompt_fused_q8 = false;    // reuse fused HC input blocks for large prompt batches
     int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
     bool kv_rot_k() const { return kv_mode == 3; }                  // q4_0: K rotated (and the query with it)
     bool kv_rot_q() const { return kv_mode == 3; }
@@ -1899,7 +1900,7 @@ struct Engine {
     int32_t *d_mmq_bounds = nullptr, *d_mmq_ident = nullptr, *d_mmq_src = nullptr, *d_mmq_dst = nullptr;
     int32_t *p_mmq_bounds = nullptr, *p_mmq_src = nullptr, *p_mmq_dst = nullptr;
     float* d_mmq_parts = nullptr;
-    uint64_t stat_mmq_dense = 0, stat_mmq_expert = 0, stat_wide_dense = 0;
+    uint64_t stat_mmq_dense = 0, stat_mmq_expert = 0;
     // Per-shape probe is cached because fits() examines device configurations.
     std::map<std::tuple<int,int,int,bool>, bool> mmq_fit;
     int32_t *d_ids = nullptr, *d_counts = nullptr, *d_samp_out = nullptr, *d_hist = nullptr;
@@ -2038,102 +2039,104 @@ struct Engine {
     std::vector<int32_t> live;  // the tokens whose state the engine holds
     int pos = 0;
 
-    void init(const Model& model, int ctx_, int threads_) {
+    void init(const Model& model, int ctx_, int threads_, int capacity) {
+        if (capacity < 1 || capacity > TMAX) throw std::runtime_error("nemochonk: invalid prompt capacity");
+        chunk_capacity = capacity;
         m = &model;
         ctx = ctx_;
         threads = threads_ < 1 ? 1 : threads_;
         CK(cudaStreamCreate(&stream));
-        if (mmq_diagnostic || !exact_mmvq(prefill_kernel)) {
+        if (mmq_diagnostic || prefill_kernel != PrefillKernel::MMVQ) {
             if (!MMQ::built()) throw std::runtime_error("--prefill-kernel mmq requires the HotRod MMQ build");
             mmq_ctx = std::make_unique<MMQ::Context>();
         }
-        d_streams = dalloc_t<float>((size_t)TMAX * 3 * H);
-        d_x = dalloc_t<float>((size_t)TMAX * H);
-        d_rx = dalloc_t<float>((size_t)TMAX * H);
-        d_u = dalloc_t<float>((size_t)TMAX * H);
-        d_u2 = dalloc_t<float>((size_t)TMAX * H);
-        d_tmp = dalloc_t<float>((size_t)TMAX * H);
-        d_q = dalloc_t<float>((size_t)TMAX * H);
-        d_k = dalloc_t<float>((size_t)TMAX * 9216);
-        d_v = dalloc_t<float>((size_t)TMAX * 4608);
-        d_mix = dalloc_t<float>((size_t)TMAX * GDP_CH);
-        d_gate = dalloc_t<float>((size_t)TMAX * 1536);
-        d_gdp = dalloc_t<float>((size_t)TMAX * 1536);
-        d_alpha = dalloc_t<float>((size_t)TMAX * GDP_G);
-        d_beta = dalloc_t<float>((size_t)TMAX * 72);
-        d_g = dalloc_t<float>((size_t)TMAX * GDP_G);
-        d_dsaq = dalloc_t<float>((size_t)TMAX * 4096);
-        d_dsak = dalloc_t<float>((size_t)TMAX * DSA_HD);
-        d_dsav = dalloc_t<float>((size_t)TMAX * DSA_HD);
-        d_dsaout = dalloc_t<float>((size_t)TMAX * 4096);
-        d_idx = dalloc_t<float>((size_t)TMAX * IDX_D);
-        d_iqb = dalloc_t<float>((size_t)TMAX * IDX_D * IDX_H);
-        d_iproj = dalloc_t<float>((size_t)TMAX * IDX_H);
-        d_router = dalloc_t<float>((size_t)TMAX * NE);
-        d_latent = dalloc_t<float>((size_t)TMAX * LAT);
-        d_combine = dalloc_t<float>((size_t)TMAX * LAT);
-        d_y = dalloc_t<float>((size_t)TMAX * FFD);
+        d_streams = dalloc_t<float>((size_t)capacity * 3 * H);
+        d_x = dalloc_t<float>((size_t)capacity * H);
+        d_rx = dalloc_t<float>((size_t)capacity * H);
+        d_u = dalloc_t<float>((size_t)capacity * H);
+        d_u2 = dalloc_t<float>((size_t)capacity * H);
+        d_tmp = dalloc_t<float>((size_t)capacity * H);
+        d_q = dalloc_t<float>((size_t)capacity * H);
+        d_k = dalloc_t<float>((size_t)capacity * 9216);
+        d_v = dalloc_t<float>((size_t)capacity * 4608);
+        d_mix = dalloc_t<float>((size_t)capacity * GDP_CH);
+        d_gate = dalloc_t<float>((size_t)capacity * 1536);
+        d_gdp = dalloc_t<float>((size_t)capacity * 1536);
+        d_alpha = dalloc_t<float>((size_t)capacity * GDP_G);
+        d_beta = dalloc_t<float>((size_t)capacity * 72);
+        d_g = dalloc_t<float>((size_t)capacity * GDP_G);
+        d_dsaq = dalloc_t<float>((size_t)capacity * 4096);
+        d_dsak = dalloc_t<float>((size_t)capacity * DSA_HD);
+        d_dsav = dalloc_t<float>((size_t)capacity * DSA_HD);
+        d_dsaout = dalloc_t<float>((size_t)capacity * 4096);
+        d_idx = dalloc_t<float>((size_t)capacity * IDX_D);
+        d_iqb = dalloc_t<float>((size_t)capacity * IDX_D * IDX_H);
+        d_iproj = dalloc_t<float>((size_t)capacity * IDX_H);
+        d_router = dalloc_t<float>((size_t)capacity * NE);
+        d_latent = dalloc_t<float>((size_t)capacity * LAT);
+        d_combine = dalloc_t<float>((size_t)capacity * LAT);
+        d_y = dalloc_t<float>((size_t)capacity * FFD);
         d_logits = dalloc_t<float>(VOCAB);
         d_q8 = dalloc_t<float>(kQ8Bytes / 4);
-        d_scores = dalloc_t<float>((size_t)TMAX * ctx);
+        d_scores = dalloc_t<float>((size_t)capacity * ctx);
         const bool expert_scratch = mmq_diagnostic || expert_mmq(prefill_kernel);
         if (mmq_ctx) {
-            size_t qbytes = MMQ::q8_bytes(TMAX, FFD);
+            size_t qbytes = MMQ::q8_bytes(capacity, FFD);
             if (expert_scratch) {
-                qbytes = std::max(qbytes, MMQ::q8_bytes(TMAX * TOPK, FF));
+                qbytes = std::max(qbytes, MMQ::q8_bytes(capacity * TOPK, FF));
                 size_t wbytes = 0;
                 for (const Layer& l : m->layers) if (l.ffn == 2)
                     wbytes = std::max(wbytes, std::max(l.up_exps.stride, l.down_exps.stride));
                 d_mmq_w = dalloc_t<uint8_t>(wbytes * MMQ::kGatherGroupMax + MMQ::kSlotGuard);
-                d_mmq_src = dalloc_t<int32_t>(TMAX * TOPK);
-                d_mmq_dst = dalloc_t<int32_t>(TMAX * TOPK);
-                d_mmq_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
+                d_mmq_src = dalloc_t<int32_t>(capacity * TOPK);
+                d_mmq_dst = dalloc_t<int32_t>(capacity * TOPK);
+                d_mmq_parts = dalloc_t<float>((size_t)capacity * TOPK * LAT);
             }
             d_mmq_q = dalloc_t<uint8_t>(qbytes);
-            d_mmq_bounds = dalloc_t<int32_t>(expert_scratch ? 2 * TMAX * TOPK + 2 : 2);
-            const int ident_rows = expert_scratch ? TMAX * TOPK : TMAX;
+            d_mmq_bounds = dalloc_t<int32_t>(expert_scratch ? 2 * capacity * TOPK + 2 : 2);
+            const int ident_rows = expert_scratch ? capacity * TOPK : capacity;
             d_mmq_ident = dalloc_t<int32_t>(ident_rows);
             MMQ::iota(d_mmq_ident, ident_rows, stream);
         }
         if (split_dsa) {
-            d_dsa_partial = dalloc_t<float>((size_t)TMAX * DSA_HEAD * DSA_TILES * DSA_HD);
-            d_dsa_stats = dalloc_t<float>((size_t)TMAX * DSA_HEAD * DSA_TILES * 2);
+            d_dsa_partial = dalloc_t<float>((size_t)capacity * DSA_HEAD * DSA_TILES * DSA_HD);
+            d_dsa_stats = dalloc_t<float>((size_t)capacity * DSA_HEAD * DSA_TILES * 2);
         }
-        d_ids = dalloc_t<int32_t>((size_t)TMAX * IDX_TOPK);
-        d_counts = dalloc_t<int32_t>(TMAX);
+        d_ids = dalloc_t<int32_t>((size_t)capacity * IDX_TOPK);
+        d_counts = dalloc_t<int32_t>(capacity);
         d_samp_out = dalloc_t<int32_t>(1);
         d_sample_max = dalloc_t<float>(kFullSampleBlocks);
         d_sample_scores = dalloc_t<float>(kFullSampleBlocks);
         d_sample_ids = dalloc_t<int32_t>(kFullSampleBlocks);
         d_hist = dalloc_t<int32_t>(kHistMax);
 
-        h_streams.resize((size_t)TMAX * 3 * H);
-        h_router.resize((size_t)TMAX * NE);
-        h_latent.resize((size_t)TMAX * LAT);
-        h_combine.resize((size_t)TMAX * LAT);
+        h_streams.resize((size_t)capacity * 3 * H);
+        h_router.resize((size_t)capacity * NE);
+        h_latent.resize((size_t)capacity * LAT);
+        h_combine.resize((size_t)capacity * LAT);
         h_scores.resize(ctx);
         h_logits.resize(VOCAB);
-        h_route_w.resize((size_t)TMAX * TOPK);
-        h_ids.resize((size_t)TMAX * IDX_TOPK);
-        h_counts.resize(TMAX);
-        h_route_ids.resize((size_t)TMAX * TOPK);
+        h_route_w.resize((size_t)capacity * TOPK);
+        h_ids.resize((size_t)capacity * IDX_TOPK);
+        h_counts.resize(capacity);
+        h_route_ids.resize((size_t)capacity * TOPK);
         h_hist.resize(kHistMax);
-        h_aq.resize((size_t)TMAX * TOPK * (LAT / 256) * 73);
-        h_fq.resize((size_t)TMAX * TOPK * (FF / 256) * 73);
-        h_ff.resize((size_t)TMAX * TOPK * FF);
-        h_cpu_ids.resize((size_t)TMAX * TOPK);
+        h_aq.resize((size_t)capacity * TOPK * (LAT / 256) * 73);
+        h_fq.resize((size_t)capacity * TOPK * (FF / 256) * 73);
+        h_ff.resize((size_t)capacity * TOPK * FF);
+        h_cpu_ids.resize((size_t)capacity * TOPK);
         counts.assign((size_t)NL * NE, 0);
-        d_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
-        d_wts = dalloc_t<float>((size_t)TMAX * TOPK);
-        d_ff = dalloc_t<float>((size_t)TMAX * TOPK * FF);
-        // prompt chunks (T up to TMAX) quantize T rows into each of these: size every one for TMAX rows
-        d_q8lat = dalloc_t<float>((size_t)TMAX * (LAT / 32) * 36 / 4 + 8);
-        d_q8ff = dalloc_t<float>((size_t)TMAX * TOPK * (FF / 32) * 36 / 4 + 8);
-        d_q8h = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
-        d_q8rx = dalloc_t<float>((size_t)TMAX * (H / 32) * 36 / 4 + 8);
-        d_q8c = dalloc_t<float>((size_t)TMAX * (LAT / 32) * 36 / 4 + 8);
-        d_q8sh = dalloc_t<float>((size_t)TMAX * (FF / 32) * 36 / 4 + 8);
-        d_q8ffd = dalloc_t<float>((size_t)TMAX * (FFD / 32) * 36 / 4 + 8);
+        d_parts = dalloc_t<float>((size_t)capacity * TOPK * LAT);
+        d_wts = dalloc_t<float>((size_t)capacity * TOPK);
+        d_ff = dalloc_t<float>((size_t)capacity * TOPK * FF);
+        // prompt chunks (T up to capacity) quantize T rows into each of these: size every one for capacity rows
+        d_q8lat = dalloc_t<float>((size_t)capacity * (LAT / 32) * 36 / 4 + 8);
+        d_q8ff = dalloc_t<float>((size_t)capacity * TOPK * (FF / 32) * 36 / 4 + 8);
+        d_q8h = dalloc_t<float>((size_t)capacity * (H / 32) * 36 / 4 + 8);
+        d_q8rx = dalloc_t<float>((size_t)capacity * (H / 32) * 36 / 4 + 8);
+        d_q8c = dalloc_t<float>((size_t)capacity * (LAT / 32) * 36 / 4 + 8);
+        d_q8sh = dalloc_t<float>((size_t)capacity * (FF / 32) * 36 / 4 + 8);
+        d_q8ffd = dalloc_t<float>((size_t)capacity * (FFD / 32) * 36 / 4 + 8);
         d_up_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dn_ptrs = dalloc_t<void*>((size_t)TOPK);
         d_dst_row = dalloc_t<int32_t>((size_t)TOPK);
@@ -2143,18 +2146,18 @@ struct Engine {
             return p;
         };
         if (expert_scratch) {
-            p_mmq_bounds = (int32_t*)pin((2 * TMAX * TOPK + 2) * sizeof(int32_t));
-            p_mmq_src = (int32_t*)pin(TMAX * TOPK * sizeof(int32_t));
-            p_mmq_dst = (int32_t*)pin(TMAX * TOPK * sizeof(int32_t));
+            p_mmq_bounds = (int32_t*)pin((2 * capacity * TOPK + 2) * sizeof(int32_t));
+            p_mmq_src = (int32_t*)pin(capacity * TOPK * sizeof(int32_t));
+            p_mmq_dst = (int32_t*)pin(capacity * TOPK * sizeof(int32_t));
         }
-        p_router = (float*)pin((size_t)TMAX * NE * 4);
-        p_latent = (float*)pin((size_t)TMAX * LAT * 4);
-        p_wts = (float*)pin((size_t)TMAX * TOPK * 4);
-        p_combine = (float*)pin((size_t)TMAX * LAT * 4);
-        p_parts = (float*)pin((size_t)TMAX * TOPK * LAT * 4);
-        p_cpu_dst = (int32_t*)pin((size_t)TMAX * TOPK * sizeof(int32_t));
+        p_router = (float*)pin((size_t)capacity * NE * 4);
+        p_latent = (float*)pin((size_t)capacity * LAT * 4);
+        p_wts = (float*)pin((size_t)capacity * TOPK * 4);
+        p_combine = (float*)pin((size_t)capacity * LAT * 4);
+        p_parts = (float*)pin((size_t)capacity * TOPK * LAT * 4);
+        p_cpu_dst = (int32_t*)pin((size_t)capacity * TOPK * sizeof(int32_t));
         {
-            const size_t gm = (size_t)TMAX * TOPK;
+            const size_t gm = (size_t)capacity * TOPK;
             d_gm_up = dalloc_t<void*>(gm);
             d_gm_dn = dalloc_t<void*>(gm);
             d_gm_ncols = dalloc_t<int32_t>(gm);
@@ -2168,7 +2171,7 @@ struct Engine {
             p_gm_row = (int32_t*)pin(gm * kGmCols * 4);
             p_gm_dst = (int32_t*)pin(gm * kGmCols * 4);
         }
-        p_streams = (float*)pin((size_t)TMAX * 3 * H * 4);
+        p_streams = (float*)pin((size_t)capacity * 3 * H * 4);
         p_up = (void**)pin((size_t)TOPK * sizeof(void*));
         p_dn = (void**)pin((size_t)TOPK * sizeof(void*));
         p_dst = (int32_t*)pin((size_t)TOPK * 4);
@@ -2215,13 +2218,13 @@ struct Engine {
             std::iota(dst.begin(), dst.end(), 0);
             CK(cudaMemcpy(d_dst_row, dst.data(), (size_t)TOPK * 4, cudaMemcpyHostToDevice));
         }
-        p_route_ids = (int32_t*)pin((size_t)TMAX * TOPK * 4);
+        p_route_ids = (int32_t*)pin((size_t)capacity * TOPK * 4);
         p_flag = (int32_t*)pin(4);
-        p_flags = (int32_t*)pin((size_t)TMAX * 4);
+        p_flags = (int32_t*)pin((size_t)capacity * 4);
         p_tab = (void**)pin((size_t)2 * kTabRing * sizeof(void*));
         *p_flag = 0;
-        for (int k = 0; k < TMAX * TOPK; ++k) p_route_ids[k] = -1;
-        for (int k = 0; k < TMAX; ++k) p_flags[k] = 0;
+        for (int k = 0; k < capacity * TOPK; ++k) p_route_ids[k] = -1;
+        for (int k = 0; k < capacity; ++k) p_flags[k] = 0;
         // the attention input projections that can share one launch (same type, n_in = H, i-quant split kernel)
         attn_merge.assign(NL, AttnMerge{});
         for (int li = 0; li < NL; ++li) {
@@ -2695,31 +2698,11 @@ struct Engine {
         return true;
     }
 
-    // Wide MMVQ only reuses decoded IQ weights across 16 columns; no
-    // activation re-quantization or new reduction tree. Keep all other
-    // formats, decode and the default projection path on the legacy width.
-    int projection_width(const Mat& w, int remaining) const {
-        if (prefill_kernel == PrefillKernel::Wide && remaining >= 16 &&
-            (size_t)16 * (w.n_in / 32) * 36 <= kQ8Bytes) {
-            switch (w.type) {
-                case 16: case 18: case 21: case 22: case 23: return 16;
-                default: break;
-            }
-        }
-        return std::min(TLEGACY, remaining);
-    }
-
-    void project_quant(const Mat& w, const void* q, float* y, int n) {
-        if (n == 16) {
-            K::iq_mmvq16(w.type, w.d, q, y, w.n_in, w.n_out, stream);
-            ++stat_wide_dense;
-        }
-        else K::iq_mmvq(w.type, w.d, q, y, w.n_in, w.n_out, n, stream);
-    }
+    // The exact legacy kernels never see more than eight columns, even in a 32-row prompt.
     void mm(const Mat& w, const float* x, int ncols, float* y, bool ffn = false) {
         if (mm_prompt(w, x, ncols, y, ffn)) return;
-        for (int c = 0; c < ncols;) {
-            const int n = projection_width(w, ncols - c);
+        for (int c = 0; c < ncols; c += TLEGACY) {
+            const int n = std::min(TLEGACY, ncols - c);
             const float* xx = x + (size_t)c * w.n_in;
             float* yy = y + (size_t)c * w.n_out;
             if (w.type == 0) {
@@ -2729,9 +2712,8 @@ struct Engine {
                                              w.n_in, w.n_out, n, stream);
             } else {
                 K::quantize_q8_1_rows(xx, n, w.n_in, d_q8, stream);
-                project_quant(w, d_q8, yy, n);
+                K::iq_mmvq(w.type, w.d, d_q8, yy, w.n_in, w.n_out, n, stream);
             }
-            c += n;
         }
     }
 
@@ -2742,11 +2724,10 @@ struct Engine {
             return;
         }
         if (mm_prompt(w, x, ncols, y, ffn)) return;
-        for (int c = 0; c < ncols;) {
-            const int n = projection_width(w, ncols - c);
+        for (int c = 0; c < ncols; c += TLEGACY) {
+            const int n = std::min(TLEGACY, ncols - c);
             const uint8_t* q = (const uint8_t*)xq8 + (size_t)c * (w.n_in / 32) * 36;
-            project_quant(w, q, y + (size_t)c * w.n_out, n);
-            c += n;
+            K::iq_mmvq(w.type, w.d, q, y + (size_t)c * w.n_out, w.n_in, w.n_out, n, stream);
         }
     }
 
@@ -3107,11 +3088,11 @@ struct Engine {
     }
 
     void moe_prompt_gpu(const Layer& L, int li, int T) {
-        if (T < 1 || T > TMAX) throw std::runtime_error("nemochonk: invalid prompt microbatch");
+        if (T < 1 || T > chunk_capacity) throw std::runtime_error("nemochonk: invalid prompt microbatch");
         protect_routes(li, h_route_ids.data(), T * TOPK);
         const bool use_mmq = expert_mmq(prefill_kernel) && T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
                                          can_mmq(L.down_exps.type, LAT, FF, true);
-        const int group_cap = use_mmq ? TMAX : TLEGACY;
+        const int group_cap = use_mmq ? TDEFAULT : TLEGACY;
         int exp_idx[NE], gpu_group[TOPK * TMAX];
         for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
         std::fill(gpu_group, gpu_group + TMAX * TOPK, -1);
@@ -3253,10 +3234,11 @@ struct Engine {
     }
 
     void moe_layer(const Layer& L, int li, int T) {
+        const bool reuse_q8 = prompt_fused_q8 && T > 1;
         // d_x = read(hc_ffn_read, ffn_norm) feeds the shared expert; d_rx = read(hc_moe_read, ffn_pre_exp_norm)
         // feeds the router and latent_down (llama.cpp build_moe(cur, routed, il))
         mm(L.gate_inp, d_rx, T, d_router);
-        quant(d_rx, H, T, d_q8rx);
+        if (!reuse_q8) quant(d_rx, H, T, d_q8rx);
         mm_q(L.latent_down, d_rx, d_q8rx, T, d_latent);
         if (T > 1 && n_slots > 0) {
             // prompt chunk: device routing, the same idea as the decode path: the route kernel publishes the ids
@@ -3266,7 +3248,7 @@ struct Engine {
             k_route_topk_t<<<T, 256, 0, stream>>>(d_router, d_bias[li], NE, m->expert_scale, 6.103515625e-5f, d_wts,
                                                  p_route_ids, p_flags, d_latent, p_latent, (K::Q8_1Block*)d_q8lat,
                                                  LAT);
-            quant(d_x, H, T, d_q8h);
+            if (!reuse_q8) quant(d_x, H, T, d_q8h);
             mm_q(L.up_shexp, d_x, d_q8h, T, d_y, true);
             K::relu2_q8_1_rows(d_y, T, FF, d_q8sh, stream);
             mm_q(L.down_shexp, d_y, d_q8sh, T, d_u, true);
@@ -3289,7 +3271,7 @@ struct Engine {
         CK(cudaStreamSynchronize(stream));
         stat_sync_ms += ms_since(s0);
         // the shared expert on the GPU while the routed experts run
-        quant(d_x, H, T, d_q8h);
+        if (!reuse_q8) quant(d_x, H, T, d_q8h);
         mm_q(L.up_shexp, d_x, d_q8h, T, d_y, true);
         K::relu2_q8_1_rows(d_y, T, FF, d_q8sh, stream);
         mm_q(L.down_shexp, d_y, d_q8sh, T, d_u, true);
@@ -3372,6 +3354,7 @@ struct Engine {
     }
 
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
+        if (T < 1 || T > chunk_capacity) throw std::runtime_error("nemochonk: prompt exceeds allocated capacity");
         ++token_no;
         {
             const auto d0 = Clock::now();
@@ -3456,7 +3439,9 @@ struct Engine {
                 if (L.ffn == 1) {
                     dense_ffn(L, T, true);
                 } else {
-                    hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, T);
+                    if (prompt_fused_q8 && T > 1)
+                        hc_read_q8(L.hc_moe_read, L.pre_exp_norm, d_rx, d_q8rx, T);
+                    else hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, T);
                     moe_layer(L, li, T);
                 }
                 hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, T);
@@ -3837,7 +3822,7 @@ std::vector<int> topk(const std::vector<float>& v, int n) {
 // Isolate matrix products from recurrence, routing and changing GPU/CPU residency.
 // Compare the existing MMVQ math and MMQ on the exact same input and weight bytes.
 int test_mmq_products(Engine& E, const Model& model) {
-    constexpr int T = TMAX;
+    constexpr int T = TDEFAULT;
     float* x = dalloc_t<float>((size_t)T * FFD);
     float* legacy = dalloc_t<float>((size_t)T * FFD);
     float* result = dalloc_t<float>((size_t)T * FFD);
@@ -4127,7 +4112,7 @@ struct Serve {
 int strata::nemochonk::run(int argc, char** argv) {
     try {
         std::string model_path, profile, profile_save;
-        int ctx = 8192, chunk = TMAX, threads = std::min(8, (int)std::thread::hardware_concurrency());
+        int ctx = 8192, chunk = TDEFAULT, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         int reserve_mib = 512;
         double expert_vram_gib = -1.0, profile_save_every = 10.0;
@@ -4151,7 +4136,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--max-context") ctx = std::stoi(val());
             else if (a == "--prefill") {
                 const std::string v = val();
-                chunk = v == "auto" ? TMAX : v.rfind("auto:", 0) == 0 ? std::stoi(v.substr(5)) : std::stoi(v);
+                chunk = v == "auto" ? TDEFAULT : v.rfind("auto:", 0) == 0 ? std::min(TDEFAULT, std::stoi(v.substr(5))) : std::stoi(v);
             } else if (a == "--prefill-kernel") {
                 prefill_kernel = parse_prefill_kernel(val());
             } else if (a == "--gdp-prefill") {
@@ -4251,7 +4236,10 @@ int strata::nemochonk::run(int argc, char** argv) {
             throw std::runtime_error("benchmark exceeds --max-context");
         if (no_cpu && !bench_gpu && !bench_tg && !bench_pp)
             throw std::runtime_error("--bench-no-cpu is diagnostic only");
-        const int chunk_rows = std::max(1, std::min(chunk, std::min(TMAX, ctx)));   // --chunk N: prompt rows per pass (<= TMAX)
+        // Preserve the 32-row ceiling for experimental approximate MMQ policies.
+        const int limit = prefill_kernel == PrefillKernel::MMVQ ? TMAX : TDEFAULT;
+        const int chunk_rows = std::max(1, std::min(chunk, std::min(limit, ctx)));
+        const int chunk_capacity = std::max(TDEFAULT, test_prefill ? std::min(TMAX, ctx) : chunk_rows);
 
         Model model;
         std::string err;
@@ -4273,7 +4261,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.prefill_kernel = prefill_kernel;
         E.mmq_diagnostic = (test_prefill && !test_exact) || test_products;
         E.tiled_gdp = tiled_gdp;
-        E.init(model, ctx, threads);
+        E.prompt_fused_q8 = chunk_rows > TDEFAULT;
+        E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
@@ -4296,7 +4285,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
                      adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy",
                      prefill_name(prefill_kernel), chunk_rows);
-        std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched\n", tiled_gdp ? "tiled" : "legacy");
+        std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched, prompt capacity %d, fused Q8 %s\n",
+                     tiled_gdp ? "tiled" : "legacy", E.chunk_capacity, E.prompt_fused_q8 ? "on" : "off");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -4308,40 +4298,45 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (test_prefill) {
             // Compare identical input and resident expert set. First warm the cache,
             // then prohibit any admissions/evictions while the test takes place.
-            std::vector<int32_t> prompt(96);
+            std::vector<int32_t> prompt((size_t)std::min(ctx, 160));
             for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (int32_t)((i * 37) % 997);
             E.prefill_kernel = PrefillKernel::MMVQ;
             E.tiled_gdp = false;
+            E.prompt_fused_q8 = false;
             E.chunk_max = TLEGACY;
             E.reset();
             E.process(prompt.data(), prompt.size(), nullptr);
             E.finish_admissions();
             E.freeze_slots = true;
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
-            auto compare_run = [&](int chunk, PrefillKernel kernel, bool tiled) {
+            auto compare_run = [&](int chunk, PrefillKernel kernel, bool tiled, bool fused) {
                 E.prefill_kernel = kernel;
                 E.tiled_gdp = tiled;
+                E.prompt_fused_q8 = fused;
                 E.chunk_max = chunk;
                 E.reset();
-                E.stat_mmq_dense = E.stat_mmq_expert = E.stat_wide_dense = 0;
+                E.stat_mmq_dense = E.stat_mmq_expert = 0;
                 E.stat_hit = E.stat_miss = 0;
                 E.process(prompt.data(), prompt.size(), nullptr);
                 E.copy_logits_host();
                 return E.h_logits;
             };
-            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, false);
-            struct Variant { const char* name; int chunk; PrefillKernel kernel; bool tiled; };
+            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, false, false);
+            struct Variant { const char* name; int chunk; PrefillKernel kernel; bool tiled; bool fused = false; };
             const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,false},
                 {"mmvq-legacy",32,PrefillKernel::MMVQ,false},
-                {"mmvq-wide",32,PrefillKernel::Wide,false},
+                {"mmvq-fused",32,PrefillKernel::MMVQ,false,true},
+                {"mmvq-large",64,PrefillKernel::MMVQ,false,true},
+                {"mmvq-large",128,PrefillKernel::MMVQ,false,true},
                 {"mmvq-tiled",8,PrefillKernel::MMVQ,true}, {"mmvq-tiled",32,PrefillKernel::MMVQ,true},
                 {"mmq-iq",32,PrefillKernel::IQDense,true}, {"mmq-ffn",32,PrefillKernel::FFN,true},
                 {"mmq-dense",32,PrefillKernel::Dense,true}, {"mmq-expert",32,PrefillKernel::Expert,true},
                 {"mmq",32,PrefillKernel::MMQ,true}};
             bool exact_ok = true;
             for (const auto& v : variants) {
-                if (test_exact && !exact_mmvq(v.kernel)) continue;
-                const auto got = compare_run(v.chunk, v.kernel, v.tiled);
+                if (v.chunk > E.chunk_capacity || v.chunk > (int)prompt.size()) continue;
+                if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
+                const auto got = compare_run(v.chunk, v.kernel, v.tiled, v.fused);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {
@@ -4352,17 +4347,17 @@ int strata::nemochonk::run(int argc, char** argv) {
                     got2 += (double)got[i] * got[i]; dot += (double)got[i] * ref[i];
                     max_abs = std::max(max_abs, (float)std::abs(d));
                 }
-                if (exact_mmvq(v.kernel) && max_abs != 0.f) exact_ok = false;
+                if (v.kernel == PrefillKernel::MMVQ && max_abs != 0.f) exact_ok = false;
                 const auto a = topk(ref, 5), b = topk(got, 5);
                 int overlap = 0;
                 for (int id : a) if (std::find(b.begin(), b.end(), id) != b.end()) ++overlap;
                 std::fprintf(stderr, "prefill-parity %s:%d vs mmvq:%d: top1 %d/%d, top5 overlap %d/5, "
-                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu wide MMVQ %llu; hits=%llu misses=%llu\n",
+                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu; hits=%llu misses=%llu\n",
                              v.name, v.chunk, TLEGACY, a[0], b[0], overlap, max_abs,
                              std::sqrt(diff2 / std::max(1e-30, norm2)),
                              dot / std::sqrt(std::max(1e-30, norm2 * got2)),
                              (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
-                             (unsigned long long)E.stat_wide_dense, (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
+                             (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
             std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
             return exact_ok ? 0 : 2;
@@ -4386,7 +4381,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.stat_drain_ms = 0;
             E.stat_hit = 0;
             E.stat_miss = 0;
-            E.stat_mmq_dense = E.stat_mmq_expert = E.stat_wide_dense = 0;
+            E.stat_mmq_dense = E.stat_mmq_expert = 0;
             std::vector<int32_t> toks((size_t)bench_pp, 1);
             if (pp_varied)
                 for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int32_t)((i * 37) % 997);
@@ -4402,9 +4397,8 @@ int strata::nemochonk::run(int argc, char** argv) {
                          (unsigned long long)E.stat_admits.load(), E.stat_drain_ms,
                          (unsigned long long)E.stat_hit, (unsigned long long)tot,
                          tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
-            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu, wide MMVQ %llu\n",
-                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
-                         (unsigned long long)E.stat_wide_dense);
+            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu\n",
+                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert);
             finish();
             return 0;
         }
