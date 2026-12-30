@@ -484,6 +484,21 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.batch, 0)
         self.assertEqual(self.chat("hi")["choices"][0]["message"]["content"], "ok, done.")
 
+    def test_another_conversation_does_not_overwrite_the_main_one(self):
+        self.start(2)
+        def admitted():
+            text = self.log.read_text() if self.log.exists() else ""
+            return [x.split() for x in text.splitlines() if x.startswith("BGEN")]
+        first = self.chat("the long running conversation")
+        self.assertEqual(first["choices"][0]["message"]["content"], "ok, done.")
+        self.assertEqual(admitted(), [])                      # alone: the main session, no slot
+        self.chat("an unrelated second conversation")
+        self.assertEqual(len(admitted()), 1)                  # the first one was put in a slot before it
+        self.assertGreater(int(admitted()[0][2]), len("the long running conversation"))
+        self.assertEqual(self.get("/metrics")["live"].get("parallel"), 2)
+        self.chat("an unrelated second conversation")         # the same conversation again: nothing to keep
+        self.assertEqual(len(admitted()), 1)
+
     def test_concurrent_requests_share_the_slots(self):
         self.start(2)
         # the first one decodes long enough for the others to arrive while it runs (also on a busy PC)
