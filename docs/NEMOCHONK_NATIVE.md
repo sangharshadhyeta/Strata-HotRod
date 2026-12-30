@@ -209,3 +209,37 @@ block decode; the CPU handles misses until the GPU copy is ready. Profile preloa
 wait for admitted experts before timing. Sampling uses the same shared HotRod sampler (top-k capped at 64).
 Multi-request batching, speculative decoding, larger tensor-core prompt microbatches and elastic KV require
 separate parity and performance work.
+
+### Sparse-attention regression and cache performance
+
+Once the sequence reaches 2049 positions, DSA must select exactly 2048 positions. The radix
+selector tracks the rank within each successively narrowed score prefix and bounds writes to the
+ID buffer. Both the ordinary and device-position (decode graph) kernel use the same selection.
+A standalone CUDA regression compares both kernels to CPU sorting, including ties, signed zero,
+mixed signs and guard words around the output; it does not load model weights:
+
+```bash
+build-hotrod-nano/strata --native "$MODEL" --test-dsa-topk
+```
+
+The default native expert-cache policy is now `adaptive`: decay route frequencies every 64
+forward passes, admit over a colder resident only with a two-hit margin, and cap evictions to
+two per layer per forward pass. The previous lifetime-miss/LRU policy remains available via
+`--expert-cache-policy lru` for comparison. A miss always computes the same expert on CPU
+until its GPU copy is ready. Prompt CPU misses sharing an expert now use the existing HotRod
+multi-column AVX2/VNNI IQ kernels in groups of up to four, retaining the original task order.
+
+Compare both policies at the same context, KV and workers (run one at a time):
+
+```bash
+for policy in lru adaptive; do
+  build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+    --pool-workers 9 --expert-cache-policy "$policy" --bench-warmup 128 --bench-tg 512
+done
+build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
+  --pool-workers 9 --bench-pp 512 --bench-pp-varied
+```
+
+Report the timing, slot hit rate, admissions and drain time. A workload-dependent speedup is
+expected, not guaranteed: this 95B/A7B model has different active weights from the Qwen A3B
+families and does not yet have speculative decode or tensor-core prompt MMQ.

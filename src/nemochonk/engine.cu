@@ -892,7 +892,10 @@ __global__ void k_dsa_ids_ident(const int32_t* pos0_dev, int t, int32_t* ids, in
 // above it and the first ones equal to it (in index order) are compacted to ids in ascending index order.  One
 // block of 256 threads.  `scores` has S elements (S > IDX_TOPK).
 __device__ __forceinline__ uint32_t float_key(float f) {
-    const uint32_t u = __float_as_uint(f);
+    uint32_t u = __float_as_uint(f);
+    // Order signed zero equally and put non-finite NaNs below every numeric score.
+    if ((u & 0x7fffffffu) == 0) u = 0;
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0;
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
@@ -902,8 +905,11 @@ __device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, 
     __shared__ uint32_t s_gt[256], s_eq[256];
     __shared__ uint32_t s_prefix;
     __shared__ uint32_t s_r;
+    __shared__ bool s_valid;
     const int tid = threadIdx.x, nt = blockDim.x;
+    const uint32_t want = S < IDX_TOPK ? (uint32_t)S : (uint32_t)IDX_TOPK;
     uint32_t prefix = 0;
+    uint32_t rank = want;  // thread 0: rank inside the current prefix, not the original global rank
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - pass * 8;
         if (tid < 256) hist[tid] = 0;
@@ -918,10 +924,11 @@ __device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, 
             uint32_t cum = 0;
             int b = 255;
             for (; b >= 0; --b) {
-                if (cum + hist[b] >= (uint32_t)IDX_TOPK) break;
+                if (cum + hist[b] >= rank) break;
                 cum += hist[b];
             }
-            s_prefix = prefix | ((uint32_t)b << shift);
+            rank -= cum;
+            s_prefix = prefix | ((uint32_t)(b < 0 ? 0 : b) << shift);
         }
         __syncthreads();
         prefix = s_prefix;
@@ -949,22 +956,30 @@ __device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, 
             gt += g;
             eq += e;
         }
-        s_r = (uint32_t)IDX_TOPK > gt ? (uint32_t)IDX_TOPK - gt : 0;
+        s_valid = gt <= want && want <= gt + eq;
+        s_r = gt <= want ? want - gt : 0;
     }
     __syncthreads();
+    // Defensive guard: never allow an invalid threshold to overwrite another token's IDs.
+    if (!s_valid) {
+        if (tid == 0) printf("nemochonk: invalid DSA top-k threshold (S=%d)\n", S);
+        for (uint32_t i = tid; i < want; i += nt) ids[i] = S - (int)want + i;
+        if (tid == 0) count_out[0] = want;
+        return;
+    }
     const uint32_t r = s_r, eq_before = s_eq[tid];
     const uint32_t lim = eq_before >= r ? 0u : (c_eq < r - eq_before ? c_eq : r - eq_before);
     uint32_t pos = s_gt[tid] + (eq_before < r ? eq_before : r);
     uint32_t eqw = 0;
     for (int i = i0; i < i1; ++i) {
         const uint32_t k = float_key(scores[i]);
-        if (k > prefix) ids[pos++] = i;
-        else if (k == prefix && eqw < lim) {
+        if (k > prefix && pos < want) ids[pos++] = i;
+        else if (k == prefix && eqw < lim && pos < want) {
             ids[pos++] = i;
             ++eqw;
         }
     }
-    if (tid == 0) count_out[0] = IDX_TOPK;
+    if (tid == 0) count_out[0] = want;
 }
 
 __global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __restrict__ ids,
@@ -1281,6 +1296,65 @@ T* dalloc_t(size_t n) {
     return p;
 }
 
+// Standalone regression: exercise both launch paths, exact CPU top-k and two out-of-bounds canaries.
+// Does not load model weights. Run through the native family dispatcher with --test-dsa-topk.
+int test_dsa_topk() {
+    constexpr int guard = 0x55555555;
+    float* ds = dalloc_t<float>(8193);
+    int32_t* di = dalloc_t<int32_t>(IDX_TOPK + 2);
+    int32_t* dc = dalloc_t<int32_t>(1);
+    int32_t* dp = dalloc_t<int32_t>(1);
+    bool ok = true;
+    int cases = 0;
+    for (int S : {2048, 2049, 2077, 4097, 8193}) {
+        for (int pattern = 0; pattern < 5; ++pattern) {
+            std::vector<float> scores((size_t)S);
+            uint32_t rng = 123456789u;
+            for (int i = 0; i < S; ++i) {
+                rng = 1664525u * rng + 1013904223u;
+                if (pattern == 0) scores[i] = (float)i / 17.f;
+                else if (pattern == 1) scores[i] = -(float)i / 31.f;
+                else if (pattern == 2) scores[i] = (float)((int)(rng >> 16) - 32768) / 127.f;
+                else if (pattern == 3) scores[i] = (float)(i % 11 - 5);
+                else scores[i] = i % 2 ? -0.0f : 0.0f;
+            }
+            std::vector<int32_t> expected((size_t)S);
+            std::iota(expected.begin(), expected.end(), 0);
+            std::partial_sort(expected.begin(), expected.begin() + IDX_TOPK, expected.end(),
+                              [&](int a, int b) { return scores[a] != scores[b] ? scores[a] > scores[b] : a < b; });
+            expected.resize(IDX_TOPK);
+            std::sort(expected.begin(), expected.end());
+            const int32_t pos = S - 1;
+            CK(cudaMemcpy(ds, scores.data(), (size_t)S * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dp, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+            for (int graph = 0; graph < 2; ++graph) {
+                std::vector<int32_t> got(IDX_TOPK + 2, guard);
+                CK(cudaMemcpy(di, got.data(), got.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CK(cudaMemset(dc, 0, sizeof(int32_t)));
+                if (graph) k_idx_topk_dev<<<1, 256>>>(ds, dp, di + 1, dc);
+                else k_idx_topk<<<1, 256>>>(ds, S, di + 1, dc);
+                CK(cudaGetLastError());
+                int32_t count = 0;
+                CK(cudaMemcpy(&count, dc, sizeof(count), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(got.data(), di, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                ++cases;
+                if (count != IDX_TOPK || got.front() != guard || got.back() != guard ||
+                    !std::equal(expected.begin(), expected.end(), got.begin() + 1)) {
+                    std::fprintf(stderr, "nemochonk: DSA top-k FAIL S=%d pattern=%d device_pos=%d count=%d\n",
+                                 S, pattern, graph, count);
+                    ok = false;
+                }
+            }
+        }
+    }
+    CK(cudaFree(ds));
+    CK(cudaFree(di));
+    CK(cudaFree(dc));
+    CK(cudaFree(dp));
+    std::fprintf(stderr, "nemochonk: DSA top-k %s (%d cases)\n", ok ? "PASS" : "FAIL", cases);
+    return ok ? 0 : 2;
+}
+
 struct Sampling {
     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
     int top_k = 0, last_n = 0;
@@ -1334,11 +1408,15 @@ struct Engine {
         std::vector<uint8_t> ready;   // the admission copy has been ordered before the compute stream
         std::vector<int32_t> slot_expert;   // expert held by each slot (-1: none)
         std::vector<int32_t> last_use;      // token counter of the last use (LRU victim choice)
-        std::vector<uint8_t> misses;        // miss count per expert (a slot is admitted on the second miss)
+        std::vector<uint8_t> misses;        // legacy admission policy
+        std::vector<uint16_t> heat;         // decaying route frequency (hits and misses)
+        int last_decay = 0;
+        int eviction_epoch = -1, evictions = 0;
         int next = 0;
     };
     std::vector<SlotLayer> slots;
     int n_slots = 0;
+    bool adaptive_cache = true;
     int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
     void* p_null = nullptr;           // pinned nullptr for clearing a residency-table entry on eviction
     cudaEvent_t ev_slot_free = nullptr;   // recorded at the top of forward: prior tokens' graphs are done
@@ -1680,6 +1758,7 @@ struct Engine {
                 slots[i].slot_expert.assign((size_t)S, -1);
                 slots[i].last_use.assign((size_t)S, -1);
                 slots[i].misses.assign(NE, 0);
+                slots[i].heat.assign(NE, 0);
             }
         for (int i = 0; i < NL; ++i) {
             if (!slots[i].stride) continue;
@@ -1705,6 +1784,18 @@ struct Engine {
     int slot_for(int li, int e) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return -1;
+        if (adaptive_cache) {
+            if (token_no - sl.last_decay >= 64) {
+                for (auto& h : sl.heat) h >>= 1;
+                sl.last_decay = token_no;
+            }
+            if (sl.eviction_epoch != token_no) {
+                sl.eviction_epoch = token_no;
+                sl.evictions = 0;
+            }
+            auto& h = sl.heat[(size_t)e];
+            if (h < 65535) ++h;
+        }
         const int s = sl.slot_of[(size_t)e];
         if (s >= 0) {
             if (sl.ready[(size_t)s]) {
@@ -1719,14 +1810,22 @@ struct Engine {
         bool evict = false;
         if (sl.next < n_slots) {
             ns = sl.next++;
-        } else if (mc >= 2) {   // LRU victim among the slots this token has not used (still in flight or in use)
+        } else if (adaptive_cache ? (sl.heat[(size_t)e] >= 2 && sl.evictions < 2) : mc >= 2) {
+            // Prefer colder residents; hysteresis and a per-pass DMA cap avoid lifetime-miss LRU churn.
+            // All current routes and in-flight copies remain protected by the existing eviction rules.
             int best = -1, best_use = token_no;
+            int best_heat = 65536;
             for (int k = 0; k < n_slots; ++k) {
-                if (!sl.ready[(size_t)k] || sl.last_use[(size_t)k] >= best_use) continue;
+                if (!sl.ready[(size_t)k] || sl.last_use[(size_t)k] >= token_no) continue;
+                const int old = sl.slot_expert[(size_t)k];
+                const int heat = adaptive_cache && old >= 0 ? sl.heat[(size_t)old] : 0;
+                if (heat > best_heat || (heat == best_heat && sl.last_use[(size_t)k] >= best_use)) continue;
                 best_use = sl.last_use[(size_t)k];
+                best_heat = heat;
                 best = k;
             }
-            if (best >= 0) {
+            if (best >= 0 && (!adaptive_cache || (int)sl.heat[(size_t)e] >= best_heat + 2)) {
+                if (adaptive_cache) ++sl.evictions;
                 ns = best;
                 evict = true;
                 const int old = sl.slot_expert[(size_t)best];
@@ -3187,6 +3286,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         double expert_vram_gib = -1.0, profile_save_every = 10.0;
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
         int kv_mode = 0;
+        bool adaptive_cache = true, test_dsa = false;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -3211,6 +3311,13 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--tokens") ids = parse_ids(val().c_str());
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
+            else if (a == "--test-dsa-topk") test_dsa = true;
+            else if (a == "--expert-cache-policy") {
+                const std::string v = val();
+                if (v == "adaptive") adaptive_cache = true;
+                else if (v == "lru") adaptive_cache = false;
+                else throw std::runtime_error("--expert-cache-policy must be adaptive or lru");
+            }
             else if (a == "--bench-tg") bench_tg = std::stoi(val());
             else if (a == "--bench-pp") bench_pp = std::stoi(val());
             else if (a == "--bench-pp-varied") pp_varied = true;
@@ -3252,6 +3359,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
         }
         if (model_path.empty()) throw std::runtime_error("usage: strata --native MODEL.gguf [--serve | --tokens ...]");
+        if (test_dsa) return test_dsa_topk();
         if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
         if (chunk < 1 || threads < 1 || expert_slots < -1 || reserve_mib < 0 ||
@@ -3277,6 +3385,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                                         [](const Layer& l) { return l.attn == 1; }));
         Engine E;
         E.kv_mode = kv_mode;
+        E.adaptive_cache = adaptive_cache;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -3296,6 +3405,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      "nemochonk: KV %.0f MiB %s (context %d, %d B/token), threads %d, %d GPU expert slots per MoE layer%s\n",
                      (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, threads, E.n_slots,
                      profile.empty() ? " (first use)" : " (from profile)");
+        std::fprintf(stderr, "nemochonk: expert cache policy %s\n", adaptive_cache ? "adaptive" : "lru");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());

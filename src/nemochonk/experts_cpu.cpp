@@ -3,12 +3,81 @@
 
 #include "strata/kernels/cpu/iq_avx2.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <vector>
 
 #include <omp.h>
 
 namespace strata::nemochonk {
+
+// Reuse decoded IQ weights across prompt rows routed to the same expert. Keep the original
+// singleton path for decode; all intermediate/output arrays retain their original task order.
+static void run_grouped(const CpuExperts& e, const float* latent, const int32_t* tok, const int32_t* ids,
+                        float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+    namespace KC = strata::kernels::cpu;
+    const int lat = e.latent, nff = e.ff;
+    const size_t aq_stride = (size_t)(lat / 256) * 73, fq_stride = (size_t)(nff / 256) * 73;
+    constexpr int up_chunk = 128, dn_chunk = 48, max_cols = 4;
+    const int up_pieces = (nff + up_chunk - 1) / up_chunk, dn_pieces = (lat + dn_chunk - 1) / dn_chunk;
+    std::vector<int> order((size_t)tasks);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return ids[a] < ids[b]; });
+    struct Group { int start, n; };
+    std::vector<Group> groups;
+    for (int i = 0; i < tasks;) {
+        int n = 1;
+        while (i + n < tasks && n < max_cols && ids[order[i + n]] == ids[order[i]]) ++n;
+        groups.push_back({i, n});
+        i += n;
+    }
+    const int ng = (int)groups.size();
+    if (threads < 1) threads = 1;
+#pragma omp parallel num_threads(threads)
+    {
+#pragma omp for schedule(static)
+        for (int i = 0; i < tasks; ++i)
+            KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
+#pragma omp for schedule(dynamic, 1)
+        for (int p = 0; p < ng * up_pieces; ++p) {
+            const Group g = groups[p / up_pieces];
+            const int r0 = (p % up_pieces) * up_chunk, r1 = std::min(r0 + up_chunk, nff);
+            const int ex = ids[order[g.start]];
+            const void* acts[max_cols];
+            float* outs[max_cols];
+            for (int j = 0; j < g.n; ++j) {
+                const int i = order[g.start + j];
+                acts[j] = aq + (size_t)i * aq_stride;
+                outs[j] = ff + (size_t)i * nff;
+            }
+            KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, acts, g.n, outs, r0, r1);
+            for (int j = 0; j < g.n; ++j)
+                for (int r = r0; r < r1; ++r) {
+                    const float v = outs[j][r] > 0.f ? outs[j][r] : 0.f;
+                    const float c = 16.f * std::tanh(v * 0.0625f);
+                    outs[j][r] = c * c;
+                }
+        }
+#pragma omp for schedule(static)
+        for (int i = 0; i < tasks; ++i)
+            KC::q8k_quant_avx2(ff + (size_t)i * nff, fq + (size_t)i * fq_stride, nff);
+#pragma omp for schedule(dynamic, 1)
+        for (int p = 0; p < ng * dn_pieces; ++p) {
+            const Group g = groups[p / dn_pieces];
+            const int r0 = (p % dn_pieces) * dn_chunk, r1 = std::min(r0 + dn_chunk, lat);
+            const int ex = ids[order[g.start]];
+            const void* acts[max_cols];
+            float* outs[max_cols];
+            for (int j = 0; j < g.n; ++j) {
+                const int i = order[g.start + j];
+                acts[j] = fq + (size_t)i * fq_stride;
+                outs[j] = parts + (size_t)i * lat;
+            }
+            KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, acts, g.n, outs, r0, r1);
+        }
+    }
+}
 
 // Each task k: expert ids[k] applied to latent row tok[k] (an index into latent's rows of `latent` floats); the
 // result goes to parts + k * latent (unweighted).  One OpenMP region for all tasks, so a prompt chunk's per-token
@@ -17,6 +86,11 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
                           float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
     namespace KC = strata::kernels::cpu;
     if (tasks <= 0) return;
+    // The tasks from native prefill are ordered by token; decode never enters this path.
+    if (tok[0] != tok[tasks - 1]) {
+        run_grouped(e, latent, tok, ids, parts, tasks, threads, aq, fq, ff);
+        return;
+    }
     const int lat = e.latent, nff = e.ff;
     const size_t aq_stride = (size_t)(lat / 256) * 73;
     const size_t fq_stride = (size_t)(nff / 256) * 73;
