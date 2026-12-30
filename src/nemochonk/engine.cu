@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -769,6 +770,8 @@ struct Engine {
     std::vector<SlotLayer> slots;
     int n_slots = 0;
     float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
+    void **d_up_ptrs = nullptr, **d_dn_ptrs = nullptr;
+    int32_t* d_dst_row = nullptr;
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
     std::vector<int32_t> h_cpu_ids;
     // slot hit/miss counters for --bench-tg
@@ -835,9 +838,12 @@ struct Engine {
         counts.assign((size_t)NL * NE, 0);
         d_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
         d_wts = dalloc_t<float>((size_t)TMAX * TOPK);
-        d_ff = dalloc_t<float>((size_t)TMAX * FF);
+        d_ff = dalloc_t<float>((size_t)TOPK * FF);
         d_q8lat = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
-        d_q8ff = dalloc_t<float>((FF / 32) * 36 / 4 + 8);
+        d_q8ff = dalloc_t<float>((size_t)TOPK * (FF / 32) * 36 / 4 + 8);
+        d_up_ptrs = dalloc_t<void*>((size_t)TOPK);
+        d_dn_ptrs = dalloc_t<void*>((size_t)TOPK);
+        d_dst_row = dalloc_t<int32_t>((size_t)TOPK);
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -954,6 +960,14 @@ struct Engine {
         for (int i = 0; i < NL * NE; ++i)
             if (counts[(size_t)i]) order.push_back(i);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[(size_t)a] > counts[(size_t)b]; });
+        {
+            const std::string dir = path.find('/') == std::string::npos ? std::string()
+                                   : path.substr(0, path.find_last_of('/'));
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+            }
+        }
         std::ofstream f(path, std::ios::binary);
         if (!f) return false;
         const uint32_t n = (uint32_t)order.size(), hdr[] = {1, (uint32_t)NL, (uint32_t)NE, n, n};
@@ -1132,15 +1146,25 @@ struct Engine {
             stat_miss += (uint64_t)ncpu;
             CK(cudaMemcpyAsync(d_wts, h_route_w.data(), (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
             if (ngpu > 0) {
-                K::quantize_q8_1_rows(d_latent, 1, LAT, d_q8lat, stream);
+                void* h_up[TOPK];
+                void* h_dn[TOPK];
+                int32_t h_dst[TOPK];
                 for (int i = 0; i < ngpu; ++i) {
-                    const uint8_t* su = slots[li].base + (size_t)gpu_s[i] * slots[li].stride + slots[li].up_off;
-                    const uint8_t* sd = slots[li].base + (size_t)gpu_s[i] * slots[li].stride + slots[li].dn_off;
-                    K::iq_mmvq(L.up_exps.type, su, d_q8lat, d_ff, LAT, FF, 1, stream);
-                    k_relu2<<<(unsigned)((FF + 255) / 256), 256, 0, stream>>>(d_ff, FF);
-                    K::quantize_q8_1_rows(d_ff, 1, FF, d_q8ff, stream);
-                    K::iq_mmvq(L.down_exps.type, sd, d_q8ff, d_parts + (size_t)gpu_k[i] * LAT, FF, LAT, 1, stream);
+                    uint8_t* base = slots[li].base + (size_t)gpu_s[i] * slots[li].stride;
+                    h_up[i] = base + slots[li].up_off;
+                    h_dn[i] = base + slots[li].dn_off;
+                    h_dst[i] = gpu_k[i];
                 }
+                CK(cudaMemcpyAsync(d_up_ptrs, h_up, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_dn_ptrs, h_dn, (size_t)ngpu * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_dst_row, h_dst, (size_t)ngpu * 4, cudaMemcpyHostToDevice, stream));
+                // one grouped launch for the up projections, one for the down (the per-expert launches cost ~25 us
+                // each: 4 launches a layer instead of 4 x 10)
+                K::quantize_q8_1_rows(d_latent, 1, LAT, d_q8lat, stream);
+                K::iq_grouped(L.up_exps.type, d_up_ptrs, d_q8lat, d_ff, nullptr, LAT, FF, ngpu, 0, stream);
+                k_relu2<<<(unsigned)(((int64_t)ngpu * FF + 255) / 256), 256, 0, stream>>>(d_ff, (int64_t)ngpu * FF);
+                K::quantize_q8_1_rows(d_ff, ngpu, FF, d_q8ff, stream);
+                K::iq_grouped(L.down_exps.type, d_dn_ptrs, d_q8ff, d_parts, d_dst_row, FF, LAT, ngpu, FF / 32, stream);
             }
             if (ncpu > 0) {
                 experts_cpu(L, 1, h_cpu_ids.data(), ncpu);

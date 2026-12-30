@@ -25,6 +25,12 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// One launch over several experts' matrices (one column, the same row_dot as iq_mmvq): row r of expert e
+/// (w_ptrs[e], a DEVICE array of n_experts pointers) goes to y[(dst_row ? dst_row[e] : e) * n_out + r] (dst_row a
+/// device array).  The activation row of expert e is x_q8_1 + e * x_row_blocks blocks (0: all share one row).
+void iq_grouped(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* dst_row,
+                int n_in, int n_out, int n_experts, int x_row_blocks, void* stream);
+
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale = nullptr);

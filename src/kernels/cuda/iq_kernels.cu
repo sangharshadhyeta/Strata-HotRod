@@ -1383,6 +1383,28 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
     }
 }
 
+// One launch over several experts' matrices: block (x, y) computes rows 4*blockIdx.x .. +3 of expert y's matrix
+// (w_ptrs[y]) with one q8_1 column, the same row_dot_multi as mmvq_multi_kernel's single-column path.
+template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
+__global__ void __launch_bounds__(128) grouped_mmvq_kernel(const uint8_t* const* __restrict__ w_ptrs, size_t row_bytes,
+                                                           const block_q8_1* __restrict__ x, float* __restrict__ y,
+                                                           const int32_t* __restrict__ dst_row, int n_in, int n_out,
+                                                           int x_row_blocks) {
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
+    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int e = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int nb = n_in / Fmt<TY>::qk;
+    const uint8_t* wr = w_ptrs[e] + (size_t)row * row_bytes;
+    const block_q8_1* xe = x + (size_t)e * x_row_blocks;
+    int off[1] = {0};
+    float s[1];
+    row_dot_multi<TY, 1, true, STAGE_GRID>(wr, xe, off, 1, nb, lane, s, s_grid);
+    if (lane == 0) y[(size_t)(dst_row ? dst_row[e] : e) * n_out + row] = s[0];
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -3561,6 +3583,23 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
         default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
     }
     check("iq_mmvq");
+}
+
+void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* dst_row, int n_in,
+                int n_out, int n_experts, int x_row_blocks, void* stream) {
+    if (n_experts <= 0) return;
+    const size_t rb = iq_row_bytes(t, n_in);
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* W = (const uint8_t* const*) w_ptrs;
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts), block(32, 4);
+    switch (t) {
+#define STRATA_MMVQ_G(T) case T: grouped_mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); break;
+        STRATA_MMVQ_FMTS(STRATA_MMVQ_G)
+#undef STRATA_MMVQ_G
+        default: std::fprintf(stderr, "iq_grouped: type %d is not supported\n", t); std::exit(1);
+    }
+    check("iq_grouped");
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
