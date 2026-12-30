@@ -985,6 +985,21 @@ replies are ~2.4x longer). tok/s: plain 36.2, old 30.6, new 28.5 (PCIe reads gen
   stopped naturally, 19376 tok, 14 distinct lines — verbosity, not a loop), q9064 called a crash (an early stop,
   finish=stop), and the truncated intersection scored as the full comparison (old ran 88/125, new 75, plain 76 —
   deliberate, pending the owner's word on 125, which this run then supplied).
+- ASSESSMENT CONSENSUS (orchestrator + Claude, 30 Dec; Claude's view in
+  /home/Projects/serving/review-answer-30dec-2.md). Both agree: the loop half is proven (detector + donor-on-loops +
+  verified machinery), the engage half shows the donor helps prediction but not answers, the maps are the weak link,
+  the single-pass design is the right next architecture. Corrections accepted: the reply-word gain (0.693->0.479) is
+  an OFFLINE torch copy, 16 replies, layer 14 only, not measured in the engine; "old maps actively cost" (110 vs 115,
+  5 plain-only vs 0 old-only) is suggestive, not firm; the new map's verbosity is 1.2x (636 vs 518 tok/q excluding
+  the three 20k loops), not 2.4x. No measurement separates map quality from the 0/16 router disagreement. No evidence
+  the donor improves answers on normal text; "loops only" is what is SHOWN, not what is ruled out — no hard-question
+  answer test has been run. AGREEED ORDER: (1) step 35 combined check (cheaper, can change what 37 should be);
+  (2) a hard-question answer test with HEADROOM (questions plain Qwen often gets wrong) BEFORE step 33 — without it
+  better maps cannot be shown to help answers; (3) step 33 better maps (table input + more text); (4) step 37 single
+  pass; (5) the new map's repeat loops: READ the three loop replies against the old-map replies before choosing a fix
+  (the nudge treats the symptom; why the map loops is unknown — fitted on reply words with no loop term); (6) learned
+  n for affordability.
+
 - VERDICT (worker's, with the orchestrator's correction): do-not-install the reply-text map stands — new is not
   worse than old, but neither beats plain; no measured gain over plain on answers. The new map's failure mode is
   the repeat loop (3 of its losses), which is the loop-edge signal's territory (anti-loop nudge / step 39b), and
