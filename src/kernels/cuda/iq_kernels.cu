@@ -1564,163 +1564,6 @@ __global__ void __launch_bounds__(128) mmvq_shared_x_kernel(const uint8_t* const
         if (lane == c) y[m][(size_t) c * nout[m] + lr] = s[c];
 }
 
-// ---------------------------------------------------------------- tiled multi-column kernels
-// A multi-column prompt matvec reads NC columns of q8_1 activations per weight row.  Read per lane from global
-// memory that is 8 bytes of activation per weight value (18x the weight bytes at 3.5 bits), and the L1 sector
-// granularity turns each 36-byte block into ~64 bytes of traffic: the kernels run at 70-155 GB/s at 8 columns
-// against 250+ at one (measured, bench-gpu pp_*).  Here a block (128 threads = 4 warps) computes kTiledRpw rows
-// per warp (8 rows) and stages the activation tile of the current K slice in shared memory once, reused by all
-// 8 rows: the activation comes from L2 once per 8 rows and the per-lane reads are conflict-free shared loads.
-// The call order per lane is the same as row_dot_multi's (k = lane, lane + 32, ...), so the sums are bitwise
-// those of the per-column kernels.
-constexpr int kTiledRpw = 2;        // rows per warp (8 rows per 128-thread block)
-constexpr int kTiledCalls = 32;     // weight calls per K tile (one per lane)
-
-template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>>
-__global__ void __launch_bounds__(128) mmvq_multi_tiled_kernel(const uint8_t* const* __restrict__ w,
-                                                               const int32_t* __restrict__ woff,
-                                                               const int32_t* __restrict__ nout,
-                                                               float* const* __restrict__ y, int n_mat,
-                                                               size_t row_bytes, const block_q8_1* __restrict__ x,
-                                                               int n_in, int total_rows) {
-    using F = Fmt<TY>;
-    using S = Split<TY>;
-    constexpr int kBlkPerW = F::qk / 32;
-    constexpr int kWBlocks = kTiledCalls / F::ipb;
-    constexpr int kBlocks = kWBlocks * kBlkPerW;
-    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, STAGE_GRID>::value);
-    __shared__ block_q8_1 s_x[NC][kBlocks];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint32_t* s_grid = stage_iq_grid<TY, STAGE_GRID>(s_grid_buf, tid, 128);
-    const int nb = n_in / F::qk, xb = n_in / 32;
-    const int row0 = blockIdx.x * (4 * kTiledRpw) + warp * kTiledRpw;
-    int rm[kTiledRpw], rl[kTiledRpw];
-    const uint8_t* rw[kTiledRpw];
-    bool rok[kTiledRpw];
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r) {
-        const int row = row0 + r;
-        rok[r] = row < total_rows;
-        const int rr = rok[r] ? row : total_rows - 1;
-        int m = 0;
-        for (int i = 1; i < n_mat; ++i) m += (rr >= woff[i]);
-        rm[r] = m;
-        rl[r] = rr - woff[m];
-        rw[r] = w[m] + (size_t) rl[r] * row_bytes;
-    }
-    float s[kTiledRpw][NC];
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r)
-#pragma unroll
-        for (int c = 0; c < NC; ++c) s[r][c] = 0.f;
-    for (int kb0 = 0; kb0 < nb; kb0 += kWBlocks) {
-        const int wb = min(kWBlocks, nb - kb0);
-        const int blocks = wb * kBlkPerW;
-        for (int idx = tid; idx < NC * blocks; idx += 128) {
-            const int c = idx / blocks, b = idx - c * blocks;
-            s_x[c][b] = x[(size_t) c * xb + kb0 * kBlkPerW + b];
-        }
-        __syncthreads();
-        const int calls = wb * F::ipb;
-#pragma unroll
-        for (int r = 0; r < kTiledRpw; ++r) {
-            if (!rok[r]) continue;
-            for (int k = lane; k < calls; k += 32) {
-                const int kw = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const typename S::W wv = S::template load<STAGE_GRID>(rw[r], kb0 + kw, iqs, s_grid);
-#pragma unroll
-                for (int c = 0; c < NC; ++c)
-                    s[r][c] += S::apply(wv, &s_x[c][kw * kBlkPerW], iqs);
-            }
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r) {
-        if (!rok[r]) continue;
-#pragma unroll
-        for (int c = 0; c < NC; ++c) s[r][c] = warp_sum(s[r][c]);
-        const int m = rm[r], lr = rl[r];
-#pragma unroll
-        for (int c = 0; c < NC; ++c)
-            if (lane == c) y[m][(size_t) c * nout[m] + lr] = s[r][c];
-    }
-}
-
-// The grouped prompt experts with the same shared activation tile: blockIdx.y = expert, blockIdx.x covers 8 rows
-// of it; column c reads activation row acol[e*col_stride + c] (q8_1 blocks) and writes y row dst[...].
-template<int TY, int NC>
-__global__ void __launch_bounds__(128) grouped_mmvq_multi_tiled_kernel(
-        const uint8_t* const* __restrict__ w_ptrs, size_t row_bytes, const block_q8_1* __restrict__ x,
-        float* __restrict__ y, const int32_t* __restrict__ ncols, const int32_t* __restrict__ acol,
-        const int32_t* __restrict__ dst, int col_stride, int n_in, int n_out, int x_row_blocks) {
-    using F = Fmt<TY>;
-    using S = Split<TY>;
-    constexpr int kBlkPerW = F::qk / 32;
-    constexpr int kWBlocks = kTiledCalls / F::ipb;
-    constexpr int kBlocks = kWBlocks * kBlkPerW;
-    __shared__ block_q8_1 s_x[NC][kBlocks];
-    const int e = blockIdx.y;
-    const uint8_t* wp = w_ptrs[e];
-    const int n = ncols[e];
-    if (wp == nullptr || n <= 0) return;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int nb = n_in / F::qk;
-    const int row0 = blockIdx.x * (4 * kTiledRpw) + warp * kTiledRpw;
-    int off[NC], dr[NC];
-#pragma unroll
-    for (int c = 0; c < NC; ++c) {
-        const int cc = c < n ? c : n - 1;
-        off[c] = acol[(size_t) e * col_stride + cc] * x_row_blocks;
-        dr[c] = dst[(size_t) e * col_stride + cc];
-    }
-    const uint8_t* rw[kTiledRpw];
-    bool rok[kTiledRpw];
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r) {
-        const int row = row0 + r;
-        rok[r] = row < n_out;
-        rw[r] = wp + (size_t) (rok[r] ? row : n_out - 1) * row_bytes;
-    }
-    float s[kTiledRpw][NC];
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r)
-#pragma unroll
-        for (int c = 0; c < NC; ++c) s[r][c] = 0.f;
-    for (int kb0 = 0; kb0 < nb; kb0 += kWBlocks) {
-        const int wb = min(kWBlocks, nb - kb0);
-        const int blocks = wb * kBlkPerW;
-        for (int idx = tid; idx < NC * blocks; idx += 128) {
-            const int c = idx / blocks, b = idx - c * blocks;
-            s_x[c][b] = x[(size_t) off[c] + kb0 * kBlkPerW + b];
-        }
-        __syncthreads();
-        const int calls = wb * F::ipb;
-#pragma unroll
-        for (int r = 0; r < kTiledRpw; ++r) {
-            if (!rok[r]) continue;
-            for (int k = lane; k < calls; k += 32) {
-                const int kw = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const typename S::W wv = S::template load<false>(rw[r], kb0 + kw, iqs, nullptr);
-#pragma unroll
-                for (int c = 0; c < NC; ++c)
-                    s[r][c] += S::apply(wv, &s_x[c][kw * kBlkPerW], iqs);
-            }
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int r = 0; r < kTiledRpw; ++r) {
-        if (!rok[r]) continue;
-#pragma unroll
-        for (int c = 0; c < NC; ++c) s[r][c] = warp_sum(s[r][c]);
-        const int row = row0 + r;
-        if (lane < n)
-            for (int c = 0; c < NC; ++c)
-                if (lane == c) y[(size_t) dr[c] * n_out + row] = s[r][c];
-    }
-}
-
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
@@ -3954,21 +3797,23 @@ template<int TY>
 void launch_grouped_multi(bool sub8, dim3 grid, dim3 grid8, cudaStream_t s, const uint8_t* const* W, size_t rb,
                           const block_q8_1* X, float* y, const int32_t* ncols, const int32_t* acol,
                           const int32_t* dst, int col_stride, int n_in, int n_out, int x_row_blocks, int nc) {
-    if (nc <= 1) {   // one column: the warp-per-row kernel (or the 8-lane sub-warp one for short reductions)
-        if (sub8) {
-            grouped_mmvq_multi_sub8_kernel<TY, 1><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks);
-        } else {
-            const dim3 block(32, 4);
-            grouped_mmvq_multi_kernel<TY, 1><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks);
+    if (sub8) {
+        switch (nc) {
+            case 1: grouped_mmvq_multi_sub8_kernel<TY, 1><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 2: grouped_mmvq_multi_sub8_kernel<TY, 2><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 3: grouped_mmvq_multi_sub8_kernel<TY, 3><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 4: grouped_mmvq_multi_sub8_kernel<TY, 4><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            default: grouped_mmvq_multi_sub8_kernel<TY, 8><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
         }
-        return;
-    }
-    const dim3 tgrid((unsigned) ((n_out + 4 * kTiledRpw - 1) / (4 * kTiledRpw)), grid.y);
-    switch (nc) {
-        case 2: grouped_mmvq_multi_tiled_kernel<TY, 2><<<tgrid, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
-        case 3: grouped_mmvq_multi_tiled_kernel<TY, 3><<<tgrid, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
-        case 4: grouped_mmvq_multi_tiled_kernel<TY, 4><<<tgrid, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
-        default: grouped_mmvq_multi_tiled_kernel<TY, 8><<<tgrid, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+    } else {
+        const dim3 block(32, 4);
+        switch (nc) {
+            case 1: grouped_mmvq_multi_kernel<TY, 1><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 2: grouped_mmvq_multi_kernel<TY, 2><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 3: grouped_mmvq_multi_kernel<TY, 3><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            case 4: grouped_mmvq_multi_kernel<TY, 4><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+            default: grouped_mmvq_multi_kernel<TY, 8><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
+        }
     }
 }
 
@@ -4004,19 +3849,15 @@ template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 void launch_shared_x_nc(dim3 grid, dim3 block, cudaStream_t s, const uint8_t* const* W, const int32_t* woff,
                         const int32_t* nout, float* const* Y, int n_mat, size_t rb, const block_q8_1* X, int n_in,
                         int total_rows, int ncols) {
-    if (ncols <= 1) {   // one column (decode): the per-matrix row_dot, bitwise the per-matrix iq_mmvq
-        mmvq_shared_x_kernel<TY, 1, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows);
-        return;
-    }
-    const dim3 tgrid((unsigned) ((total_rows + 4 * kTiledRpw - 1) / (4 * kTiledRpw)));
     switch (ncols) {
-        case 2: mmvq_multi_tiled_kernel<TY, 2, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        case 3: mmvq_multi_tiled_kernel<TY, 3, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        case 4: mmvq_multi_tiled_kernel<TY, 4, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        case 5: mmvq_multi_tiled_kernel<TY, 5, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        case 6: mmvq_multi_tiled_kernel<TY, 6, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        case 7: mmvq_multi_tiled_kernel<TY, 7, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
-        default: mmvq_multi_tiled_kernel<TY, 8, STAGE_GRID><<<tgrid, 128, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 1: mmvq_shared_x_kernel<TY, 1, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 2: mmvq_shared_x_kernel<TY, 2, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 3: mmvq_shared_x_kernel<TY, 3, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 4: mmvq_shared_x_kernel<TY, 4, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 5: mmvq_shared_x_kernel<TY, 5, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 6: mmvq_shared_x_kernel<TY, 6, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        case 7: mmvq_shared_x_kernel<TY, 7, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
+        default: mmvq_shared_x_kernel<TY, 8, STAGE_GRID><<<grid, block, 0, s>>>(W, woff, nout, Y, n_mat, rb, X, n_in, total_rows); break;
     }
 }
 
