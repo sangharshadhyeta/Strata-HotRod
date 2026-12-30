@@ -12,7 +12,18 @@ Scripts as run on the development PC (absolute paths inside). Data and maps are 
   Kept-aside MMLU-Pro questions, 75 pairs: old maps 69 right, new 68 with three loops to the 20k limit.
 - End-of-text guesses mid-text happen only in user-turn/template text; upstream llama.cpp does the same (not our loader).
 
+## Full 125-question run (30 Dec, expert-donor build; the run was stopped at 93 of 125 for the new map)
+| questions | arm | right | replies to the 20k limit |
+|---|---|---|---|
+| 125 | plain Qwen (donor off) | 115 | 2 |
+| 125 | old maps | 110 | 2 |
+| same 93 | plain / old / new | 88 / 85 / 87 | 0 / 0 / 3 |
+
+No gain from the donor on these questions. They were all answered correctly by Qwen3.8 before (little headroom), one run
+each. `questions/run_full.sh` and `score_full.py` run and score it. Speeds that day were low because the GPU's root port
+had its PCIe target speed set to 2.5 GT/s (fixed with setpci; not part of this repo).
+
 ## Open
-- Plain Qwen (donor off) against the donor on the same questions: `questions/plain.sh` (does the donor help at all?).
+- A test with headroom (questions plain Qwen often gets wrong): not done.
 - Layer 18 added nothing in the next-word fit. Only layers 14 and 18 are fitted; 40 layers on hold.
 - A score on the final answer only (not on matching words) was proposed, not built.
