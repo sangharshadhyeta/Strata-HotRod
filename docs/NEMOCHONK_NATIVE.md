@@ -32,7 +32,7 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
 * **Serve protocol** (`--serve`): `INFO context=N`, `READY <ctx> stop`, `GEN <max_new> [key=value ...] <ids>`,
   `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
-* **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
+* **Prompt reading** runs in chunks of up to 32 tokens (`iq_mmvq` / `iq_grouped_multi` multi-column kernels);
   decode is one token.  With `--expert-slots 0` a prompt chunk runs all its routed experts on the CPU pool.
   With slots, a prompt chunk routes on the device too (`k_route_topk_t`: one block per token, the weights to
   device memory, the ids and the latent rows to pinned memory, one publish flag per token) so the host builds
@@ -184,7 +184,7 @@ python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --p
   slower per byte than the single-column decode kernels).
 * No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
   (`GENI` refused).
-* Prompt chunk is at most 8 tokens (`--chunk N` 1..8; no tensor-core MMQ prompt path yet).
+* Prompt chunk defaults to 32 tokens (`--chunk N` 1..32); MMQ is optional.
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).
 
 ## Native cache budget and admission
@@ -242,7 +242,7 @@ build-hotrod-nano/strata --native "$MODEL" --kv int8 --max-context 128000 \
 
 Report the timing, slot hit rate, admissions and drain time. A workload-dependent speedup is
 expected, not guaranteed: this 95B/A7B model has different active weights from the Qwen A3B
-families and does not yet have speculative decode or tensor-core prompt MMQ.
+families and does not yet have speculative decode; tensor-core prompt MMQ is opt-in.
 
 ### Long-context GPU attention and host memory
 
@@ -250,7 +250,7 @@ The native DSA path now splits attention into eight 256-cell tiles, followed by 
 softmax merge. With 16 heads this permits up to 128 active CTAs per decode token instead of
 16. The selected IDs and KV storage formats are unchanged; the floating-point reduction
 order changes. The indexer uses one warp per score and batches the query projections and
-causal position scans during prefill. This is not yet a tensor-core MMQ prefill engine.
+causal position scans during prefill. Tensor-core MMQ is available as an opt-in backend for eligible projections.
 Use `--dsa-attn legacy` to compare against the old attention reduction (both modes use
 the new batched indexer).
 
@@ -278,8 +278,8 @@ model's loader or server config is changed.
 
 ### Experimental 32-row / tensor-core prompt backend
 
-The tested default remains 8-row MMVQ. Explicit `--chunk 16` or `--chunk 32`
-raises the prompt microbatch limit; legacy projection and expert kernels still receive
+The default is 32-row MMVQ (also `--prefill auto`); `--chunk 8` retains the old baseline.
+Fixed-residency parity was bitwise identical at 8, 16 and 32 rows on the IQ3_S Nano build; legacy projection and expert kernels still receive
 at most eight columns and split hot experts into non-overlapping groups. Decode continues
 using the original single-row path. `--prefill-kernel mmq` enables the existing HotRod
 integer tensor-core MMQ for eligible dense products and grouped resident expert up/down
@@ -289,8 +289,7 @@ and no over-read is required, otherwise it gathers resident expert matrices into
 device scratch. No weight is re-quantized.
 
 This is experimental: MMQ activation layout and accumulation order differ from MMVQ,
-so model logits need evaluation. The automatic chunk cap remains 8 without MMQ;
-`--prefill auto --prefill-kernel mmq` selects up to 32. Compare all variants before
+so model logits need evaluation. Both MMVQ and MMQ use the same automatic cap of 32. Compare all variants before
 using in the server. The MMQ scratch (allocated only on opt-in) and the larger native
 prompt buffers may reduce the number of GPU expert slots.
 
@@ -305,8 +304,7 @@ done
 ```
 
 The parity diagnostic prints final-logit top-1, top-5 overlap, relative RMSE and cosine
-similarity on the same 96-token prefix. GPU/CPU expert residency can differ between
-passes; it is a regression signal, not proof of equivalence to llama.cpp.
+similarity on the same 96-token prefix. GPU/CPU expert residency is fixed during these passes; it is a regression signal, not proof of equivalence to llama.cpp.
 The benchmark prints actual dense and grouped expert MMQ product counts, so an unsupported
 matrix cannot silently be mistaken for a tensor-core speedup.
 
@@ -317,7 +315,10 @@ drift, `--prefill-kernel mmq-dense` enables only dense MMQ and `--prefill-kernel
 enables only resident expert MMQ. Both retain the other projection class on MMVQ.
 `--test-prefill-parity` now warms the expert cache once and freezes its resident set
 across all variants, including an identical 8-row repeat, 16/32-row MMVQ and the three
-MMQ choices. It prints hits/misses and product counts alongside final-logit similarity.
+original MMQ choices plus `mmq-iq` (dense IQ/Q8_0 only, K-quants and routed experts on MMVQ)
+and `mmq-ffn` (IQ/Q8_0 dense/shared FFN up/down only, attention, routing and latent projections on MMVQ).
+The latter are experimental quality/speed candidates, not accuracy guarantees. Dense-only modes allocate no expert-gather scratch.
+It prints hits/misses and product counts alongside final-logit similarity.
 The repeat is a determinism control, not a llama.cpp reference.
 
 `--test-mmq-products` independently compares actual model weight matrices and
@@ -330,8 +331,10 @@ accuracy guarantee.
 ```bash
 build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --test-mmq-products
 build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-prefill-parity
-for mode in mmq-dense mmq-expert; do
+for mode in mmq-iq mmq-ffn; do
   build-hotrod-nano/strata --native "$MODEL" --max-context 128000 --kv int8 \
     --pool-workers 9 --prefill-kernel "$mode" --chunk 32 --bench-pp 4096 --bench-pp-varied
 done
 ```
+
+Prompt CPU expert misses now use a batched contiguous upload and device scatter when four or more products are missing. Smaller miss lists and the decode path retain the direct copies. This changes data transfer only, not expert selection or arithmetic.
