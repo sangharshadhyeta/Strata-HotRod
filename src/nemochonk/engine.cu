@@ -500,13 +500,15 @@ __global__ void k_gdp_gb_conv(const float* q, const float* k, const float* v, co
     state[c * 3 + 2] = s2;
 }
 
-// The gated delta-product step for one token and one group: decay, 3 Householder updates, read, gate, RMSNorm.
-// Grid (24 groups, T tokens), 64 threads (one per state row); the state lives in shared memory ([128][64],
-// dim-major so the 64 lanes read consecutive banks) and is written back once.
+// The gated delta-product step for one group: decay, 3 Householder updates, read, gate, RMSNorm.  Grid (24 groups),
+// 64 threads (one per state row); the state lives in shared memory ([128][64], dim-major so the 64 lanes read
+// consecutive banks) and is written back once.  The T tokens of a prompt chunk run IN ORDER inside the block: the
+// recurrence is sequential (token t starts from the state token t-1 left), so every block owns its group's state
+// alone.  (With one block per token they all read and wrote the same state: a race, and tokens 1..T-1 ignored the
+// updates of the tokens before them.)
 __global__ void k_gdp(const float* mixed, const float* g, const float* beta, const float* gate, const float* ssm_norm,
                       float* state, float* out, int T, float eps) {
     const int h = blockIdx.x;
-    const int t = blockIdx.y;
     const int i = threadIdx.x;  // 0..63
     __shared__ float st[128][64];
     __shared__ float key[128];
@@ -514,16 +516,41 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
     __shared__ float red[64];
     float* gst = state + (size_t)h * 64 * 128;
     for (int j = 0; j < 128; ++j) st[j][i] = gst[(size_t)i * 128 + j];
-    const float* mix = mixed + (size_t)t * GDP_CH;
-    const float d = expf(g[(size_t)t * GDP_G + h]);
-    for (int j = 0; j < 128; ++j) st[j][i] *= d;
-    for (int step = 0; step < GDP_R; ++step) {
-        const float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
+    for (int t = 0; t < T; ++t) {
+        const float* mix = mixed + (size_t)t * GDP_CH;
+        const float d = expf(g[(size_t)t * GDP_G + h]);
+        for (int j = 0; j < 128; ++j) st[j][i] *= d;
+        for (int step = 0; step < GDP_R; ++step) {
+            const float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
+            float s = 0.f;
+            for (int j = i; j < 128; j += 64) {
+                const float kv = ks[j];
+                key[j] = kv;
+                s += kv * kv;
+            }
+            red[i] = s;
+            __syncthreads();
+            for (int off = 32; off > 0; off >>= 1) {
+                if (i < off) red[i] += red[i + off];
+                __syncthreads();
+            }
+            const float kn = rsqrtf(red[0] + 1e-6f);
+            for (int j = i; j < 128; j += 64) key[j] *= kn;
+            __syncthreads();
+            const float* vs = mix + 12288 + ((size_t)step * GDP_G + h) * 64;
+            const float b = beta[(size_t)t * 72 + (size_t)step * GDP_G + h];
+            float dot = 0.f;
+            for (int j = 0; j < 128; ++j) dot += st[j][i] * key[j];
+            const float delta = b * (vs[i] - dot);
+            for (int j = 0; j < 128; ++j) st[j][i] += delta * key[j];
+            __syncthreads();
+        }
+        const float* qs = mix + h * 128;
         float s = 0.f;
         for (int j = i; j < 128; j += 64) {
-            const float kv = ks[j];
-            key[j] = kv;
-            s += kv * kv;
+            const float qx = qs[j];
+            qv[j] = qx;
+            s += qx * qx;
         }
         red[i] = s;
         __syncthreads();
@@ -531,45 +558,23 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
             if (i < off) red[i] += red[i + off];
             __syncthreads();
         }
-        const float kn = rsqrtf(red[0] + 1e-6f);
-        for (int j = i; j < 128; j += 64) key[j] *= kn;
+        const float qn = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)128);
+        float o = 0.f;
+        for (int j = 0; j < 128; ++j) o += st[j][i] * qv[j];
+        o *= qn;
+        const float gt = gate[(size_t)t * 1536 + h * 64 + i];
+        o *= gt / (1.f + expf(-gt));
         __syncthreads();
-        const float* vs = mix + 12288 + ((size_t)step * GDP_G + h) * 64;
-        const float b = beta[(size_t)t * 72 + (size_t)step * GDP_G + h];
-        float dot = 0.f;
-        for (int j = 0; j < 128; ++j) dot += st[j][i] * key[j];
-        const float delta = b * (vs[i] - dot);
-        for (int j = 0; j < 128; ++j) st[j][i] += delta * key[j];
+        red[i] = o * o;
         __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if (i < off) red[i] += red[i + off];
+            __syncthreads();
+        }
+        const float rn = rsqrtf(red[0] / 64.f + eps);
+        out[(size_t)t * 1536 + h * 64 + i] = o * rn * ssm_norm[h * 64 + i];
+        __syncthreads();   // red/key/qv are reused by the next token
     }
-    const float* qs = mix + h * 128;
-    float s = 0.f;
-    for (int j = i; j < 128; j += 64) {
-        const float qx = qs[j];
-        qv[j] = qx;
-        s += qx * qx;
-    }
-    red[i] = s;
-    __syncthreads();
-    for (int off = 32; off > 0; off >>= 1) {
-        if (i < off) red[i] += red[i + off];
-        __syncthreads();
-    }
-    const float qn = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)128);
-    float o = 0.f;
-    for (int j = 0; j < 128; ++j) o += st[j][i] * qv[j];
-    o *= qn;
-    const float gt = gate[(size_t)t * 1536 + h * 64 + i];
-    o *= gt / (1.f + expf(-gt));
-    __syncthreads();
-    red[i] = o * o;
-    __syncthreads();
-    for (int off = 32; off > 0; off >>= 1) {
-        if (i < off) red[i] += red[i + off];
-        __syncthreads();
-    }
-    const float rn = rsqrtf(red[0] / 64.f + eps);
-    out[(size_t)t * 1536 + h * 64 + i] = o * rn * ssm_norm[h * 64 + i];
     for (int j = 0; j < 128; ++j) gst[(size_t)i * 128 + j] = st[j][i];
 }
 
@@ -1136,6 +1141,7 @@ struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
     int threads = 8;
+    int chunk_max = TMAX;   // prompt chunk rows (--chunk N, 1..TMAX; 1 processes one token at a time)
     cudaStream_t stream = nullptr;
 
     // device scratch
@@ -1172,10 +1178,16 @@ struct Engine {
         size_t up_off = 0, dn_off = 0, stride = 0;
         std::vector<int16_t> slot_of;
         std::vector<uint8_t> ready;   // the admission copy has been ordered before the compute stream
+        std::vector<int32_t> slot_expert;   // expert held by each slot (-1: none)
+        std::vector<int32_t> last_use;      // token counter of the last use (LRU victim choice)
+        std::vector<uint8_t> misses;        // miss count per expert (a slot is admitted on the second miss)
         int next = 0;
     };
     std::vector<SlotLayer> slots;
     int n_slots = 0;
+    int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
+    void* p_null = nullptr;           // pinned nullptr for clearing a residency-table entry on eviction
+    cudaEvent_t ev_slot_free = nullptr;   // recorded at the top of forward: prior tokens' graphs are done
     // Slot admissions: the main thread only queues (li, e, s); a worker thread stages the expert's bytes in
     // pinned memory and DMAs them to the slot on a second stream, so the copy overlaps the compute stream.
     // (A pageable copy from the mapped GGUF drains the compute stream and blocks the host: ~0.3 ms per expert,
@@ -1190,6 +1202,7 @@ struct Engine {
     std::condition_variable admit_cv;
     struct AdmitReq {
         int li, e, s;
+        bool evict = false;   // the slot held another expert: wait for the prior tokens' graphs before overwriting
     };
     struct AdmitDone {
         int li, e, s;
@@ -1382,6 +1395,9 @@ struct Engine {
         g_seg.assign(moe_layers.size() + 1, Graph{});
         g_seg_long.assign(moe_layers.size() + 1, Graph{});
         CK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_slot_free, cudaEventDisableTiming));
+        p_null = pin(sizeof(void*));
+        *(void**)p_null = nullptr;
         {
             size_t maxs = 0;
             for (const Layer& L : m->layers)
@@ -1500,7 +1516,12 @@ struct Engine {
         n_slots = S;
         if (S == 0) return;
         for (int i = 0; i < NL; ++i)
-            if (slots[i].stride) slots[i].ready.assign((size_t)S, 0);
+            if (slots[i].stride) {
+                slots[i].ready.assign((size_t)S, 0);
+                slots[i].slot_expert.assign((size_t)S, -1);
+                slots[i].last_use.assign((size_t)S, -1);
+                slots[i].misses.assign(NE, 0);
+            }
         for (int i = 0; i < NL; ++i) {
             if (!slots[i].stride) continue;
             uint8_t* p = nullptr;
@@ -1509,19 +1530,53 @@ struct Engine {
         }
     }
 
-    // The slot holding expert e of layer li, admitting it into a free slot when there is one; -1 = compute on
-    // the CPU (also for the token that admits it: its copy is still in flight, see admit_worker).
+    // The slot holding expert e of layer li, admitting it when there is a free slot or (from its second miss) by
+    // evicting the least recently used slot not touched by the current token; -1 = compute on the CPU (also for the
+    // token that admits it: its copy is still in flight, see admit_worker).
     int slot_for(int li, int e) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return -1;
         const int s = sl.slot_of[(size_t)e];
-        if (s >= 0) return sl.ready[(size_t)s] ? s : -1;   // in flight: the token runs it on the CPU
-        if (sl.next >= n_slots) return -1;
-        const int ns = sl.next++;
+        if (s >= 0) {
+            if (sl.ready[(size_t)s]) {
+                sl.last_use[(size_t)s] = token_no;
+                return s;
+            }
+            return -1;   // in flight: the token runs it on the CPU
+        }
+        const uint8_t mc = sl.misses[(size_t)e] < 255 ? (uint8_t)(sl.misses[(size_t)e] + 1) : 255;
+        sl.misses[(size_t)e] = mc;
+        int ns = -1;
+        bool evict = false;
+        if (sl.next < n_slots) {
+            ns = sl.next++;
+        } else if (mc >= 2) {   // LRU victim among the slots this token has not used (still in flight or in use)
+            int best = -1, best_use = token_no;
+            for (int k = 0; k < n_slots; ++k) {
+                if (!sl.ready[(size_t)k] || sl.last_use[(size_t)k] >= best_use) continue;
+                best_use = sl.last_use[(size_t)k];
+                best = k;
+            }
+            if (best >= 0) {
+                ns = best;
+                evict = true;
+                const int old = sl.slot_expert[(size_t)best];
+                if (old >= 0) {
+                    sl.slot_of[(size_t)old] = -1;
+                    // clear the device residency entry of the evicted expert before the next route kernel
+                    CK(cudaMemcpyAsync(d_up_tab[li] + old, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+                    CK(cudaMemcpyAsync(d_dn_tab[li] + old, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+                }
+            }
+        }
+        if (ns < 0) return -1;
         sl.slot_of[(size_t)e] = (int16_t)ns;
+        sl.slot_expert[(size_t)ns] = e;
+        sl.ready[(size_t)ns] = 0;
+        sl.last_use[(size_t)ns] = token_no;
         {
             std::lock_guard<std::mutex> lk(admit_mu);
-            admit_q.push_back(AdmitReq{li, e, ns});
+            admit_q.push_back(AdmitReq{li, e, ns, evict});
         }
         admit_cv.notify_one();
         return -1;
@@ -1556,6 +1611,8 @@ struct Engine {
             std::memcpy(st, L.up_exps.h + (size_t)r.e * ub, ub);
             std::memcpy(st + ub_a, L.down_exps.h + (size_t)r.e * db, db);
             uint8_t* dst = sl.base + (size_t)r.s * sl.stride;
+            // an evicted slot may still be read by the prior tokens' graphs: start the copy after them
+            if (r.evict) CK(cudaStreamWaitEvent(copy_stream, ev_slot_free));
             CK(cudaMemcpyAsync(dst + sl.up_off, st, ub, cudaMemcpyHostToDevice, copy_stream));
             CK(cudaMemcpyAsync(dst + sl.dn_off, st + ub_a, db, cudaMemcpyHostToDevice, copy_stream));
             // two events on the same copy_stream: the worker's own (to know when staging slot b is free) and
@@ -1583,6 +1640,9 @@ struct Engine {
     // hundreds of admissions (the first prompt) never waits for the worker; the experts whose copies are still in
     // flight run on the CPU (slot_for returns -1 until the slot is ready).
     void drain_admissions() {
+        // marks the point before this token's graphs: an admission that overwrites an evicted slot waits on it,
+        // so the prior tokens' graphs (the last users of that slot) are done
+        CK(cudaEventRecord(ev_slot_free, stream));
         for (cudaEvent_t e : ev_retire) CK(cudaEventDestroy(e));
         ev_retire.clear();
         std::vector<AdmitDone> done;
@@ -1800,8 +1860,8 @@ struct Engine {
         k_gdp_gb_conv<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, d_alpha,
                                                                 d_beta, L.ssm_dt, L.ssm_a, d_g, d_beta, T, m->decay_min,
                                                                 m->has_dmin ? 1 : 0);
-        k_gdp<<<dim3(GDP_G, T), 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm, gdp[li].state, d_gdp, T,
-                                                 m->eps_rms);
+        k_gdp<<<GDP_G, 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm, gdp[li].state, d_gdp, T,
+                                         m->eps_rms);
         mm(L.wo, d_gdp, T, d_u);
     }
 
@@ -2148,18 +2208,15 @@ struct Engine {
             ce.down_stride = L.down_exps.stride;
             ce.latent = LAT;
             ce.ff = FF;
-            int off = 0;
-            for (int t = 0; t < T; ++t) {
-                const int nt = cpu_n[t];
-                if (nt <= 0) continue;
-                ce.topk = nt;
-                run_cpu_experts(ce, p_latent + (size_t)t * LAT, cpu_ids + off, p_parts, 1, threads, h_aq.data(),
-                                h_fq.data(), h_ff.data());
-                for (int i = 0; i < nt; ++i)
-                    CK(cudaMemcpyAsync(d_parts + (size_t)cpu_dst[off + i] * LAT, p_parts + (size_t)i * LAT,
-                                       (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
-                off += nt;
-            }
+            // one OpenMP region for every token's misses of this layer (the per-token lists differ in length)
+            int32_t tok_list[TOPK * TMAX];
+            for (int t = 0, k = 0; t < T; ++t)
+                for (int j = 0; j < cpu_n[t]; ++j) tok_list[k++] = t;
+            run_cpu_experts_list(ce, p_latent, tok_list, cpu_ids, p_parts, ncpu_tot, threads, h_aq.data(),
+                                 h_fq.data(), h_ff.data());
+            for (int i = 0; i < ncpu_tot; ++i)
+                CK(cudaMemcpyAsync(d_parts + (size_t)cpu_dst[i] * LAT, p_parts + (size_t)i * LAT, (size_t)LAT * 4,
+                                   cudaMemcpyHostToDevice, stream));
             stat_cpu_ms += ms_since(c0);
         }
         k_moe_combine_t<<<dim3((unsigned)((LAT + 255) / 256), (unsigned)T), 256, 0, stream>>>(d_parts, d_wts,
@@ -2289,6 +2346,7 @@ struct Engine {
     }
 
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
+        ++token_no;
         {
             const auto d0 = Clock::now();
             drain_admissions();
@@ -2387,7 +2445,7 @@ struct Engine {
     int64_t process(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
         int64_t done = 0;
         while (done < n) {
-            const int T = (int)std::min<int64_t>(TMAX, n - done);
+            const int T = (int)std::min<int64_t>(chunk_max, n - done);
             const bool head = done + T == n;
             forward(toks + done, T, pos, head);
             pos += T;
@@ -2946,7 +3004,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (!KC::cpu_avx2_ok()) throw std::runtime_error("the CPU expert kernels need AVX2");
         if (ctx < TMAX || ctx > (1 << 20)) throw std::runtime_error("--max-context out of range");
         if (chunk < 1) chunk = 512;
-        (void)chunk;
+        const int chunk_rows = std::max(1, std::min(chunk, TMAX));   // --chunk N: prompt rows per pass (<= TMAX)
 
         Model model;
         std::string err;
@@ -2963,6 +3021,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         Engine E;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
+        E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
         E.init_slots(expert_slots);
         if (!profile.empty()) {

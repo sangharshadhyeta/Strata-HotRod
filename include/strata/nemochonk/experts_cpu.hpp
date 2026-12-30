@@ -25,4 +25,10 @@ struct CpuExperts {
 void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
                      int T, int threads, uint32_t* aq, uint32_t* fq, float* ff);
 
+/// A general task list, one OpenMP region for all tasks: task k applies expert ids[k] to latent row tok[k]
+/// (an index into latent's rows) and writes parts + k * latent.  A prompt chunk's misses of a layer, whose
+/// per-token lists have different lengths, go through this in one call.
+void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_t* tok, const int32_t* ids,
+                          float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff);
+
 }  // namespace strata::nemochonk

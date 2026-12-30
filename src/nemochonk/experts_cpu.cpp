@@ -4,15 +4,19 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 
 #include <cmath>
+#include <vector>
 
 #include <omp.h>
 
 namespace strata::nemochonk {
 
-void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
-                     int T, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+// Each task k: expert ids[k] applied to latent row tok[k] (an index into latent's rows of `latent` floats); the
+// result goes to parts + k * latent (unweighted).  One OpenMP region for all tasks, so a prompt chunk's per-token
+// misses of a layer share one fork/join instead of one per token.
+void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_t* tok, const int32_t* ids,
+                          float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
     namespace KC = strata::kernels::cpu;
-    const int tasks = T * e.topk;
+    if (tasks <= 0) return;
     const int lat = e.latent, nff = e.ff;
     const size_t aq_stride = (size_t)(lat / 256) * 73;
     const size_t fq_stride = (size_t)(nff / 256) * 73;
@@ -27,10 +31,9 @@ void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* id
         // 1. Q8_K activations of the latent rows
 #pragma omp for schedule(static)
         for (int i = 0; i < tasks; ++i) {
-            const int t = i / e.topk;
-            KC::q8k_quant_avx2(latent + (size_t)t * lat, aq + (size_t)i * aq_stride, lat);
+            KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
         }
-        // 2. up projection + relu2, pieces of rows so 10 experts spread over the pool
+        // 2. up projection + relu2, pieces of rows so the experts spread over the pool
 #pragma omp for schedule(dynamic, 1)
         for (int p = 0; p < tasks * up_pieces; ++p) {
             const int i = p / up_pieces;
@@ -51,7 +54,7 @@ void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* id
         for (int i = 0; i < tasks; ++i) {
             KC::q8k_quant_avx2(ff + (size_t)i * nff, fq + (size_t)i * fq_stride, nff);
         }
-        // 4. down projection, scaled by the router weight straight into parts
+        // 4. down projection straight into parts
 #pragma omp for schedule(dynamic, 1)
         for (int p = 0; p < tasks * dn_pieces; ++p) {
             const int i = p / dn_pieces;
@@ -64,6 +67,21 @@ void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* id
             KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, &act, 1, &outp, r0, r1);
         }
     }
+}
+
+void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
+                     int T, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+    const int tasks = T * e.topk;
+    if (tasks <= 0) return;
+    int32_t stack_tok[256];
+    if (tasks <= 256) {
+        for (int i = 0; i < tasks; ++i) stack_tok[i] = i / e.topk;
+        run_cpu_experts_list(e, latent, stack_tok, ids, parts, tasks, threads, aq, fq, ff);
+        return;
+    }
+    std::vector<int32_t> tok((size_t)tasks);
+    for (int i = 0; i < tasks; ++i) tok[(size_t)i] = i / e.topk;
+    run_cpu_experts_list(e, latent, tok.data(), ids, parts, tasks, threads, aq, fq, ff);
 }
 
 }  // namespace strata::nemochonk
