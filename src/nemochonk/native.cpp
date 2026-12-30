@@ -85,6 +85,32 @@ struct Resident {
         if (packed)
             cudaFree(packed);
     }
+    static constexpr size_t reserve = size_t(600) << 20;
+    void limitBudget(size_t requested) {
+        if (!requested) return;
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total));
+        left = std::min(requested, free > reserve ? free - reserve : size_t(0));
+        std::cerr << "[HotRod Nemo] CUDA free " << (free >> 20) << " MiB, weight cap "
+                  << (left >> 20) << " MiB, reserve " << (reserve >> 20) << " MiB\n";
+    }
+    bool allocate(void **dst, size_t bytes) {
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total));
+        if (free > reserve && bytes <= free - reserve) {
+            cudaError_t status = cudaMalloc(dst, bytes);
+            if (status == cudaSuccess) return true;
+            if (status != cudaErrorMemoryAllocation) check(status);
+            // Consume only the allocation failure, never suppress a kernel error.
+            const auto last = cudaGetLastError();
+            if (last != cudaErrorMemoryAllocation) check(last);
+        }
+        std::cerr << "[HotRod Nemo] CUDA cache capped: free=" << (free >> 20)
+                  << " MiB, requested=" << bytes << " bytes, resident matrices=" << weights.size()
+                  << ". New misses will run on CPU.\n";
+        left = 0;
+        return false;
+    }
     bool stage(Matrix m) {
         if (!kernels::iq_supported(m.type) || kernels::iq_row_bytes(m.type, m.cols) != m.stride)
             return false;
@@ -93,13 +119,11 @@ struct Resident {
             size_t bytes = m.rows * m.stride;
             if (bytes > left)
                 return false;
-            if (!input) {
-                check(cudaMalloc(&input, 12288 * 4));
-                check(cudaMalloc(&packed, 12288 / 32 * 36));
-                check(cudaMalloc(&output, Vocab * 4));
-            }
+            if (!input && (!allocate(&input, 12288 * 4) || !allocate(&packed, 12288 / 32 * 36) ||
+                           !allocate(&output, Vocab * 4)))
+                return false;
             void *w = nullptr;
-            check(cudaMalloc(&w, bytes));
+            if (!allocate(&w, bytes)) return false;
             it = weights.emplace(m.data, w).first;
             check(cudaMemcpy(w, m.data, bytes, cudaMemcpyHostToDevice));
             left -= bytes;
@@ -573,7 +597,7 @@ int run(int argc, char **argv) {
         omp_set_num_threads(workers);
         engine.int8 = kv == "int8";
 #ifdef HOTROD_NEMO_CUDA
-        engine.gpu.left = size_t(budget) << 20;
+        engine.gpu.limitBudget(size_t(budget) << 20);
         if (!profile.empty()) {
             require(budget > 0, "profile needs a GPU budget");
             std::ifstream f(profile, std::ios::binary);
