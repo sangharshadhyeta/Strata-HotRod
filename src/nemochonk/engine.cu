@@ -1038,6 +1038,7 @@ struct Engine {
     std::vector<Graph> g_seg;
     std::vector<int> moe_layers;
     bool use_graph = true;
+    bool skip_cpu = false;   // --bench-no-cpu: decode timing with the CPU miss work left out (diagnostic)
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
     std::vector<int32_t> h_cpu_ids;
     // slot hit/miss counters for --bench-tg
@@ -1775,10 +1776,12 @@ struct Engine {
         if (T > 1 && n_slots > 0) {
             // prompt chunk: the selections whose experts are in GPU slots run there, each expert's weight rows
             // read once for all the tokens that picked it; the misses run on the CPU pool at the same time; both
-            // write d_parts and one GPU combine sums the ten weighted parts per token
+            // write d_parts and one GPU combine sums the ten weighted parts per token.  The resident experts are
+            // bucketed by their column count (1, 2, 3, 4, 5-8) so every launch's kernel is that exact width.
             int exp_idx[NE];
             for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
             int ng_exp = 0, gsel = 0;   // distinct resident experts; GPU selections so far
+            int exp_ncols[TOPK * TMAX], exp_slot[TOPK * TMAX];
             int cpu_n[TMAX], cpu_ids[TOPK * TMAX], cpu_dst[TOPK * TMAX], ncpu_tot = 0;
             for (int t = 0; t < T; ++t) {
                 int nt = 0;
@@ -1791,16 +1794,10 @@ struct Engine {
                         if (y < 0) {
                             y = ng_exp++;
                             exp_idx[e] = y;
-                            uint8_t* base = slots[li].base + (size_t)sl * slots[li].stride;
-                            p_gm_up[y] = base + slots[li].up_off;
-                            p_gm_dn[y] = base + slots[li].dn_off;
-                            p_gm_ncols[y] = 0;
+                            exp_ncols[y] = 0;
+                            exp_slot[y] = sl;
                         }
-                        const int c = p_gm_ncols[y]++;
-                        p_gm_acol[y * kGmCols + c] = t;     // token row of d_q8lat (up projection)
-                        p_gm_row[y * kGmCols + c] = gsel;   // compact row of d_ff / d_q8ff
-                        p_gm_dst[y * kGmCols + c] = s;      // row of d_parts (t*10 + k)
-                        ++gsel;
+                        ++exp_ncols[y];
                         ++stat_hit;
                     } else {
                         cpu_ids[ncpu_tot] = e;
@@ -1813,6 +1810,44 @@ struct Engine {
                 cpu_n[t] = nt;
             }
             if (ng_exp > 0) {
+                static const int bwidth[5] = {1, 2, 3, 4, 8};
+                int bstart[6], bcount[5], order[TOPK * TMAX], pos_of[TOPK * TMAX], col_fill[TOPK * TMAX];
+                int cur = 0;
+                for (int b = 0; b < 5; ++b) {
+                    bstart[b] = cur;
+                    bcount[b] = 0;
+                    for (int y = 0; y < ng_exp; ++y) {
+                        const int n = exp_ncols[y];
+                        const bool in = b < 4 ? n == bwidth[b] : n >= 5;
+                        if (in) {
+                            pos_of[y] = cur;
+                            order[cur++] = y;
+                            ++bcount[b];
+                        }
+                    }
+                }
+                bstart[5] = cur;
+                for (int y = 0; y < ng_exp; ++y) {
+                    col_fill[y] = 0;
+                    const int ny = pos_of[y];
+                    uint8_t* base = slots[li].base + (size_t)exp_slot[y] * slots[li].stride;
+                    p_gm_up[ny] = base + slots[li].up_off;
+                    p_gm_dn[ny] = base + slots[li].dn_off;
+                    p_gm_ncols[ny] = exp_ncols[y];
+                }
+                for (int t = 0; t < T; ++t) {
+                    for (int k = 0; k < TOPK; ++k) {
+                        const int s = t * TOPK + k;
+                        const int y = exp_idx[h_route_ids[(size_t)s]];
+                        if (y < 0) continue;   // a CPU selection
+                        const int ny = pos_of[y];
+                        const int c = col_fill[y]++;
+                        p_gm_acol[ny * kGmCols + c] = t;     // token row of d_q8lat (up projection)
+                        p_gm_row[ny * kGmCols + c] = gsel;   // compact row of d_ff / d_q8ff
+                        p_gm_dst[ny * kGmCols + c] = s;      // row of d_parts (t*10 + k)
+                        ++gsel;
+                    }
+                }
                 CK(cudaMemcpyAsync(d_gm_up, p_gm_up, (size_t)ng_exp * sizeof(void*), cudaMemcpyHostToDevice, stream));
                 CK(cudaMemcpyAsync(d_gm_dn, p_gm_dn, (size_t)ng_exp * sizeof(void*), cudaMemcpyHostToDevice, stream));
                 CK(cudaMemcpyAsync(d_gm_ncols, p_gm_ncols, (size_t)ng_exp * 4, cudaMemcpyHostToDevice, stream));
@@ -1820,11 +1855,21 @@ struct Engine {
                 CK(cudaMemcpyAsync(d_gm_row, p_gm_row, (size_t)ng_exp * kGmCols * 4, cudaMemcpyHostToDevice, stream));
                 CK(cudaMemcpyAsync(d_gm_dst, p_gm_dst, (size_t)ng_exp * kGmCols * 4, cudaMemcpyHostToDevice, stream));
                 quant(d_latent, LAT, T, d_q8lat);
-                K::iq_grouped_multi(L.up_exps.type, d_gm_up, d_q8lat, d_ff, d_gm_ncols, d_gm_acol, d_gm_row, LAT, FF,
-                                    ng_exp, LAT / 32, stream);
+                for (int b = 0; b < 5; ++b) {
+                    if (!bcount[b]) continue;
+                    const int st = bstart[b];
+                    K::iq_grouped_multi(L.up_exps.type, d_gm_up + st, d_q8lat, d_ff, d_gm_ncols + st,
+                                        d_gm_acol + st * kGmCols, d_gm_row + st * kGmCols, kGmCols, LAT, FF, bcount[b],
+                                        LAT / 32, bwidth[b], stream);
+                }
                 K::relu2_q8_1_rows(d_ff, gsel, FF, d_q8ff, stream);
-                K::iq_grouped_multi(L.down_exps.type, d_gm_dn, d_q8ff, d_parts, d_gm_ncols, d_gm_row, d_gm_dst, FF, LAT,
-                                    ng_exp, FF / 32, stream);
+                for (int b = 0; b < 5; ++b) {
+                    if (!bcount[b]) continue;
+                    const int st = bstart[b];
+                    K::iq_grouped_multi(L.down_exps.type, d_gm_dn + st, d_q8ff, d_parts, d_gm_ncols + st,
+                                        d_gm_row + st * kGmCols, d_gm_dst + st * kGmCols, kGmCols, FF, LAT, bcount[b],
+                                        FF / 32, bwidth[b], stream);
+                }
             }
             if (ncpu_tot > 0) {
                 const auto c0 = Clock::now();
@@ -1940,7 +1985,7 @@ struct Engine {
                         ++stat_miss;
                     }
                 }
-                if (ncpu > 0) {
+                if (ncpu > 0 && !skip_cpu) {
                     experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
                     for (int i = 0; i < ncpu; ++i)
                         CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, p_parts + (size_t)i * LAT,
@@ -2411,7 +2456,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::string model_path, profile, profile_save;
         int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
-        bool serve_mode = false, check = false, no_graph = false;
+        bool serve_mode = false, check = false, no_graph = false, no_cpu = false;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -2438,6 +2483,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--expert-profile") profile = val();
             else if (a == "--expert-profile-save") profile_save = val();
             else if (a == "--no-graph") no_graph = true;
+            else if (a == "--bench-no-cpu") no_cpu = true;
             else if (a == "--kv") {
                 const std::string v = val();
                 if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported yet (f32 only)");
@@ -2469,6 +2515,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         Engine E;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
+        E.skip_cpu = no_cpu;
         E.init_slots(expert_slots);
         if (!profile.empty()) {
             std::string perr;
