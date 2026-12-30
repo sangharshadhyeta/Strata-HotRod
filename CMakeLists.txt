@@ -855,7 +855,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(strata src/program/generate.cpp)
-  option(STRATA_NEMOCHONK "Experimental native Nano token decoder (Linux x86-64 CUDA)" OFF)
+  # NemoChonk-Nano-95B-A7B (nemochonk): its own engine path (src/nemochonk).  On by default where it can build
+  # (Linux x86-64, CUDA, STRATA_NATIVE_EXPERTS), like Qwen3.6's path, so a released engine runs the family;
+  # -DSTRATA_NEMOCHONK=OFF leaves it out.
+  set(_nemo_default OFF)
+  if(STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(_nemo_default ON)
+  endif()
+  option(STRATA_NEMOCHONK "NemoChonk-Nano-95B native engine path (Linux x86-64 CUDA)" ${_nemo_default})
   if(STRATA_NEMOCHONK)
     if(NOT STRATA_NATIVE_EXPERTS OR NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
       message(FATAL_ERROR "Nano requires Linux x86-64, CUDA and STRATA_NATIVE_EXPERTS")
