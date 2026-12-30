@@ -338,3 +338,18 @@ done
 ```
 
 Prompt CPU expert misses now use a batched contiguous upload and device scatter when four or more products are missing. Smaller miss lists and the decode path retain the direct copies. This changes data transfer only, not expert selection or arithmetic.
+
+### Tiled GDP prefill and batched DSA selection
+
+`--gdp-prefill tiled` uses four independently owned 16-row tiles per GDP group
+(96 CTAs rather than 24), keeping the original serial token recurrence and 64-lane
+key/query reduction. The group RMSNorm follows in a separate kernel. Decode and
+`--gdp-prefill legacy` keep the original group kernel. Tiled remains opt-in until
+hardware parity is verified. DSA prefill now selects each prompt row in a single
+batched launch rather than one launch per token; its causal limits and top-k tie
+ordering are unchanged. The top-k regression includes a 32-row chunk crossing 2048.
+
+`--test-exact-prefill` compares legacy 8-row MMVQ to legacy 32-row and tiled 8/32-row
+MMVQ with fixed expert residency; it fails on any nonzero final-logit difference.
+It skips the experimental MMQ paths and their scratch allocation. The original
+`--test-prefill-parity` still includes MMQ diagnostics.

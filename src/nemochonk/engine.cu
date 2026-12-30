@@ -566,20 +566,24 @@ __global__ void k_gdp_gb_conv(const float* q, const float* k, const float* v, co
 // recurrence is sequential (token t starts from the state token t-1 left), so every block owns its group's state
 // alone.  (With one block per token they all read and wrote the same state: a race, and tokens 1..T-1 ignored the
 // updates of the tokens before them.)
+template<int ROWS>
 __global__ void k_gdp(const float* mixed, const float* g, const float* beta, const float* gate, const float* ssm_norm,
                       float* state, float* out, int T, float eps) {
     const int h = blockIdx.x;
-    const int i = threadIdx.x;  // 0..63
-    __shared__ float st[128][64];
+    const int i = threadIdx.x;  // 0..63, same key/query reduction in both paths
+    const int r = blockIdx.y * ROWS + i;
+    __shared__ float st[128][ROWS];
     __shared__ float key[128];
     __shared__ float qv[128];
     __shared__ float red[64];
     float* gst = state + (size_t)h * 64 * 128;
-    for (int j = 0; j < 128; ++j) st[j][i] = gst[(size_t)i * 128 + j];
+    if (i < ROWS)
+        for (int j = 0; j < 128; ++j) st[j][i] = gst[(size_t)r * 128 + j];
     for (int t = 0; t < T; ++t) {
         const float* mix = mixed + (size_t)t * GDP_CH;
         const float d = expf(g[(size_t)t * GDP_G + h]);
-        for (int j = 0; j < 128; ++j) st[j][i] *= d;
+        if (i < ROWS)
+            for (int j = 0; j < 128; ++j) st[j][i] *= d;
         for (int step = 0; step < GDP_R; ++step) {
             const float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
             float s = 0.f;
@@ -599,10 +603,12 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
             __syncthreads();
             const float* vs = mix + 12288 + ((size_t)step * GDP_G + h) * 64;
             const float b = beta[(size_t)t * 72 + (size_t)step * GDP_G + h];
-            float dot = 0.f;
-            for (int j = 0; j < 128; ++j) dot += st[j][i] * key[j];
-            const float delta = b * (vs[i] - dot);
-            for (int j = 0; j < 128; ++j) st[j][i] += delta * key[j];
+            if (i < ROWS) {
+                float dot = 0.f;
+                for (int j = 0; j < 128; ++j) dot += st[j][i] * key[j];
+                const float delta = b * (vs[r] - dot);
+                for (int j = 0; j < 128; ++j) st[j][i] += delta * key[j];
+            }
             __syncthreads();
         }
         const float* qs = mix + h * 128;
@@ -620,22 +626,47 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
         }
         const float qn = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)128);
         float o = 0.f;
-        for (int j = 0; j < 128; ++j) o += st[j][i] * qv[j];
-        o *= qn;
-        const float gt = gate[(size_t)t * 1536 + h * 64 + i];
-        o *= gt / (1.f + expf(-gt));
-        __syncthreads();
-        red[i] = o * o;
-        __syncthreads();
-        for (int off = 32; off > 0; off >>= 1) {
-            if (i < off) red[i] += red[i + off];
-            __syncthreads();
+        if (i < ROWS) {
+            for (int j = 0; j < 128; ++j) o += st[j][i] * qv[j];
+            o *= qn;
+            const float gt = gate[(size_t)t * 1536 + h * 64 + r];
+            o *= gt / (1.f + expf(-gt));
         }
-        const float rn = rsqrtf(red[0] / 64.f + eps);
-        out[(size_t)t * 1536 + h * 64 + i] = o * rn * ssm_norm[h * 64 + i];
+        if constexpr (ROWS == 64) {
+            __syncthreads();
+            red[i] = o * o;
+            __syncthreads();
+            for (int off = 32; off > 0; off >>= 1) {
+                if (i < off) red[i] += red[i + off];
+                __syncthreads();
+            }
+            const float rn = rsqrtf(red[0] / 64.f + eps);
+            out[(size_t)t * 1536 + h * 64 + r] = o * rn * ssm_norm[h * 64 + r];
+        } else if (i < ROWS) {
+            // Each tile owns independent state rows. Normalize after all tiles
+            // have completed; the next token's state does not depend on RMSNorm.
+            out[(size_t)t * 1536 + h * 64 + r] = o;
+        }
         __syncthreads();   // red/key/qv are reused by the next token
     }
-    for (int j = 0; j < 128; ++j) gst[(size_t)i * 128 + j] = st[j][i];
+    if (i < ROWS)
+        for (int j = 0; j < 128; ++j) gst[(size_t)r * 128 + j] = st[j][i];
+}
+
+// Same 64-lane reduction and multiply order as the original GDP kernel.
+__global__ void k_gdp_rms(float* out, const float* norm, float eps) {
+    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    float* dst = out + (size_t)t * 1536 + h * 64;
+    const float o = dst[i];
+    __shared__ float red[64];
+    red[i] = o * o;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (i < off) red[i] += red[i + off];
+        __syncthreads();
+    }
+    const float rn = rsqrtf(red[0] / 64.f + eps);
+    dst[i] = o * rn * norm[h * 64 + i];
 }
 
 // LayerNorm (mean subtract, RMS of the centred values) with weight and bias; in place is safe.
@@ -1041,15 +1072,6 @@ __global__ void k_dsa_merge(const float* partial, const float* stats, float* out
     out[((size_t)blockIdx.y * DSA_HEAD + blockIdx.x) * DSA_HD + d] = z;
 }
 
-// Identity ids (0..count-1) and the count for one prompt token t (pos = pos0 + t, count = min(pos + 1, IDX_TOPK)):
-// the cached positions are all selected while the context is shorter than IDX_TOPK.  One block of 256 threads.
-__global__ void k_dsa_ids_ident(const int32_t* pos0_dev, int t, int32_t* ids, int32_t* count_out) {
-    const int pos = *pos0_dev + t;
-    const int count = pos + 1 < IDX_TOPK ? pos + 1 : IDX_TOPK;
-    for (int i = threadIdx.x; i < count; i += blockDim.x) ids[i] = i;
-    if (threadIdx.x == 0) count_out[0] = count;
-}
-
 // The same order the host's nth_element comparison defines: larger score first, ties lower index first.  A float
 // maps to a monotonic uint32 key (flip the sign bit, invert negatives), then a radix select over 4 x 8 bits of the
 // keys (256-bucket histogram in shared memory) finds the threshold key of the IDX_TOPK-th largest; the elements
@@ -1149,6 +1171,20 @@ __device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, 
 __global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __restrict__ ids,
                            int32_t* __restrict__ count_out) {
     idx_topk_impl(scores, S, ids, count_out);
+}
+
+// One independent CTA per prompt row, including a chunk crossing IDX_TOPK.
+// Unlike the previous per-token launches these selections can run concurrently.
+__global__ void k_idx_select_batch(const float* scores, int pos0, int stride,
+                                   int32_t* ids, int32_t* counts) {
+    const int t = blockIdx.x, S = pos0 + t + 1;
+    int32_t* row = ids + (size_t)t * IDX_TOPK;
+    if (S <= IDX_TOPK) {
+        for (int i = threadIdx.x; i < S; i += blockDim.x) row[i] = i;
+        if (threadIdx.x == 0) counts[t] = S;
+    } else {
+        idx_topk_impl(scores + (size_t)t * stride, S, row, counts + t);
+    }
 }
 
 // k_idx_scores over a device-side S (*pos0_dev + 1), a fixed grid (blockIdx.x strides over the positions): the
@@ -1543,6 +1579,43 @@ int test_dsa_topk() {
             }
         }
     }
+    // A real prompt chunk spanning the 2048 boundary: every row has a
+    // different causal length and independent score buffer.
+    constexpr int batch = 32, pos0 = IDX_TOPK - 16, stride = pos0 + batch;
+    float* bs = dalloc_t<float>((size_t)batch * stride);
+    int32_t* bi = dalloc_t<int32_t>((size_t)batch * IDX_TOPK + 2);
+    int32_t* bc = dalloc_t<int32_t>(batch);
+    std::vector<float> scores((size_t)batch * stride);
+    for (int t = 0; t < batch; ++t)
+        for (int i = 0; i < stride; ++i)
+            scores[(size_t)t * stride + i] = (float)((i * (t + 3) + 17 * t) % 101 - 50);
+    std::vector<int32_t> got((size_t)batch * IDX_TOPK + 2, guard), counts(batch);
+    CK(cudaMemcpy(bs, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(bi, got.data(), got.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    k_idx_select_batch<<<batch, 256>>>(bs, pos0, stride, bi + 1, bc);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(got.data(), bi, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(counts.data(), bc, counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    if (got.front() != guard || got.back() != guard) ok = false;
+    for (int t = 0; t < batch; ++t) {
+        const int S = pos0 + t + 1, want = std::min(S, IDX_TOPK);
+        std::vector<int32_t> expected(S);
+        std::iota(expected.begin(), expected.end(), 0);
+        const float* row = scores.data() + (size_t)t * stride;
+        if (S > IDX_TOPK) {
+            std::partial_sort(expected.begin(), expected.begin() + want, expected.end(),
+                              [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
+            expected.resize(want);
+            std::sort(expected.begin(), expected.end());
+        }
+        ++cases;
+        if (counts[t] != want || !std::equal(expected.begin(), expected.end(),
+                                             got.begin() + 1 + (size_t)t * IDX_TOPK)) {
+            std::fprintf(stderr, "nemochonk: DSA batched top-k FAIL row=%d S=%d count=%d\n", t, S, counts[t]);
+            ok = false;
+        }
+    }
+    CK(cudaFree(bs)); CK(cudaFree(bi)); CK(cudaFree(bc));
     CK(cudaFree(ds));
     CK(cudaFree(di));
     CK(cudaFree(dc));
@@ -1642,6 +1715,7 @@ struct Engine {
     float* d_scores = nullptr;
     float *d_dsa_partial = nullptr, *d_dsa_stats = nullptr;
     bool split_dsa = true;
+    bool tiled_gdp = false; // opt-in until exact parity is verified; decode is unchanged
     PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
     bool mmq_diagnostic = false; // allocate both scratch paths for parity and matrix tests
     std::unique_ptr<MMQ::Context> mmq_ctx;
@@ -2494,8 +2568,14 @@ struct Engine {
         k_gdp_gb_conv<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, d_alpha,
                                                                 d_beta, L.ssm_dt, L.ssm_a, d_g, d_beta, T, m->decay_min,
                                                                 m->has_dmin ? 1 : 0);
-        k_gdp<<<GDP_G, 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm, gdp[li].state, d_gdp, T,
-                                         m->eps_rms);
+        if (T > 1 && tiled_gdp) {
+            k_gdp<16><<<dim3(GDP_G, 4), 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm,
+                                                              gdp[li].state, d_gdp, T, m->eps_rms);
+            k_gdp_rms<<<dim3(GDP_G, T), 64, 0, stream>>>(d_gdp, L.ssm_norm, m->eps_rms);
+        } else {
+            k_gdp<64><<<GDP_G, 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm,
+                                                      gdp[li].state, d_gdp, T, m->eps_rms);
+        }
         mm(L.wo, d_gdp, T, d_u);
     }
 
@@ -2532,15 +2612,7 @@ struct Engine {
             k_idx_scores_batch<<<dim3((pos0 + T + 3) / 4, T), 128, 0, stream>>>(
                 d_iqb, d_iproj, dsa[li].idxc, d_scores, pos0, ctx, kv_mode);
         }
-        for (int t = 0; t < T; ++t) {
-            const int pos = pos0 + t;
-            if (pos < IDX_TOPK) {
-                k_dsa_ids_ident<<<1, 256, 0, stream>>>(d_pos0, t, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
-            } else {
-                k_idx_topk<<<1, 256, 0, stream>>>(d_scores + (size_t)t * ctx, pos + 1,
-                    d_ids + (size_t)t * IDX_TOPK, d_counts + t);
-            }
-        }
+        k_idx_select_batch<<<T, 256, 0, stream>>>(d_scores, pos0, ctx, d_ids, d_counts);
         if (kv_rot_q()) K::fwht256_cuda(d_dsaq, d_dsaq, T * DSA_HEAD, stream);
         dsa_attention(li, T, d_ids);
         if (kv_rot_v()) K::fwht256_cuda(d_dsaout, d_dsaout, T * DSA_HEAD, stream);
@@ -3806,7 +3878,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
-        bool ram_experts = false, test_prefill = false, test_products = false;
+        bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false;
+        bool tiled_gdp = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
@@ -3825,6 +3898,11 @@ int strata::nemochonk::run(int argc, char** argv) {
                 chunk = v == "auto" ? TMAX : v.rfind("auto:", 0) == 0 ? std::stoi(v.substr(5)) : std::stoi(v);
             } else if (a == "--prefill-kernel") {
                 prefill_kernel = parse_prefill_kernel(val());
+            } else if (a == "--gdp-prefill") {
+                const auto v = val();
+                if (v == "tiled") tiled_gdp = true;
+                else if (v == "legacy") tiled_gdp = false;
+                else throw std::runtime_error("--gdp-prefill must be tiled or legacy");
             } else if (a == "--chunk") {
                 chunk = std::stoi(val());
             } else if (a == "--pool-workers" || a == "-t" || a == "--threads") {
@@ -3835,6 +3913,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
             else if (a == "--test-prefill-parity") test_prefill = true;
+            else if (a == "--test-exact-prefill") { test_prefill = true; test_exact = true; }
             else if (a == "--test-mmq-products") test_products = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
             else if (a == "--test-dsa-attn") test_attention = true;
@@ -3934,7 +4013,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.adaptive_cache = adaptive_cache;
         E.split_dsa = split_dsa;
         E.prefill_kernel = prefill_kernel;
-        E.mmq_diagnostic = test_prefill || test_products;
+        E.mmq_diagnostic = (test_prefill && !test_exact) || test_products;
+        E.tiled_gdp = tiled_gdp;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -3958,6 +4038,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
                      adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy",
                      prefill_name(prefill_kernel), chunk_rows);
+        std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched\n", tiled_gdp ? "tiled" : "legacy");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -3972,14 +4053,16 @@ int strata::nemochonk::run(int argc, char** argv) {
             std::vector<int32_t> prompt(96);
             for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (int32_t)((i * 37) % 997);
             E.prefill_kernel = PrefillKernel::MMVQ;
+            E.tiled_gdp = false;
             E.chunk_max = TLEGACY;
             E.reset();
             E.process(prompt.data(), prompt.size(), nullptr);
             E.finish_admissions();
             E.freeze_slots = true;
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
-            auto compare_run = [&](int chunk, PrefillKernel kernel) {
+            auto compare_run = [&](int chunk, PrefillKernel kernel, bool tiled) {
                 E.prefill_kernel = kernel;
+                E.tiled_gdp = tiled;
                 E.chunk_max = chunk;
                 E.reset();
                 E.stat_mmq_dense = E.stat_mmq_expert = 0;
@@ -3988,16 +4071,18 @@ int strata::nemochonk::run(int argc, char** argv) {
                 E.copy_logits_host();
                 return E.h_logits;
             };
-            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ);
-            struct Variant { const char* name; int chunk; PrefillKernel kernel; };
-            // Keep the regression control and isolate the higher-precision candidates.
-            const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ},
-                {"mmvq",16,PrefillKernel::MMVQ}, {"mmvq",32,PrefillKernel::MMVQ},
-                {"mmq-iq",32,PrefillKernel::IQDense}, {"mmq-ffn",32,PrefillKernel::FFN},
-                {"mmq-dense",32,PrefillKernel::Dense}, {"mmq-expert",32,PrefillKernel::Expert},
-                {"mmq",32,PrefillKernel::MMQ}};
+            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, false);
+            struct Variant { const char* name; int chunk; PrefillKernel kernel; bool tiled; };
+            const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,false},
+                {"mmvq-legacy",32,PrefillKernel::MMVQ,false},
+                {"mmvq-tiled",8,PrefillKernel::MMVQ,true}, {"mmvq-tiled",32,PrefillKernel::MMVQ,true},
+                {"mmq-iq",32,PrefillKernel::IQDense,true}, {"mmq-ffn",32,PrefillKernel::FFN,true},
+                {"mmq-dense",32,PrefillKernel::Dense,true}, {"mmq-expert",32,PrefillKernel::Expert,true},
+                {"mmq",32,PrefillKernel::MMQ,true}};
+            bool exact_ok = true;
             for (const auto& v : variants) {
-                const auto got = compare_run(v.chunk, v.kernel);
+                if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
+                const auto got = compare_run(v.chunk, v.kernel, v.tiled);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {
@@ -4008,6 +4093,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                     got2 += (double)got[i] * got[i]; dot += (double)got[i] * ref[i];
                     max_abs = std::max(max_abs, (float)std::abs(d));
                 }
+                if (v.kernel == PrefillKernel::MMVQ && max_abs != 0.f) exact_ok = false;
                 const auto a = topk(ref, 5), b = topk(got, 5);
                 int overlap = 0;
                 for (int id : a) if (std::find(b.begin(), b.end(), id) != b.end()) ++overlap;
@@ -4019,7 +4105,8 @@ int strata::nemochonk::run(int argc, char** argv) {
                              (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
                              (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
-            return 0;
+            std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
+            return exact_ok ? 0 : 2;
         }
         if (serve_mode) {
             E.reset();
