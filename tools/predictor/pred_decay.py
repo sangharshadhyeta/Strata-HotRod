@@ -12,7 +12,7 @@ torch.manual_seed(0)
 H, NL, E = 2560, 48, 512
 TRACE = "/mnt/nvme/strata-data/traces/trace_tok.bin"
 ROUTER = "/mnt/nvme/strata-data/traces/routers_f32.npy"
-OUT = "/home/Projects/Strata-train/tools/predictor/online_decay.out"
+OUT = "/home/Projects/hotrod/Strata-train/tools/predictor/online_decay.out"
 LAYERS5 = [8, 16, 24, 32, 40]
 NEED = sorted({l - d for l in LAYERS5 for d in (1, 2)} | set(LAYERS5))
 SETTINGS = {1: (1e-3, (0.1, 16)), 2: (1e-3, (0.1, 64))}          # stage A: lowrank-8/mse, chosen lr and margin/K per d

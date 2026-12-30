@@ -9,14 +9,14 @@ available = R, or R + the pre-router's top-K for the token (K = 0, 2, 4, 8)."""
 import sys
 import numpy as np
 import torch
-from trace_reader import read_trace, bf16_to_f32
+from trace_reader import H, read_trace, bf16_to_f32     # H: Qwen3.8's width, this script's width before the reader took one
 
 torch.set_num_threads(8)
 path = sys.argv[1]
 n_res = int(sys.argv[2]) if len(sys.argv) > 2 else 25
 LO = 3
 LEAD = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-d = read_trace(path, None, 1)
+d = read_trace(path, None, 1, hidden=H)
 order = np.lexsort((d["layer"], d["pos"], d["step"]))
 step, pos, layer = d["step"][order], d["pos"][order], d["layer"][order]
 x, ids = d["x"][order], d["ids"][order]

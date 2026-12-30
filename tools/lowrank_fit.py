@@ -289,7 +289,7 @@ def main(argv=None):
             return quants.dequantize(np.asarray(d), t.tensor_type).astype(np.float32)
         X = {l: [] for l in todo}
         for tp in a.trace:
-            for rec in trace_reader.iter_records(tp, want_x=True):
+            for rec in trace_reader.iter_records(tp, want_x=True, hidden=n_embd):
                 if rec["kind"] != "decode" or rec["layer"] not in X:
                     continue
                 if rec["x"].shape[1] != n_embd:

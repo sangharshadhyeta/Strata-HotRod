@@ -286,6 +286,58 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+# The i-quant types that ggml's quantiser refuses without an importance matrix (ggml_quantize_requires_imatrix).
+IMATRIX_REQUIRED = ("IQ2_XXS", "IQ2_XS", "IQ1_S")
+GGML_LIB_ENV = "STRATA_GGML_LIB"
+
+
+def load_ggml(path: str | None = None):
+    """ggml's own quantiser (ggml_quantize_chunk) from a libggml shared library: $STRATA_GGML_LIB or `path`.  The
+    i-quants have no quantiser in gguf-py (only dequantisers), so new expert rows are quantised by ggml itself."""
+    import ctypes
+    path = path or os.environ.get(GGML_LIB_ENV)
+    if not path:
+        raise SystemExit("no libggml: pass --ggml-lib or set %s (the library of a build of this engine's ggml)"
+                         % GGML_LIB_ENV)
+    lib = ctypes.CDLL(path)
+    lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+    lib.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                        ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+    lib.ggml_quantize_init.argtypes = [ctypes.c_int]
+    lib.ggml_quantize_init.restype = None
+    return lib
+
+
+def quantize_rows(lib, type_name: str, values: np.ndarray, imatrix: np.ndarray | None = None) -> bytes:
+    """(rows, cols) float values -> the GGUF bytes of `type_name`, row by row, with ggml's quantiser.  Row bytes are
+    cols / block * block_bytes, the same geometry the layout code uses (G.BLOCK_GEOMETRY).  `imatrix` (cols values)
+    is required for IQ2_XXS, IQ2_XS and IQ1_S, as ggml requires it."""
+    ids = {name: i for i, name in G.GGML_TYPES.items()}
+    if type_name not in ids or type_name not in G.BLOCK_GEOMETRY:
+        raise ValueError(f"{type_name}: no geometry for this type")
+    if type_name in IMATRIX_REQUIRED and imatrix is None:
+        raise ValueError(f"{type_name} needs an importance matrix in ggml; none was given")
+    v = np.ascontiguousarray(values, dtype=np.float32)
+    if v.ndim != 2:
+        raise ValueError("quantize_rows takes a 2-D array (rows, cols)")
+    rows, cols = v.shape
+    block, bbytes = G.BLOCK_GEOMETRY[type_name]
+    if cols % block:
+        raise ValueError(f"{type_name}: {cols} values per row is not a whole number of {block}-value blocks")
+    dst = np.zeros(rows * cols // block * bbytes, dtype=np.uint8)
+    im = None
+    if imatrix is not None:
+        im = np.ascontiguousarray(imatrix, dtype=np.float32)
+        if im.shape != (cols,):
+            raise ValueError("the importance matrix must hold one value per column")
+    lib.ggml_quantize_init(ids[type_name])
+    got = lib.ggml_quantize_chunk(ids[type_name], v.ctypes.data, dst.ctypes.data, 0, rows, cols,
+                                  im.ctypes.data if im is not None else None)
+    if got != dst.nbytes:
+        raise RuntimeError(f"ggml_quantize_chunk wrote {got} bytes, expected {dst.nbytes}")
+    return dst.tobytes()
+
+
 def runs_of(ids):
     """[start, end) runs of an ordered list of row indices: [0, 1, 4, 5] -> [[0, 2], [4, 6]]."""
     out = []

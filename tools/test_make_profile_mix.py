@@ -49,5 +49,28 @@ class MixProfile(unittest.TestCase):
             self.assertEqual(MP.read_profile(out, NE)[:2], [(1, 0), (1, 2)])
 
 
+class OtherShape(unittest.TestCase):
+    """A 40-layer, 256-expert model (Qwen4-35B's shape): the shape comes from the GGUF's metadata, or from a base profile's header."""
+
+    def test_shape_from_the_gguf_and_from_a_base(self):
+        from test_make_profile import write_gguf
+        with tempfile.TemporaryDirectory() as d:
+            g, base, a, b, out = Path(d, "m.gguf"), Path(d, "base.bin"), Path(d, "a"), Path(d, "b"), Path(d, "p.bin")
+            write_gguf(str(g), {"general.architecture": "qwen4exp", "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
+                                "qwen4exp.expert_count": 256, "qwen4exp.expert_used_count": 8, "qwen4exp.embedding_length": 2048,
+                                "qwen4exp.expert_feed_forward_length": 512})
+            write_trace(a, [(0, [1] * 4)])
+            write_trace(b, [(39, [200] * 4)])
+            run([f"{a}:1", f"{b}:1", "--gguf", str(g), "--out", str(out)])
+            self.assertEqual(MP.profile_shape(out), (40, 256))
+            ranked = MP.read_profile(out, 256, 40)
+            self.assertEqual(len(ranked), 40 * 256)
+            self.assertEqual(ranked[:2], [(0, 1), (39, 200)])        # equal weight: the smaller pair first
+            MP.write_profile(str(base), [(layer, e) for layer in range(40) for e in range(256)], 256, 40)
+            run([f"{a}:1", "--base", str(base), "--out", str(out)])
+            self.assertEqual(MP.profile_shape(out), (40, 256))
+            self.assertEqual(len(MP.read_profile(out, 256, 40)), 40 * 256)
+
+
 if __name__ == "__main__":
     unittest.main()

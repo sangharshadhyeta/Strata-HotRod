@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -29,8 +30,10 @@ class FetchHotrodPredictor(unittest.TestCase):
         self.root.mkdir()
         self.dst = self.root / "data" / setup.HOTROD_PREDICTOR
 
-    def fetch(self, family="qwen", model="IQ3_S", sha=None, url=None):
-        with mock.patch.object(setup, "ROOT", self.root), \
+    def fetch(self, family="qwen", model="IQ3_S", sha=None, url=None, download=True):
+        # 21 Nov (bfc274bd0, owner decision): no download unless HOTROD_PREDICTOR_DOWNLOAD=1; these tests are the download path
+        with mock.patch.dict(os.environ, {"HOTROD_PREDICTOR_DOWNLOAD": "1" if download else "0"}), \
+             mock.patch.object(setup, "ROOT", self.root), \
              mock.patch.object(setup, "HOTROD_PREDICTOR_URL", url or "file://" + str(self.src)), \
              mock.patch.object(setup, "HOTROD_PREDICTOR_SHA", sha or self.sha), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -41,6 +44,11 @@ class FetchHotrodPredictor(unittest.TestCase):
         self.fetch()
         self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
         self.assertFalse(list(self.dst.parent.glob("*.download*")), "no download leftovers")
+
+    def test_no_download_unless_asked(self):
+        out = self.fetch(download=False)
+        self.assertFalse(self.dst.exists())
+        self.assertIn("no download", out)
 
     def test_other_model_or_family_gets_nothing(self):
         self.fetch(model="Q2_0")

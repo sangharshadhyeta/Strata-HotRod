@@ -17,14 +17,14 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "predictor"))
-from trace_reader import iter_records  # noqa: E402
+from trace_reader import H, iter_records  # noqa: E402  (H: Qwen3.8's width, this script's width before the reader took one)
 
 
 def counts(path, n_layers, n_expert, floor):
     """[layer, expert] picks below the floor (exact) and at or above it (stand-in ranks), over the trace's decode records."""
     ex = np.zeros((n_layers, n_expert), np.int64)
     tl = np.zeros((n_layers, n_expert), np.int64)
-    for r in iter_records(path, want_x=False):
+    for r in iter_records(path, want_x=False, hidden=H):
         if r["kind"] != "decode":
             continue
         ids = np.asarray(r["ids"], np.int64)

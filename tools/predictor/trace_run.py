@@ -5,25 +5,25 @@ prompts' own routing is traced too), start it in a memory-capped scope, drive it
 Environment (all optional):
   TRACE            trace file (default /mnt/nvme/strata-data/traces/trace-prefill.bin)
   SET              prompt set: "prefill" (conversations of long prompts, trace_prompts.PREFILL) or "all" (trace_prompts.ALL, the decode set)
-  CFG              engine config to copy (default /home/Projects/Strata/strata-iq3_s-abl.json)
+  CFG              engine config to copy (default /home/Projects/hotrod/Strata/strata-iq3_s-abl.json)
   TRACE_MAX_GB     stop driving when the trace file is larger than this (default 12)
   PORT             server port (default 8111)
-  EXE              engine binary (default /home/Projects/Strata-train/build/strata)
-  TRACE_PYTHON     python for serve/server.py (default /home/Projects/Strata/.venv/bin/python)
+  EXE              engine binary (default /home/Projects/hotrod/Strata-train/build/strata)
+  TRACE_PYTHON     python for serve/server.py (default /home/Projects/hotrod/Strata/.venv/bin/python)
 
 Usage: trace_run.py start | drive [limit]      (drive with SET=prefill runs every conversation; limit applies to SET=all)
 """
 import json, os, subprocess, sys, time, urllib.request
 
 T = "/root/.claude/jobs/743230e4/tmp"
-ROOT = "/home/Projects/Strata-train"
+ROOT = "/home/Projects/hotrod/Strata-train"
 TRACE = os.environ.get("TRACE", "/mnt/nvme/strata-data/traces/trace-prefill.bin")
 SET = os.environ.get("SET", "prefill")
-CFG = os.environ.get("CFG", "/home/Projects/Strata/strata-iq3_s-abl.json")
+CFG = os.environ.get("CFG", "/home/Projects/hotrod/Strata/strata-iq3_s-abl.json")
 TRACE_MAX_GB = float(os.environ.get("TRACE_MAX_GB", "12"))
 PORT = int(os.environ.get("PORT", "8111"))
-EXE = os.environ.get("EXE", "/home/Projects/Strata-train/build/strata")
-PY = os.environ.get("TRACE_PYTHON", "/home/Projects/Strata/.venv/bin/python")
+EXE = os.environ.get("EXE", "/home/Projects/hotrod/Strata-train/build/strata")
+PY = os.environ.get("TRACE_PYTHON", "/home/Projects/hotrod/Strata/.venv/bin/python")
 FORBIDDEN_PORTS = (8095, 8097, 8099)
 assert PORT not in FORBIDDEN_PORTS, f"port {PORT} is reserved: pick another PORT"
 assert SET in ("prefill", "all"), SET

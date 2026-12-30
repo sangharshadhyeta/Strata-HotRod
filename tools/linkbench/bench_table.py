@@ -8,7 +8,7 @@ reading) and the decode speed; replaces what stands between the two markers. A f
 import json, os, re, statistics, sys
 
 T = "/root/.claude/jobs/743230e4/tmp"
-LOG = "/home/Projects/Strata/strata-iq3_s.log"
+LOG = "/home/Projects/hotrod/Strata/strata-iq3_s.log"
 MARK = "strata verify: window up to"
 SPEC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "SPEC.md")
 START, END = "<!-- BENCH-TABLE-START -->", "<!-- BENCH-TABLE-END -->"

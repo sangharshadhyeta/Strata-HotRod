@@ -1,0 +1,18 @@
+{
+ "prompts": 300,
+ "heldout": 60,
+ "source_share": {
+  "pydoc": 0.167,
+  "repo": 0.333,
+  "stdlib": 0.167,
+  "sysdoc": 0.333
+ },
+ "category_share": {
+  "chat": 0.183,
+  "code": 0.25,
+  "document": 0.19,
+  "reasoning": 0.187,
+  "writing": 0.19
+ },
+ "sources_licence": "repo: this project; sysdoc: installed package docs; pydoc: installed Python packages' README text; stdlib: Python standard library (PSF licence). No private files."
+}

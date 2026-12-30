@@ -55,6 +55,8 @@ class HuggingFacePins(unittest.TestCase):
         for name, fam in setup.FAMILIES.items():
             if fam.get("ready"):                       # ready-made packs: pinned per file (test_ready_packs_pinned)
                 continue
+            if fam.get("unavailable"):                 # listed, not installable: no revision yet (test_qwen4_unpinned_refused)
+                continue
             for key in ("hf", "mmproj_hf"):
                 with self.subTest(family=name, key=key):
                     self.assertRegex(fam[key], SHA)

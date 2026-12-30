@@ -14,7 +14,7 @@ import sys, time
 import numpy as np
 import torch
 
-sys.path.insert(0, "/home/Projects/Strata-train/tools/predictor")
+sys.path.insert(0, "/home/Projects/hotrod/Strata-train/tools/predictor")
 from trace_reader import iter_records
 
 torch.set_num_threads(4)
@@ -22,7 +22,7 @@ torch.manual_seed(0)
 H, NL, E = 2560, 48, 512
 TRACE = "/mnt/nvme/strata-data/traces/trace-prefill.bin"
 ROUTER = "/mnt/nvme/strata-data/traces/routers_f32.npy"
-OUT = "/home/Projects/Strata-train/tools/predictor/online_prefill.out"
+OUT = "/home/Projects/hotrod/Strata-train/tools/predictor/online_prefill.out"
 LAYERS5 = [8, 16, 24, 32, 40]
 NEED = sorted({l - d for l in LAYERS5 for d in (1, 2)} | set(LAYERS5))
 SET = {1: (1e-3, (0.1, 16)), 2: (1e-3, (0.1, 64))}              # stage A: lowrank-8/mse lr and (margin, K) per d
@@ -41,7 +41,7 @@ log = lambda *a: print(f"[{time.time()-t0:5.0f}s]", *a, flush=True)
 
 # ---- load (decode and prefill rows of the layers in NEED; request records give the request order)
 dec, pre, reqs, cur = {}, {}, [], None
-for r in iter_records(TRACE, want_x=True):
+for r in iter_records(TRACE, want_x=True, hidden=H):
     k = r["kind"]
     if k == "request":
         cur = r["request"]

@@ -71,7 +71,7 @@ ALL = CODE + AGENT + REASON + PROSE + OTHER + SUMMARISE
 # Source text is read from the tree at run time (TRACE_ROOT, default the predictor-online worktree); the self-written texts are below.
 # Each conversation is a list of (topic, text) turns, sent in order with the replies kept, so its follow-ups share the topic.  Conversation 3
 # switches topic twice.  24 requests in all, in 13 conversations.
-ROOT = os.environ.get("TRACE_ROOT", "/home/Projects/Strata-train")
+ROOT = os.environ.get("TRACE_ROOT", "/home/Projects/hotrod/Strata-train")
 MIN_CODE, MIN_PROSE, MAX_CODE, MAX_PROSE = 2500, 3400, 9000, 12000   # characters: ~800 tokens up to ~4000 (code ~3 chars/token, prose ~4)
 
 

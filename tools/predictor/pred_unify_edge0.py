@@ -7,14 +7,14 @@ Metric: recall of the TRUE rank 0-1 experts inside the predicted top-K (K = 2, 4
 import sys
 import numpy as np
 import torch
-from trace_reader import read_trace, bf16_to_f32
+from trace_reader import H, read_trace, bf16_to_f32     # H: Qwen3.8's width, this script's width before the reader took one
 
 torch.set_num_threads(8)
 path = sys.argv[1]
 max_rec = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] != "0" else None
 lead = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 layer_step = int(sys.argv[4]) if len(sys.argv) > 4 else 4
-d = read_trace(path, max_rec, 1)
+d = read_trace(path, max_rec, 1, hidden=H)
 order = np.lexsort((d["layer"], d["pos"], d["step"]))
 step, pos, layer = d["step"][order], d["pos"][order], d["layer"][order]
 x, ids = d["x"][order], d["ids"][order]

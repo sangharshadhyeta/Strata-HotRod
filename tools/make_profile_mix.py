@@ -6,10 +6,11 @@ trace is first turned into a distribution (its counts / its total) and multiplie
 weighted sum.  Weights are per trace, so a kind of text with more traces counts more - give a group of N traces the
 weight 1/N each to make the group count once.
 
-    python tools/make_profile_mix.py TRACE[:WEIGHT] [TRACE[:WEIGHT] ...] [--out PATH] [--n-expert 512]
+    python tools/make_profile_mix.py TRACE[:WEIGHT] [TRACE[:WEIGHT] ...] [--out PATH] [--gguf MODEL.gguf] [--n-layer N] [--n-expert N]
 
 A trace is a `--dump-routing` file, or a `STRATA_USAGE_DUMP` file of the SYCL engine (same record format).  The output
-is a profile for `--expert-profile`; the pairs no trace uses are appended in make_profile.py's fill order.
+is a profile for `--expert-profile`; the pairs no trace uses are appended in make_profile.py's fill order.  The shape is
+resolved as in make_profile.py: `--gguf`, else the header of `--base` (default: the shipped profile).
 
 Measured on an Arc Pro B70 (IQ3_S, 11.5k cached experts, decode of 250-300 tokens): the shipped profile holds 60% of the
 experts 45 chat/code/language prompts route and 85% of those a document summary routes; a profile from the 45 chat prompts
@@ -28,9 +29,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("traces", nargs="+", help="TRACE or TRACE:WEIGHT")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--n-expert", type=int, default=mp.N_EXPERT)
+    ap.add_argument("--base", default=str(mp.ROOT / "data" / "expert-profile.bin"), help="only its header: the shape when no --gguf")
+    ap.add_argument("--gguf", help="the model's GGUF (any shard): its metadata gives the layer and expert counts")
+    ap.add_argument("--n-layer", type=int, help="MoE layers (default: from --gguf, else from --base's header)")
+    ap.add_argument("--n-expert", type=int, help="experts per layer (default: from --gguf, else from --base's header)")
     a = ap.parse_args()
-    ne = a.n_expert
+    nl, ne = mp.resolve_shape(a.gguf, a.base, a.n_layer, a.n_expert)
     score = defaultdict(float)
     for spec in a.traces:
         path, weight = spec, 1.0
@@ -40,7 +44,7 @@ def main():
                 path, weight = head, float(tail)
             except ValueError:
                 pass
-        freq = mp.read_trace(path, ne)
+        freq = mp.read_trace(path, ne, nl)
         total = float(sum(freq.values()))
         if total <= 0:
             print(f"{path}: empty trace, skipped")
@@ -50,11 +54,11 @@ def main():
     ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
     seen = set(ranked)
     for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
-        for layer in range(mp.N_LAYER):
+        for layer in range(nl):
             if (layer, e) not in seen:
                 ranked.append((layer, e))
-    mp.write_profile(a.out, ranked, ne)
-    assert mp.read_profile(a.out, ne) == ranked, "the profile did not survive the round trip"
+    mp.write_profile(a.out, ranked, ne, nl)
+    assert mp.read_profile(a.out, ne, nl) == ranked, "the profile did not survive the round trip"
     print(f"wrote {a.out}: {len(ranked)} ranked pairs, {len(score)} from {len(a.traces)} traces")
 
 

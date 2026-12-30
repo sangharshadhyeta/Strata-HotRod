@@ -15,8 +15,8 @@ torch.manual_seed(0)
 H, NL, E = 2560, 48, 512
 TRACE = "/mnt/nvme/strata-data/traces/trace_tok.bin"
 ROUTER = "/mnt/nvme/strata-data/traces/routers_f32.npy"
-PUB = "/home/Projects/Strata/data/expert-predictor/la_model.bin"
-OUTDIR = "/home/Projects/Strata-train/tools/predictor"
+PUB = "/home/Projects/hotrod/Strata/data/expert-predictor/la_model.bin"
+OUTDIR = "/home/Projects/hotrod/Strata-train/tools/predictor"
 STAGES = sys.argv[1] if len(sys.argv) > 1 else "ABC"
 t0 = time.time()
 log = lambda *a: print(f"[{time.time()-t0:5.0f}s]", *a, flush=True)
