@@ -68,7 +68,7 @@ constexpr int GDP_G = 24;      // ssm.group_count
 constexpr int GDP_D = 128;     // ssm.state_size
 constexpr int GDP_V = 64;      // ssm.inner_size / group_count
 constexpr int GDP_R = 3;       // Householder updates
-constexpr int GDP_CH = 16896;  // GDP_G * (GDP_D + GDP_R * (GDP_D + GDP_V))
+constexpr int GDP_CH = GDP_G * (GDP_D + GDP_R * (GDP_D + GDP_V));
 constexpr int DSA_HEAD = 16;
 constexpr int DSA_HD = 256;
 constexpr int IDX_H = 4;
@@ -286,6 +286,13 @@ __global__ void k_moe_combine_t(const float* parts, const float* wts, float* out
     for (int k = 0; k < topk; ++k)
         s += wts[(size_t)t * topk + k] * parts[((size_t)t * topk + k) * lat + j];
     out[(size_t)t * lat + j] = s;
+}
+
+// A dense MMQ product is one group with bounds [0, rows]. Keep this tiny
+// kernel local: the shared MMQ header declares set_bounds, but not all CUDA builds export it.
+__global__ void k_mmq_dense_bounds(int32_t* bounds, int rows) {
+    bounds[0] = 0;
+    bounds[1] = rows;
 }
 
 // Scatter the contiguous MMQ group outputs into the original token/expert slots.
@@ -2358,7 +2365,7 @@ struct Engine {
     bool mm_prompt(const Mat& w, const float* x, int ncols, float* y) {
         if (ncols < 16 || w.n_in > FFD || !can_mmq(w.type, w.n_out, w.n_in)) return false;
         MMQ::quantize(x, nullptr, d_mmq_q, w.type, w.n_in, w.n_in, ncols, stream);
-        MMQ::set_bounds(d_mmq_bounds, ncols, stream);
+        k_mmq_dense_bounds<<<1, 1, 0, stream>>>(d_mmq_bounds, ncols);
         MMQ::Product p;
         p.w = w.d;
         p.type = w.type;
@@ -2763,13 +2770,14 @@ struct Engine {
     }
 
     void moe_prompt_gpu(const Layer& L, int li, int T) {
+        if (T < 1 || T > TMAX) throw std::runtime_error("nemochonk: invalid prompt microbatch");
         protect_routes(li, h_route_ids.data(), T * TOPK);
         const bool use_mmq = T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
                                          can_mmq(L.down_exps.type, LAT, FF, true);
         const int group_cap = use_mmq ? TMAX : TLEGACY;
         int exp_idx[NE], gpu_group[TOPK * TMAX];
         for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
-        std::fill(gpu_group, gpu_group + T * TOPK, -1);
+        std::fill(gpu_group, gpu_group + TMAX * TOPK, -1);
         int ng_exp = 0, gsel = 0;   // distinct resident experts; GPU selections so far
         int exp_ncols[TOPK * TMAX], exp_slot[TOPK * TMAX];
         int cpu_n[TMAX], cpu_ids[TOPK * TMAX], cpu_dst[TOPK * TMAX], ncpu_tot = 0;
