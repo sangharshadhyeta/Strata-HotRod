@@ -286,7 +286,7 @@ The default is 32-row MMVQ (also `--prefill auto`); `--chunk 8` retains the old 
 Explicit `--chunk 64` and `--chunk 128` enable larger MMVQ batches, with scratch sized to the chosen
 capacity before allocating the expert cache. They also reuse the existing fused Q8 hyper-connection
 input blocks for the shared expert and latent projection, removing redundant quantization launches.
-The existing automatic policy and MMQ ceiling are unchanged. Benchmark each explicit size with
+The existing automatic policy and MMQ ceiling are unchanged. `--expert-group-width 16` optionally reuses resident expert weights across up to 16 prompt rows rather than 8 (the existing shared grouped MMVQ kernel, same per-column arithmetic). Use it with `--chunk 64` and compare against `--expert-group-width 8`. The exact-prefill diagnostic includes a 16-column expert variant; the benchmark reports the number of groups that actually use the wider kernel. Add `--bench-pp-profile` to sample stage timings during prompt reading (one chunk in sixteen, CUDA event elapsed stream time including host gaps; not a pure compute-only metric). Benchmark each explicit size with
 `--bench-pp 4096 --bench-pp-varied` and run `--test-exact-prefill` first.
 Fixed-residency parity was bitwise identical at 8, 16 and 32 rows on the IQ3_S Nano build; legacy projection and expert kernels still receive
 at most eight columns and split hot experts into non-overlapping groups. Decode continues
