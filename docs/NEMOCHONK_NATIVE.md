@@ -275,3 +275,37 @@ anonymous RAM (not pinned, not a promise of higher speed). It requires the total
 bytes plus a 4 GiB available RAM margin and may take longer to start. Compare with mmap
 using the same prefix, warm-up, cache policy and KV. The default remains mmap. No other
 model's loader or server config is changed.
+
+### Experimental 32-row / tensor-core prompt backend
+
+The tested default remains 8-row MMVQ. Explicit `--chunk 16` or `--chunk 32`
+raises the prompt microbatch limit; legacy projection and expert kernels still receive
+at most eight columns and split hot experts into non-overlapping groups. Decode continues
+using the original single-row path. `--prefill-kernel mmq` enables the existing HotRod
+integer tensor-core MMQ for eligible dense products and grouped resident expert up/down
+products at 16 or more prompt rows. Unsupported products fall back to MMVQ; CPU misses
+keep the existing CPU kernels. The MMQ path uses the pointer-table kernel where available
+and no over-read is required, otherwise it gathers resident expert matrices into guarded
+device scratch. No weight is re-quantized.
+
+This is experimental: MMQ activation layout and accumulation order differ from MMVQ,
+so model logits need evaluation. The automatic chunk cap remains 8 without MMQ;
+`--prefill auto --prefill-kernel mmq` selects up to 32. Compare all variants before
+using in the server. The MMQ scratch (allocated only on opt-in) and the larger native
+prompt buffers may reduce the number of GPU expert slots.
+
+```bash
+build-hotrod-nano/strata --native "$MODEL" --max-context 4096 --kv int8 \
+  --pool-workers 9 --test-prefill-parity
+for cfg in mmvq:8 mmvq:32 mmq:16 mmq:32; do
+  build-hotrod-nano/strata --native "$MODEL" --max-context 128000 --kv int8 \
+    --pool-workers 9 --prefill-kernel "${cfg%:*}" --chunk "${cfg#*:}" \
+    --bench-pp 4096 --bench-pp-varied
+done
+```
+
+The parity diagnostic prints final-logit top-1, top-5 overlap, relative RMSE and cosine
+similarity on the same 96-token prefix. GPU/CPU expert residency can differ between
+passes; it is a regression signal, not proof of equivalence to llama.cpp.
+The benchmark prints actual dense and grouped expert MMQ product counts, so an unsupported
+matrix cannot silently be mistaken for a tensor-core speedup.
