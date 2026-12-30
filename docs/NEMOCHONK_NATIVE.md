@@ -39,7 +39,7 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   the expert buckets without a stream sync while the GPU runs the shared expert; the resident experts run in
   `iq_grouped_multi` (bucketed by column count, 8-lane rows for the short up projection) and the misses on the
   CPU pool at the same time.
-* **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 700 MiB
+* **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 512 MiB
   reserve; `0` = none).  Each slot holds one expert's up and down matrices; on decode the selected experts in
   slots run on the GPU (`iq_grouped`, one launch for all resident experts of the layer, a null-pointer mask for
   the rest) while the misses run on the CPU pool at the same time, and a GPU combine kernel sums all ten
@@ -49,6 +49,12 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   thread), so the copy overlaps the compute stream; the expert is used from the next token on, and the top of
   `forward` orders every completed copy before the compute stream (non-blocking: a prompt chunk that queues
   hundreds of admissions never waits for the worker; experts whose copy is still in flight run on the CPU).
+  A slot is replaced least-recently-used on a second miss (the copy is ordered after the token that still reads
+  it), so a real prompt keeps the hottest experts of each layer in VRAM.
+* **KV cache** (`--kv f32` default, `--kv f16` opt-in): the eight DSA layers keep K, V and the indexer row per
+  position (20.5 KB/token f32; 10.25 KB/token f16).  `f16` halves that VRAM and the bytes read per position by
+  `k_dsa_attn` and the indexer; the recurrent GDP state stays f32.  The logits change a little (rounding of the
+  cached rows); the f32 path is byte-identical to before.
 * **CUDA graphs for decode** (T == 1; `--no-graph` turns them off): per MoE layer segment one graph
   (the previous MoE layer's tail, the non-MoE layers between, the next MoE layer up to the shared + grouped
   experts).  **Routing runs on the device** (`k_route_topk`): sigmoid + bias + top-10, the weights, and the
@@ -149,9 +155,9 @@ python3 -m serve.server --engine strata --config strata-nemochonk-iq3_s.json --p
 
 ## Not done yet
 
-* No slot eviction yet (the slots are static once filled) and no look-ahead; the prompt chunk's dense and expert
-  kernels at 8 columns are activation-traffic bound (~2-3x slower per byte than the single-column decode kernels).
+* No look-ahead; the prompt chunk's dense and expert kernels at 8 columns are activation-traffic bound (~2-3x
+  slower per byte than the single-column decode kernels).
 * No multi-token verify window, no parallel slots (`--batch`), no MTP draft (`--mtp 0` only), no vision
-  (`GENI` refused), f32 KV only (`--kv f32`), no quantized KV.
-* Prompt chunk is fixed at 8 tokens (no tensor-core MMQ prompt path yet).
+  (`GENI` refused), no quantized KV (f32 or f16 only).
+* Prompt chunk is at most 8 tokens (`--chunk N` 1..8; no tensor-core MMQ prompt path yet).
 * The reference `strata nemo` keeps its own CLI (`--gpu-mib`, `--kv int8`, `--expert-profile*`).

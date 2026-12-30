@@ -40,6 +40,7 @@
 #include <thread>
 #include <vector>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace K = strata::kernels;
@@ -597,23 +598,39 @@ __global__ void k_ln(const float* x, const float* w, const float* b, float* y, i
     for (int i = tid; i < n; i += blockDim.x) y[i] = (x[i] - mean) * inv * w[i] + b[i];
 }
 
-// Append the K/V/indexer rows of a chunk to the layer's caches (pos0 on the device: capturable in a graph).
-__global__ void k_dsa_append(const float* k, const float* v, const float* idx, float* kc, float* vc, float* idxc,
-                             const int32_t* pos0_dev) {
+// Append the K/V/indexer rows of a chunk to the layer's caches (pos0 on the device: capturable in a graph).  The
+// caches are f32, or f16 with --kv f16 (half the traffic in k_dsa_attn and half the VRAM).
+__global__ void k_dsa_append(const float* k, const float* v, const float* idx, void* kc, void* vc, void* idxc,
+                             const int32_t* pos0_dev, int f16) {
     const int t = blockIdx.x;
     const int pos = *pos0_dev + t;
     const int d = threadIdx.x;  // 0..127
-    kc[(size_t)pos * 256 + d] = k[(size_t)t * 256 + d];
-    kc[(size_t)pos * 256 + 128 + d] = k[(size_t)t * 256 + 128 + d];
-    vc[(size_t)pos * 256 + d] = v[(size_t)t * 256 + d];
-    vc[(size_t)pos * 256 + 128 + d] = v[(size_t)t * 256 + 128 + d];
-    idxc[(size_t)pos * 128 + d] = idx[(size_t)t * 128 + d];
+    if (f16) {
+        __half* hk = reinterpret_cast<__half*>(kc);
+        __half* hv = reinterpret_cast<__half*>(vc);
+        __half* hi = reinterpret_cast<__half*>(idxc);
+        hk[(size_t)pos * 256 + d] = __float2half(k[(size_t)t * 256 + d]);
+        hk[(size_t)pos * 256 + 128 + d] = __float2half(k[(size_t)t * 256 + 128 + d]);
+        hv[(size_t)pos * 256 + d] = __float2half(v[(size_t)t * 256 + d]);
+        hv[(size_t)pos * 256 + 128 + d] = __float2half(v[(size_t)t * 256 + 128 + d]);
+        hi[(size_t)pos * 128 + d] = __float2half(idx[(size_t)t * 128 + d]);
+    } else {
+        float* fk = reinterpret_cast<float*>(kc);
+        float* fv = reinterpret_cast<float*>(vc);
+        float* fi = reinterpret_cast<float*>(idxc);
+        fk[(size_t)pos * 256 + d] = k[(size_t)t * 256 + d];
+        fk[(size_t)pos * 256 + 128 + d] = k[(size_t)t * 256 + 128 + d];
+        fv[(size_t)pos * 256 + d] = v[(size_t)t * 256 + d];
+        fv[(size_t)pos * 256 + 128 + d] = v[(size_t)t * 256 + 128 + d];
+        fi[(size_t)pos * 128 + d] = idx[(size_t)t * 128 + d];
+    }
 }
 
 // k_ln on the indexer row and k_dsa_append for one decode token, one block of 128 threads (the T > 1 path keeps
 // the two launches).
 __global__ void k_ln_append(const float* x, const float* w, const float* b, float* y, const float* k,
-                            const float* v, float* kc, float* vc, float* idxc, const int32_t* pos0_dev, float eps) {
+                            const float* v, void* kc, void* vc, void* idxc, const int32_t* pos0_dev, float eps,
+                            int f16) {
     __shared__ float sh[128];
     const int d = threadIdx.x;  // 0..127
     const float s = x[d];
@@ -634,18 +651,49 @@ __global__ void k_ln_append(const float* x, const float* w, const float* b, floa
     const float ln = (s - mean) * rsqrtf(sh[0] / 128.f + eps) * w[d] + b[d];
     y[d] = ln;
     const int pos = *pos0_dev;
-    kc[(size_t)pos * 256 + d] = k[d];
-    kc[(size_t)pos * 256 + 128 + d] = k[128 + d];
-    vc[(size_t)pos * 256 + d] = v[d];
-    vc[(size_t)pos * 256 + 128 + d] = v[128 + d];
-    idxc[(size_t)pos * 128 + d] = ln;
+    if (f16) {
+        __half* hk = reinterpret_cast<__half*>(kc);
+        __half* hv = reinterpret_cast<__half*>(vc);
+        __half* hi = reinterpret_cast<__half*>(idxc);
+        hk[(size_t)pos * 256 + d] = __float2half(k[d]);
+        hk[(size_t)pos * 256 + 128 + d] = __float2half(k[128 + d]);
+        hv[(size_t)pos * 256 + d] = __float2half(v[d]);
+        hv[(size_t)pos * 256 + 128 + d] = __float2half(v[128 + d]);
+        hi[(size_t)pos * 128 + d] = __float2half(ln);
+    } else {
+        float* fk = reinterpret_cast<float*>(kc);
+        float* fv = reinterpret_cast<float*>(vc);
+        float* fi = reinterpret_cast<float*>(idxc);
+        fk[(size_t)pos * 256 + d] = k[d];
+        fk[(size_t)pos * 256 + 128 + d] = k[128 + d];
+        fv[(size_t)pos * 256 + d] = v[d];
+        fv[(size_t)pos * 256 + 128 + d] = v[128 + d];
+        fi[(size_t)pos * 128 + d] = ln;
+    }
+}
+
+// 8 contiguous cached values at `off` (elements) as floats: f32 or f16 cache
+__device__ __forceinline__ void load8_kv(const void* base, size_t off, int f16, float (&o)[8]) {
+    if (f16) {
+        const __half2* p = reinterpret_cast<const __half2*>(reinterpret_cast<const __half*>(base) + off);
+        const float2 a = __half22float2(p[0]), b = __half22float2(p[1]), c = __half22float2(p[2]),
+                     d = __half22float2(p[3]);
+        o[0] = a.x; o[1] = a.y; o[2] = b.x; o[3] = b.y;
+        o[4] = c.x; o[5] = c.y; o[6] = d.x; o[7] = d.y;
+    } else {
+        const float* p = reinterpret_cast<const float*>(base) + off;
+#pragma unroll
+        for (int d = 0; d < 8; ++d) o[d] = p[d];
+    }
 }
 
 // Indexer scores for every position s in [0, S): sum_j mix[j] * relu(dot(iq[j], idx[s])). One block per s.
-__global__ void k_idx_scores(const float* iq, const float* mix, const float* idxc, float* scores, int S) {
+__global__ void k_idx_scores(const float* iq, const float* mix, const void* idxc, float* scores, int S, int f16) {
     const int s = blockIdx.x;
     const int d = threadIdx.x;
-    const float kv = idxc[(size_t)s * 128 + d];
+    const size_t io = (size_t)s * 128 + d;
+    const float kv = f16 ? __half2float(reinterpret_cast<const __half*>(idxc)[io])
+                         : reinterpret_cast<const float*>(idxc)[io];
     __shared__ float sh[IDX_H][128];
     for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
     __syncthreads();
@@ -662,8 +710,8 @@ __global__ void k_idx_scores(const float* iq, const float* mix, const float* idx
 }
 
 // Sparse attention over the selected cells: 16 heads x T tokens, one block (8 warps) each.
-__global__ void k_dsa_attn(const float* q, const float* kc, const float* vc, const int32_t* ids,
-                           const int32_t* counts, float* out) {
+__global__ void k_dsa_attn(const float* q, const void* kc, const void* vc, const int32_t* ids,
+                           const int32_t* counts, float* out, int f16) {
     const int h = blockIdx.x, t = blockIdx.y;
     const int count = counts[t];
     const int32_t* idt = ids + (size_t)t * IDX_TOPK;
@@ -676,10 +724,11 @@ __global__ void k_dsa_attn(const float* q, const float* kc, const float* vc, con
 #pragma unroll
     for (int d = 0; d < 8; ++d) qr[d] = qh[lane * 8 + d];
     for (int i = warp; i < count; i += 8) {
-        const float* kp = kc + (size_t)idt[i] * 256 + lane * 8;
+        float k8[8];
+        load8_kv(kc, (size_t)idt[i] * 256 + lane * 8, f16, k8);
         float s = 0.f;
 #pragma unroll
-        for (int d = 0; d < 8; ++d) s += qr[d] * kp[d];
+        for (int d = 0; d < 8; ++d) s += qr[d] * k8[d];
         for (int m = 16; m > 0; m >>= 1) s += __shfl_xor_sync(0xffffffffu, s, m);
         if (lane == 0) sc[i] = s * 0.0625f;
     }
@@ -714,9 +763,10 @@ __global__ void k_dsa_attn(const float* q, const float* kc, const float* vc, con
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int i = warp; i < count; i += 8) {
         const float p = sc[i];
-        const float* vp = vc + (size_t)idt[i] * 256 + lane * 8;
+        float v8[8];
+        load8_kv(vc, (size_t)idt[i] * 256 + lane * 8, f16, v8);
 #pragma unroll
-        for (int d = 0; d < 8; ++d) acc[d] += p * vp[d];
+        for (int d = 0; d < 8; ++d) acc[d] += p * v8[d];
     }
 #pragma unroll
     for (int d = 0; d < 8; ++d) red[warp][lane * 8 + d] = acc[d];
@@ -825,13 +875,15 @@ __global__ void k_idx_topk(const float* __restrict__ scores, int S, int32_t* __r
 
 // k_idx_scores over a device-side S (*pos0_dev + 1), a fixed grid (blockIdx.x strides over the positions): the
 // decode graph's long-context DSA layer (the grid size cannot depend on the position at capture time).
-__global__ void k_idx_scores_dev(const float* iq, const float* mix, const float* idxc, float* scores,
-                                 const int32_t* pos0_dev) {
+__global__ void k_idx_scores_dev(const float* iq, const float* mix, const void* idxc, float* scores,
+                                 const int32_t* pos0_dev, int f16) {
     const int S = *pos0_dev + 1;
     const int d = threadIdx.x;  // 0..127
     __shared__ float sh[IDX_H][128];
     for (int s = blockIdx.x; s < S; s += gridDim.x) {
-        const float kv = idxc[(size_t)s * 128 + d];
+        const size_t io = (size_t)s * 128 + d;
+        const float kv = f16 ? __half2float(reinterpret_cast<const __half*>(idxc)[io])
+                             : reinterpret_cast<const float*>(idxc)[io];
         for (int j = 0; j < IDX_H; ++j) sh[j][d] = iq[j * 128 + d] * kv;
         __syncthreads();
         for (int off = 64; off > 0; off >>= 1) {
@@ -1142,6 +1194,7 @@ struct Engine {
     int ctx = 8192;
     int threads = 8;
     int chunk_max = TMAX;   // prompt chunk rows (--chunk N, 1..TMAX; 1 processes one token at a time)
+    bool kv_f16 = false;    // --kv f16: the DSA caches (K, V, indexer) in half precision
     cudaStream_t stream = nullptr;
 
     // device scratch
@@ -1166,7 +1219,7 @@ struct Engine {
         float *conv = nullptr, *state = nullptr;
     };
     struct DsaState {
-        float *kc = nullptr, *vc = nullptr, *idxc = nullptr;
+        void *kc = nullptr, *vc = nullptr, *idxc = nullptr;   // f32, or f16 with --kv f16
     };
     std::vector<GdpState> gdp;
     std::vector<DsaState> dsa;
@@ -1478,6 +1531,10 @@ struct Engine {
             if (m->layers[i].attn == 0) {
                 gdp[i].conv = dalloc_t<float>(GDP_CH * 3);
                 gdp[i].state = dalloc_t<float>((size_t)GDP_G * 64 * GDP_D);
+            } else if (kv_f16) {
+                dsa[i].kc = dalloc_t<__half>((size_t)ctx * DSA_HD);
+                dsa[i].vc = dalloc_t<__half>((size_t)ctx * DSA_HD);
+                dsa[i].idxc = dalloc_t<__half>((size_t)ctx * IDX_D);
             } else {
                 dsa[i].kc = dalloc_t<float>((size_t)ctx * DSA_HD);
                 dsa[i].vc = dalloc_t<float>((size_t)ctx * DSA_HD);
@@ -1488,7 +1545,7 @@ struct Engine {
 
     static size_t align256(size_t v) { return (v + 255) / 256 * 256; }
 
-    // GPU expert slots: `want` per MoE layer (0: none, <0: as many as free VRAM allows after a 700 MiB reserve).
+    // GPU expert slots: `want` per MoE layer (0: none, <0: as many as free VRAM allows after a 512 MiB reserve).
     void init_slots(int want) {
         slots.assign(NL, SlotLayer{});
         int nmoe = 0;
@@ -1508,7 +1565,7 @@ struct Engine {
         if (S < 0) {
             size_t freeb = 0, totalb = 0;
             CK(cudaMemGetInfo(&freeb, &totalb));
-            const size_t reserve = size_t(700) << 20;
+            const size_t reserve = size_t(512) << 20;
             const size_t avail = freeb > reserve ? freeb - reserve : 0;
             S = per_round ? (int)std::min<size_t>(NE, avail / per_round) : 0;
         }
@@ -1876,7 +1933,8 @@ struct Engine {
         for (int t = 0; t < T; ++t)
             k_ln<<<1, 256, 0, stream>>>(d_idx + (size_t)t * IDX_D, L.ikn_w, L.ikn_b, d_idx + (size_t)t * IDX_D, IDX_D,
                                         m->eps_ln);
-        k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0);
+        k_dsa_append<<<T, 128, 0, stream>>>(d_dsak, d_dsav, d_idx, dsa[li].kc, dsa[li].vc, dsa[li].idxc, d_pos0,
+                                            kv_f16 ? 1 : 0);
         // the selected cells of every token are chosen on the device (no host sync): the cached positions while
         // pos < IDX_TOPK, the indexer's top-IDX_TOPK by score above it
         for (int t = 0; t < T; ++t) {
@@ -1888,11 +1946,12 @@ struct Engine {
                 mm(L.iq_b, d_tmp, 1, d_iqb);
                 mm(L.iproj, d_x + (size_t)t * H, 1, d_iproj);
                 const int S = pos + 1;
-                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S);
+                k_idx_scores<<<S, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, S, kv_f16 ? 1 : 0);
                 k_idx_topk<<<1, 256, 0, stream>>>(d_scores, S, d_ids + (size_t)t * IDX_TOPK, d_counts + t);
             }
         }
-        k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
+        k_dsa_attn<<<dim3(DSA_HEAD, T), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
+                                                         kv_f16 ? 1 : 0);
         quant(d_dsaout, 4096, T, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, T, d_u);
     }
@@ -1908,8 +1967,9 @@ struct Engine {
             mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
         }
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
-                                           dsa[li].idxc, d_pos0, m->eps_ln);
-        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts, d_dsaout);
+                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_f16 ? 1 : 0);
+        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids_ident, d_counts,
+                                                         d_dsaout, kv_f16 ? 1 : 0);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
@@ -1926,13 +1986,15 @@ struct Engine {
             mm_q(L.iq_k, d_x, d_q8h, 1, d_idx);
         }
         k_ln_append<<<1, 128, 0, stream>>>(d_idx, L.ikn_w, L.ikn_b, d_idx, d_dsak, d_dsav, dsa[li].kc, dsa[li].vc,
-                                           dsa[li].idxc, d_pos0, m->eps_ln);
+                                           dsa[li].idxc, d_pos0, m->eps_ln, kv_f16 ? 1 : 0);
         k_ln<<<1, 256, 0, stream>>>(d_x, L.iqn_w, L.iqn_b, d_tmp, H, m->eps_ln);
         mm(L.iq_b, d_tmp, 1, d_iqb);
         mm(L.iproj, d_x, 1, d_iproj);
-        k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0);
+        k_idx_scores_dev<<<kIdxGrid, 128, 0, stream>>>(d_iqb, d_iproj, dsa[li].idxc, d_scores, d_pos0,
+                                                      kv_f16 ? 1 : 0);
         k_idx_topk_dev<<<1, 256, 0, stream>>>(d_scores, d_pos0, d_ids, d_counts);
-        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout);
+        k_dsa_attn<<<dim3(DSA_HEAD, 1), 256, 0, stream>>>(d_dsaq, dsa[li].kc, dsa[li].vc, d_ids, d_counts, d_dsaout,
+                                                         kv_f16 ? 1 : 0);
         quant(d_dsaout, 4096, 1, d_q8sh);
         mm_q(L.ao, d_dsaout, d_q8sh, 1, d_u);
     }
@@ -2959,7 +3021,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::string model_path, profile, profile_save;
         int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
-        bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false;
+        bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false, kv16 = false;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -2990,7 +3052,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--bench-no-cpu") no_cpu = true;
             else if (a == "--kv") {
                 const std::string v = val();
-                if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported yet (f32 only)");
+                if (v == "f16") kv16 = true;
+                else if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported (f32 or f16)");
             } else if (a == "--mtp") {
                 const std::string v = val();
                 if (v != "0") throw std::runtime_error("--mtp is not implemented yet");
@@ -3019,6 +3082,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      (int)std::count_if(model.layers.begin(), model.layers.end(),
                                         [](const Layer& l) { return l.attn == 1; }));
         Engine E;
+        E.kv_f16 = kv16;
         E.init(model, ctx, threads);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -3031,9 +3095,9 @@ int strata::nemochonk::run(int argc, char** argv) {
                 return 2;
             }
         }
-        std::fprintf(stderr, "nemochonk: KV %.0f MiB (context %d), threads %d, %d GPU expert slots per MoE layer%s\n",
-                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * 4 / (1 << 20), ctx, threads, E.n_slots,
-                     profile.empty() ? " (first use)" : " (from profile)");
+        std::fprintf(stderr, "nemochonk: KV %.0f MiB %s (context %d), threads %d, %d GPU expert slots per MoE layer%s\n",
+                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * (kv16 ? 2 : 4) / (1 << 20), kv16 ? "f16" : "f32", ctx,
+                     threads, E.n_slots, profile.empty() ? " (first use)" : " (from profile)");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
