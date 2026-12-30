@@ -1643,7 +1643,7 @@ struct Engine {
             // write d_parts and one GPU combine sums the ten weighted parts per token
             int exp_idx[NE];
             for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
-            int m = 0, gsel = 0;
+            int ng_exp = 0, gsel = 0;   // distinct resident experts; GPU selections so far
             int cpu_n[TMAX], cpu_ids[TOPK * TMAX], cpu_dst[TOPK * TMAX], ncpu_tot = 0;
             for (int t = 0; t < T; ++t) {
                 int nt = 0;
@@ -1654,7 +1654,7 @@ struct Engine {
                     if (sl >= 0) {
                         int y = exp_idx[e];
                         if (y < 0) {
-                            y = m++;
+                            y = ng_exp++;
                             exp_idx[e] = y;
                             uint8_t* base = slots[li].base + (size_t)sl * slots[li].stride;
                             p_gm_up[y] = base + slots[li].up_off;
@@ -1677,19 +1677,19 @@ struct Engine {
                 }
                 cpu_n[t] = nt;
             }
-            if (m > 0) {
-                CK(cudaMemcpyAsync(d_gm_up, p_gm_up, (size_t)m * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_gm_dn, p_gm_dn, (size_t)m * sizeof(void*), cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_gm_ncols, p_gm_ncols, (size_t)m * 4, cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_gm_acol, p_gm_acol, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_gm_row, p_gm_row, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
-                CK(cudaMemcpyAsync(d_gm_dst, p_gm_dst, (size_t)m * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+            if (ng_exp > 0) {
+                CK(cudaMemcpyAsync(d_gm_up, p_gm_up, (size_t)ng_exp * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_dn, p_gm_dn, (size_t)ng_exp * sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_ncols, p_gm_ncols, (size_t)ng_exp * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_acol, p_gm_acol, (size_t)ng_exp * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_row, p_gm_row, (size_t)ng_exp * kGmCols * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_gm_dst, p_gm_dst, (size_t)ng_exp * kGmCols * 4, cudaMemcpyHostToDevice, stream));
                 quant(d_latent, LAT, T, d_q8lat);
                 K::iq_grouped_multi(L.up_exps.type, d_gm_up, d_q8lat, d_ff, d_gm_ncols, d_gm_acol, d_gm_row, LAT, FF,
-                                    m, LAT / 32, stream);
+                                    ng_exp, LAT / 32, stream);
                 K::relu2_q8_1_rows(d_ff, gsel, FF, d_q8ff, stream);
                 K::iq_grouped_multi(L.down_exps.type, d_gm_dn, d_q8ff, d_parts, d_gm_ncols, d_gm_row, d_gm_dst, FF, LAT,
-                                    m, FF / 32, stream);
+                                    ng_exp, FF / 32, stream);
             }
             if (ncpu_tot > 0) {
                 const auto c0 = Clock::now();
