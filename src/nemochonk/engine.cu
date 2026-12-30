@@ -11,6 +11,7 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/iq_kernels.hpp"
