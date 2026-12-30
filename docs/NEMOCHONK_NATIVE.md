@@ -31,6 +31,12 @@ Two paths exist, built by the same option (`-DSTRATA_NEMOCHONK=ON`, Linux x86-64
   `PP <done> <total> <ms> <tok/s>`, `T <id>`, `DONE <generated> <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`,
   `STOP`, `QUIT`, `ERR <msg>`.  A new prompt that extends the held tokens reuses their state.
 * **Prompt reading** runs in chunks of up to 8 tokens (`iq_mmvq` multi-column kernels); decode is one token.
+* **GPU expert slots** (`--expert-slots N`; default: as many per MoE layer as free VRAM allows after a 700 MiB
+  reserve; `0` = none).  Each slot holds one expert's up and down matrices; on decode the selected experts in
+  slots run on the GPU with `iq_mmvq` while the rest run on the CPU pool at the same time, and a GPU combine
+  kernel sums all ten weighted parts.  Slots fill on first use, or from a STRP v1 profile
+  (`--expert-profile FILE`, the same format `strata nemo --expert-profile-save` writes); `--expert-profile-save
+  FILE` writes the routing counts of the run.  Prompt chunks (T > 1) still run all experts on the CPU.
 
 ## Build
 
@@ -58,9 +64,14 @@ build-hotrod-nano/strata --native "$MODEL" --check
 build-hotrod-nano/strata nemo "$MODEL" --tokens 1 --predict 8 --pool-workers 9
 build-hotrod-nano/strata --native "$MODEL" --tokens 1 --predict 8 --pool-workers 9 --max-context 4096
 
-# 3. speed: decode and prompt
+# 3. speed: decode and prompt (the bench line prints the CPU expert ms, GPU wait ms and the slot hit rate)
 build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --max-context 8192
 build-hotrod-nano/strata --native "$MODEL" --bench-pp 256 --pool-workers 9 --max-context 8192
+
+# 4. expert profile: save the routing counts of a real prompt, then stage the hottest experts at start
+build-hotrod-nano/strata --native "$MODEL" --tokens 1,36,3745,1322,3,16604,4 --predict 32 --pool-workers 9 \
+    --expert-profile-save "$HOME/Strata-data/nemo/nano.strp"
+build-hotrod-nano/strata --native "$MODEL" --bench-tg 64 --pool-workers 9 --expert-profile "$HOME/Strata-data/nemo/nano.strp"
 ```
 
 The top-5 logits of the two runs differ a little (Q8_K on the CPU against Q8_1 on the GPU, different summation

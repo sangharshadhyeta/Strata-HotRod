@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -208,6 +209,15 @@ __global__ void k_relu2(float* x, int64_t n) {
 __global__ void k_add(float* a, const float* b, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[i] += b[i];
+}
+
+// out[j] = sum_k wts[k] * parts[k][j] (the routed experts' weighted sum for one token row).
+__global__ void k_moe_combine(const float* parts, const float* wts, float* out, int topk, int lat) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= lat) return;
+    float s = 0.f;
+    for (int k = 0; k < topk; ++k) s += wts[k] * parts[(size_t)k * lat + j];
+    out[j] = s;
 }
 
 // beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt) (clamped to [decay_min, 0] when the model sets one).
@@ -748,6 +758,22 @@ struct Engine {
     std::vector<GdpState> gdp;
     std::vector<DsaState> dsa;
 
+    // GPU expert slots: per MoE layer, `n_slots` experts resident in VRAM (up then down, `stride` bytes apart);
+    // slot_of[e] is the slot holding expert e or -1.  Filled from a STRP profile or on first use.
+    struct SlotLayer {
+        uint8_t* base = nullptr;
+        size_t up_off = 0, dn_off = 0, stride = 0;
+        std::vector<int16_t> slot_of;
+        int next = 0;
+    };
+    std::vector<SlotLayer> slots;
+    int n_slots = 0;
+    float *d_parts = nullptr, *d_wts = nullptr, *d_ff = nullptr, *d_q8lat = nullptr, *d_q8ff = nullptr;
+    std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
+    std::vector<int32_t> h_cpu_ids;
+    // slot hit/miss counters for --bench-tg
+    uint64_t stat_hit = 0, stat_miss = 0;
+
     std::vector<int32_t> live;  // the tokens whose state the engine holds
     int pos = 0;
 
@@ -805,6 +831,13 @@ struct Engine {
         h_aq.resize((size_t)TMAX * TOPK * (LAT / 256) * 73);
         h_fq.resize((size_t)TMAX * TOPK * (FF / 256) * 73);
         h_ff.resize((size_t)TMAX * TOPK * FF);
+        h_cpu_ids.resize((size_t)TMAX * TOPK);
+        counts.assign((size_t)NL * NE, 0);
+        d_parts = dalloc_t<float>((size_t)TMAX * TOPK * LAT);
+        d_wts = dalloc_t<float>((size_t)TMAX * TOPK);
+        d_ff = dalloc_t<float>((size_t)TMAX * FF);
+        d_q8lat = dalloc_t<float>((LAT / 32) * 36 / 4 + 8);
+        d_q8ff = dalloc_t<float>((FF / 32) * 36 / 4 + 8);
 
         gdp.resize(NL);
         dsa.resize(NL);
@@ -818,6 +851,120 @@ struct Engine {
                 dsa[i].idxc = dalloc_t<float>((size_t)ctx * IDX_D);
             }
         }
+    }
+
+    static size_t align256(size_t v) { return (v + 255) / 256 * 256; }
+
+    // GPU expert slots: `want` per MoE layer (0: none, <0: as many as free VRAM allows after a 700 MiB reserve).
+    void init_slots(int want) {
+        slots.assign(NL, SlotLayer{});
+        int nmoe = 0;
+        size_t per_round = 0;
+        for (int i = 0; i < NL; ++i) {
+            const Layer& L = m->layers[i];
+            if (L.ffn != 2) continue;
+            ++nmoe;
+            const size_t us = align256(L.up_exps.stride), ds = align256(L.down_exps.stride);
+            slots[i].up_off = 0;
+            slots[i].dn_off = us;
+            slots[i].stride = us + ds;
+            per_round += slots[i].stride;
+            slots[i].slot_of.assign(NE, -1);
+        }
+        int S = want;
+        if (S < 0) {
+            size_t freeb = 0, totalb = 0;
+            CK(cudaMemGetInfo(&freeb, &totalb));
+            const size_t reserve = size_t(700) << 20;
+            const size_t avail = freeb > reserve ? freeb - reserve : 0;
+            S = per_round ? (int)std::min<size_t>(NE, avail / per_round) : 0;
+        }
+        if (S > NE) S = NE;
+        n_slots = S;
+        if (S == 0) return;
+        for (int i = 0; i < NL; ++i) {
+            if (!slots[i].stride) continue;
+            uint8_t* p = nullptr;
+            CK(cudaMalloc(&p, (size_t)S * slots[i].stride));
+            slots[i].base = p;
+        }
+    }
+
+    // The slot holding expert e of layer li, admitting it into a free slot (a copy from the mapped GGUF) when
+    // there is one; -1 = compute on the CPU.
+    int slot_for(int li, const Layer& L, int e) {
+        SlotLayer& sl = slots[li];
+        if (!sl.base) return -1;
+        int s = sl.slot_of[(size_t)e];
+        if (s >= 0) return s;
+        if (sl.next >= n_slots) return -1;
+        s = sl.next++;
+        sl.slot_of[(size_t)e] = (int16_t)s;
+        uint8_t* dst = sl.base + (size_t)s * sl.stride;
+        CK(cudaMemcpyAsync(dst + sl.up_off, L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride,
+                           cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(dst + sl.dn_off, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride,
+                           cudaMemcpyHostToDevice, stream));
+        return s;
+    }
+
+    // STRP v1 (the reference decoder's format: "STRP", {1, 40, 512, n, n}, n pairs (block, expert), counts[40*512]):
+    // stage the top `n_slots` experts of every MoE layer by routing count.
+    bool load_profile(const std::string& path, std::string& err) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            err = "cannot open profile " + path;
+            return false;
+        }
+        char magic[4];
+        uint32_t hdr[5];
+        f.read(magic, 4);
+        f.read(reinterpret_cast<char*>(hdr), sizeof hdr);
+        if (!f || std::memcmp(magic, "STRP", 4) != 0 || hdr[0] != 1 || hdr[1] != (uint32_t)NL ||
+            hdr[2] != (uint32_t)NE || hdr[4] > hdr[3] || hdr[3] > (uint32_t)(NL * NE)) {
+            err = "bad STRP profile: " + path;
+            return false;
+        }
+        f.seekg(24 + (std::streamoff)hdr[3] * 4);
+        std::vector<uint32_t> cnt((size_t)NL * NE, 0);
+        f.read(reinterpret_cast<char*>(cnt.data()), (std::streamsize)cnt.size() * 4);
+        if (!f) {
+            err = "truncated STRP profile: " + path;
+            return false;
+        }
+        for (int i = 0; i < NL; ++i) {
+            const Layer& L = m->layers[i];
+            if (L.ffn != 2 || !slots[i].base) continue;
+            const uint32_t* c = cnt.data() + (size_t)i * NE;
+            std::vector<int> order(NE);
+            std::iota(order.begin(), order.end(), 0);
+            const int take = std::min(n_slots, NE);
+            std::partial_sort(order.begin(), order.begin() + take, order.end(),
+                              [&](int a, int b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
+            for (int k = 0; k < take; ++k) {
+                if (c[order[k]] == 0) break;
+                slot_for(i, L, order[k]);
+            }
+        }
+        return true;
+    }
+
+    bool save_profile(const std::string& path) {
+        std::vector<int> order;
+        for (int i = 0; i < NL * NE; ++i)
+            if (counts[(size_t)i]) order.push_back(i);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[(size_t)a] > counts[(size_t)b]; });
+        std::ofstream f(path, std::ios::binary);
+        if (!f) return false;
+        const uint32_t n = (uint32_t)order.size(), hdr[] = {1, (uint32_t)NL, (uint32_t)NE, n, n};
+        f.write("STRP", 4);
+        f.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+        for (int i : order) {
+            const uint16_t pair[] = {(uint16_t)(i / NE), (uint16_t)(i % NE)};
+            f.write(reinterpret_cast<const char*>(pair), sizeof pair);
+        }
+        f.write(reinterpret_cast<const char*>(counts.data()), (std::streamsize)counts.size() * 4);
+        return bool(f);
     }
 
     void reset() {
@@ -910,7 +1057,8 @@ struct Engine {
         mm(L.ao, d_dsaout, T, d_u);
     }
 
-    void experts_cpu(const Layer& L, int T) {
+    // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> h_parts (raw, unweighted).
+    void experts_cpu(const Layer& L, int T, const int32_t* ids, int n) {
         const auto c0 = Clock::now();
         CpuExperts ce;
         ce.up = L.up_exps.h;
@@ -923,20 +1071,12 @@ struct Engine {
         ce.down_stride = L.down_exps.stride;
         ce.latent = LAT;
         ce.ff = FF;
-        ce.topk = TOPK;
-        run_cpu_experts(ce, h_latent.data(), h_route_ids.data(), h_route_w.data(), h_parts.data(), T, threads, h_aq.data(),
-                        h_fq.data(), h_ff.data());
-        std::fill(h_combine.begin(), h_combine.begin() + (size_t)T * LAT, 0.f);
-        for (int t = 0; t < T; ++t)
-            for (int k = 0; k < TOPK; ++k) {
-                const float* src = h_parts.data() + ((size_t)t * TOPK + k) * LAT;
-                float* dst = h_combine.data() + (size_t)t * LAT;
-                for (int j = 0; j < LAT; ++j) dst[j] += src[j];
-            }
+        ce.topk = n;
+        run_cpu_experts(ce, h_latent.data(), ids, h_parts.data(), T, threads, h_aq.data(), h_fq.data(), h_ff.data());
         stat_cpu_ms += ms_since(c0);
     }
 
-    void moe_layer(const Layer& L, int T) {
+    void moe_layer(const Layer& L, int li, int T) {
         // d_x = read(hc_ffn_read, ffn_norm) feeds the shared expert; d_rx = read(hc_moe_read, ffn_pre_exp_norm)
         // feeds the router and latent_down (llama.cpp build_moe(cur, routed, il))
         mm(L.gate_inp, d_rx, T, d_router);
@@ -946,7 +1086,7 @@ struct Engine {
         const auto s0 = Clock::now();
         CK(cudaStreamSynchronize(stream));
         stat_sync_ms += ms_since(s0);
-        // the shared expert on the GPU while the host computes the routed experts
+        // the shared expert on the GPU while the routed experts run
         mm(L.up_shexp, d_x, T, d_y);
         k_relu2<<<(unsigned)(((int64_t)T * FF + 255) / 256), 256, 0, stream>>>(d_y, (int64_t)T * FF);
         mm(L.down_shexp, d_y, T, d_u);
@@ -969,9 +1109,64 @@ struct Engine {
             for (int k = 0; k < TOPK; ++k) {
                 h_route_ids[(size_t)t * TOPK + k] = ids[k];
                 h_route_w[(size_t)t * TOPK + k] = prob[ids[k]] / sum * m->expert_scale;
+                ++counts[(size_t)li * NE + ids[k]];
             }
         }
-        experts_cpu(L, T);
+        if (T == 1 && n_slots > 0) {
+            // decode: the experts in VRAM slots on the GPU, the rest on the CPU pool, at the same time
+            int gpu_k[TOPK], gpu_s[TOPK], ngpu = 0, cpu_k[TOPK], ncpu = 0;
+            for (int k = 0; k < TOPK; ++k) {
+                const int e = h_route_ids[(size_t)k];
+                const int s = slot_for(li, L, e);
+                if (s >= 0) {
+                    gpu_k[ngpu] = k;
+                    gpu_s[ngpu] = s;
+                    ++ngpu;
+                } else {
+                    cpu_k[ncpu] = k;
+                    h_cpu_ids[(size_t)ncpu] = e;
+                    ++ncpu;
+                }
+            }
+            stat_hit += (uint64_t)ngpu;
+            stat_miss += (uint64_t)ncpu;
+            CK(cudaMemcpyAsync(d_wts, h_route_w.data(), (size_t)TOPK * 4, cudaMemcpyHostToDevice, stream));
+            if (ngpu > 0) {
+                K::quantize_q8_1_rows(d_latent, 1, LAT, d_q8lat, stream);
+                for (int i = 0; i < ngpu; ++i) {
+                    const uint8_t* su = slots[li].base + (size_t)gpu_s[i] * slots[li].stride + slots[li].up_off;
+                    const uint8_t* sd = slots[li].base + (size_t)gpu_s[i] * slots[li].stride + slots[li].dn_off;
+                    K::iq_mmvq(L.up_exps.type, su, d_q8lat, d_ff, LAT, FF, 1, stream);
+                    k_relu2<<<(unsigned)((FF + 255) / 256), 256, 0, stream>>>(d_ff, FF);
+                    K::quantize_q8_1_rows(d_ff, 1, FF, d_q8ff, stream);
+                    K::iq_mmvq(L.down_exps.type, sd, d_q8ff, d_parts + (size_t)gpu_k[i] * LAT, FF, LAT, 1, stream);
+                }
+            }
+            if (ncpu > 0) {
+                experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
+                for (int i = 0; i < ncpu; ++i)
+                    CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, h_parts.data() + (size_t)i * LAT,
+                                       (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
+            }
+            k_moe_combine<<<(unsigned)((LAT + 255) / 256), 256, 0, stream>>>(d_parts, d_wts, d_combine, TOPK, LAT);
+            K::rms_norm_weighted(d_combine, L.routed_norm, 1, LAT, m->eps_rms, stream);
+            mm(L.latent_up, d_combine, 1, d_u2);
+            k_add<<<(unsigned)((H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, H);
+            return;
+        }
+        // prompt chunks: all routed experts on the CPU pool, weighted sum on the host
+        experts_cpu(L, T, h_route_ids.data(), TOPK);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < TOPK; ++k) {
+                const float w = h_route_w[(size_t)t * TOPK + k];
+                const float* src = h_parts.data() + ((size_t)t * TOPK + k) * LAT;
+                float* dst = h_combine.data() + (size_t)t * LAT;
+                if (k == 0) {
+                    for (int j = 0; j < LAT; ++j) dst[j] = w * src[j];
+                } else {
+                    for (int j = 0; j < LAT; ++j) dst[j] += w * src[j];
+                }
+            }
         CK(cudaMemcpyAsync(d_combine, h_combine.data(), (size_t)T * LAT * 4, cudaMemcpyHostToDevice, stream));
         K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
         mm(L.latent_up, d_combine, T, d_u2);
@@ -1010,7 +1205,7 @@ struct Engine {
                     dense_ffn(L, T);
                 } else {
                     hc_read(L.hc_moe_read, L.pre_exp_norm, d_rx, T);
-                    moe_layer(L, T);
+                    moe_layer(L, li, T);
                 }
                 hc_write(L.hc_ffn_mix, L.hc_ffn_write, d_u, T);
             }
@@ -1256,8 +1451,9 @@ struct Serve {
 
 int strata::nemochonk::run(int argc, char** argv) {
     try {
-        std::string model_path;
+        std::string model_path, profile, profile_save;
         int ctx = 8192, chunk = 512, threads = std::min(8, (int)std::thread::hardware_concurrency());
+        int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         bool serve_mode = false, check = false;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0;
@@ -1279,6 +1475,9 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--check") check = true;
             else if (a == "--bench-tg") bench_tg = std::stoi(val());
             else if (a == "--bench-pp") bench_pp = std::stoi(val());
+            else if (a == "--expert-slots") expert_slots = std::stoi(val());
+            else if (a == "--expert-profile") profile = val();
+            else if (a == "--expert-profile-save") profile_save = val();
             else if (a == "--kv") {
                 const std::string v = val();
                 if (v != "f32") throw std::runtime_error("--kv " + v + " is not supported yet (f32 only)");
@@ -1309,8 +1508,21 @@ int strata::nemochonk::run(int argc, char** argv) {
                                         [](const Layer& l) { return l.attn == 1; }));
         Engine E;
         E.init(model, ctx, threads);
-        std::fprintf(stderr, "nemochonk: KV %.0f MiB (context %d), threads %d\n",
-                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * 4 / (1 << 20), ctx, threads);
+        E.init_slots(expert_slots);
+        if (!profile.empty()) {
+            std::string perr;
+            if (!E.load_profile(profile, perr)) {
+                std::fprintf(stderr, "nemochonk: %s\n", perr.c_str());
+                return 2;
+            }
+        }
+        std::fprintf(stderr, "nemochonk: KV %.0f MiB (context %d), threads %d, %d GPU expert slots per MoE layer%s\n",
+                     (double)8 * ctx * (2 * DSA_HD + IDX_D) * 4 / (1 << 20), ctx, threads, E.n_slots,
+                     profile.empty() ? " (first use)" : " (from profile)");
+        auto finish = [&]() {
+            if (!profile_save.empty() && !E.save_profile(profile_save))
+                std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
+        };
         if (check) {
             E.reset();
             return 0;
@@ -1319,6 +1531,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.reset();
             Serve sv{E};
             sv.run();
+            finish();
             return 0;
         }
         if (bench_pp > 0) {
@@ -1330,6 +1543,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             const double ms = ms_since(t0);
             std::fprintf(stderr, "bench-pp: %d tokens in %.1f ms = %.1f tok/s\n", bench_pp, ms,
                          bench_pp / std::max(1e-9, ms / 1000.0));
+            finish();
             return 0;
         }
         if (bench_tg > 0) {
@@ -1339,15 +1553,24 @@ int strata::nemochonk::run(int argc, char** argv) {
             CK(cudaStreamSynchronize(E.stream));
             E.stat_cpu_ms = 0;
             E.stat_sync_ms = 0;
+            E.stat_hit = 0;
+            E.stat_miss = 0;
             const auto t0 = Clock::now();
-            for (int i = 0; i < bench_tg; ++i) E.process(&one, 1, nullptr);
+            for (int i = 0; i < bench_tg; ++i) {
+                int32_t tk = 1 + (int32_t)((i * 37) % 997);  // varied ids: the routing is not one fixed token's
+                E.process(&tk, 1, nullptr);
+            }
             CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
+            const uint64_t tot = E.stat_hit + E.stat_miss;
             std::fprintf(stderr,
                          "bench-tg: %d tokens in %.1f ms = %.2f tok/s (per token: cpu experts %.1f ms, gpu wait %.1f "
-                         "ms, rest %.1f ms)\n",
+                         "ms, rest %.1f ms; expert slots %llu/%llu = %.0f%%)\n",
                          bench_tg, ms, bench_tg / std::max(1e-9, ms / 1000.0), E.stat_cpu_ms / bench_tg,
-                         E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg);
+                         E.stat_sync_ms / bench_tg, (ms - E.stat_cpu_ms - E.stat_sync_ms) / bench_tg,
+                         (unsigned long long)E.stat_hit, (unsigned long long)tot,
+                         tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
+            finish();
             return 0;
         }
         if (ids.empty()) throw std::runtime_error("provide --tokens ID,ID,... (or --serve, --check, --bench-tg/pp)");
@@ -1368,6 +1591,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.live.push_back(tok);
             E.process(&tok, 1, nullptr);
         }
+        finish();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "nemochonk: %s\n", e.what());

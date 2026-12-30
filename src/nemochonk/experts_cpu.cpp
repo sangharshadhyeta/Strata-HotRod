@@ -9,7 +9,7 @@
 
 namespace strata::nemochonk {
 
-void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, const float* wts, float* parts,
+void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
                      int T, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
     namespace KC = strata::kernels::cpu;
     const int tasks = T * e.topk;
@@ -58,12 +58,10 @@ void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* id
             const int r0 = (p % dn_pieces) * dn_chunk;
             const int r1 = r0 + dn_chunk < lat ? r0 + dn_chunk : lat;
             const int ex = ids[i];
-            const float w = wts[i];
             const void* act = fq + (size_t)i * fq_stride;
             float* dst = parts + (size_t)i * lat;
             float* outp = dst;
             KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, &act, 1, &outp, r0, r1);
-            for (int r = r0; r < r1; ++r) dst[r] *= w;
         }
     }
 }

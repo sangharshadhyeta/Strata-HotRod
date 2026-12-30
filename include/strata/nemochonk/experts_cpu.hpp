@@ -19,10 +19,10 @@ struct CpuExperts {
 };
 
 /// The routed experts of one MoE layer for T tokens (one call = one OpenMP region):
-///   latent [T][latent]  (host), ids [T*topk], wts [T*topk]
-///   parts [T*topk][latent] <- wts * down(relu2(up(latent)))   (host; the caller sums over topk)
+///   latent [T][latent]  (host), ids [T*topk]
+///   parts [T*topk][latent] <- down(relu2(up(latent)))   (host, unweighted; the caller applies the router weights)
 /// scratch: aq [T*topk][latent/256*73] u32, fq [T*topk][ff/256*73] u32, ff [T*topk][ff] float.
-void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, const float* wts, float* parts,
+void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
                      int T, int threads, uint32_t* aq, uint32_t* fq, float* ff);
 
 }  // namespace strata::nemochonk
