@@ -3594,7 +3594,14 @@ void iq_grouped(int t, const void* const* w_ptrs, const void* x_q8_1, float* y, 
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) n_experts), block(32, 4);
     switch (t) {
-#define STRATA_MMVQ_G(T) case T: grouped_mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); break;
+#define STRATA_MMVQ_G(T) \
+    case T: \
+        if constexpr (kSplit<T>) { \
+            grouped_mmvq_kernel<T><<<grid, block, 0, s>>>(W, rb, X, y, dst_row, n_in, n_out, x_row_blocks); \
+            break; \
+        } \
+        std::fprintf(stderr, "iq_grouped: type %d is not supported\n", t); \
+        std::exit(1);
         STRATA_MMVQ_FMTS(STRATA_MMVQ_G)
 #undef STRATA_MMVQ_G
         default: std::fprintf(stderr, "iq_grouped: type %d is not supported\n", t); std::exit(1);
