@@ -29,18 +29,6 @@ One merged Q/K/V projection for prompt reading, and one-token CPU expert windows
 Reads long prompts sparsely, with a feasibility study.<br>
 <a href="https://github.com/phzfi/phz-strata-mithril/tree/phz-strata-mithril">The branch</a></td>
 </tr>
-<tr>
-<td width="110" align="center"><a href="https://github.com/Julius-S-Prog"><img src="https://github.com/Julius-S-Prog.png?size=200" width="90" alt="Julius-S-Prog"></a><br><sub><b>Julius-S-Prog</b></sub></td>
-<td><b>Windows build fix</b><br>
-The automatic resident budget sizes itself and the native router compiles.<br>
-<a href="https://github.com/Julius-S-Prog/Strata-HotRod/commit/34716c764">The commit</a></td>
-</tr>
-<tr>
-<td width="110" align="center"><a href="https://github.com/qwertie"><img src="https://github.com/qwertie.png?size=200" width="90" alt="qwertie"></a><br><sub><b>qwertie</b></sub></td>
-<td><b>HIP build on Windows (merged)</b><br>
-Tested on a Strix Halo.<br>
-<a href="https://github.com/sangharshadhyeta/Strata-HotRod/pull/20">Pull request #20</a></td>
-</tr>
 </table>
 
 <p align="center"><i> Next: QDH - Qwen4-35B at full speed, with a stronger model's experts brought in only where they add quality, when Qwen4 Air comes (work so far: living-model branch).</i></p>
