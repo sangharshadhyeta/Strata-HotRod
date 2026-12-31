@@ -437,3 +437,9 @@ Nemo keeps its native GDP/DSA arithmetic and uses shared HotRod IQ MMVQ kernels.
 Serving logs one `nemochonk: request pp=...` line per request with fresh/reused tokens, CPU expert time, route wait, cache hit ratios, and decode sample plus pending GPU-tail time. The last prefill GPU work is included in prefill timing. Compare real requests with the same prompt, sampling settings and warmed profile; utilization alone is not throughput. The synthetic `--bench-tg` does not include token selection.
 
 Use `--test-exact-prefill` and `--test-exact-decode` before comparing performance. These tests verify the native baseline, not equivalence to llama.cpp.
+
+### Real chat cache and monitor
+
+The native serve path retains valid logits for an identical prompt, reports reused tokens via RESUME, and avoids replaying the prompt on a warm hit. Expert heat ages in token units even for batched prompts; persisted profiles retain bounded prior observations and are periodically saved during long generations. The expert map reports actual routed layers (28 on Nano), resident capacity, and the placement of nonresident experts. Decode timeline uses host timings when recording is enabled.
+
+CPU misses use the shared persistent HotRod CPU pool by default; `--nemo-cpu-pool omp` selects the fallback and `--pool-affinity auto|p-cores|all` controls the pool affinity. Exact parity tests compare the optimized path with the fallback. Nemo's server thinking budget defaults to 4096 when not explicitly configured, and loop recovery can close the native reasoning block. Explicit server configuration is retained. Shared UI preferences no longer reset when changing model families.

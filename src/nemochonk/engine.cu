@@ -13,6 +13,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -23,6 +24,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2172,6 +2174,9 @@ struct Engine {
     bool prefill_cpu_overlap = true;
     bool fast_exact = true;
     PromptCpuWorker prompt_worker;
+    std::unique_ptr<KC::ExpertPool> cpu_pool;
+    bool use_hotrod_pool = true;
+    KC::PoolAffinity pool_affinity = KC::PoolAffinity::Auto;
     double prompt_cpu_ms = 0;
     int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
     bool kv_rot_k() const { return kv_mode == 3; }                  // q4_0: K rotated (and the query with it)
@@ -2267,7 +2272,7 @@ struct Engine {
         std::vector<int32_t> last_use;      // token counter of the last use (LRU victim choice)
         std::vector<uint8_t> misses;        // legacy admission policy
         std::vector<uint16_t> heat;         // decaying route frequency (hits and misses)
-        int last_decay = 0;
+        int64_t last_decay = 0;
         int eviction_epoch = -1, evictions = 0;
         int next = 0;
         int capacity() const { return (int)ready.size(); }
@@ -2284,6 +2289,72 @@ struct Engine {
         for (const auto& sl : slots) n += sl.capacity();
         return n;
     }
+    // Same v2 host-timeline wire format as the other HotRod engines.
+    // All timestamps are host observations, never synthetic GPU events.
+    Clock::time_point timeline_base = Clock::now(), timeline_poll{}, timeline_write{};
+    const uint64_t timeline_id = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    bool timeline_enabled = false;
+    std::deque<std::array<int64_t, 12>> timeline_rows;
+    int64_t timeline_us() const {
+        return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - timeline_base).count();
+    }
+    void timeline_toggle() {
+        const auto now = Clock::now();
+        if (now - timeline_poll < std::chrono::milliseconds(500)) return;
+        timeline_poll = now;
+        const char* ctl = std::getenv("STRATA_TIMELINE_CTL");
+        bool on = false;
+        if (ctl && *ctl) {
+            std::ifstream f(ctl, std::ios::binary);
+            on = f.get() == '1';
+        }
+        if (!on) timeline_rows.clear();
+        timeline_enabled = on;
+    }
+    void timeline_add(int li, int jobs, int64_t doorbell, int64_t plan, int64_t end) {
+        // No disk-read claims: host-resident expert execution (including quantization) is the CPU interval.
+        timeline_rows.push_back({token_no, li, 1, 0, jobs, doorbell, plan, plan, plan, plan, plan, end});
+    }
+    void timeline_flush(bool force = false) {
+        if (!timeline_enabled || timeline_rows.empty()) return;
+        const char* path = std::getenv("STRATA_TIMELINE_FILE");
+        if (!path || !*path) return;
+        const auto now = Clock::now();
+        if (!force && now - timeline_write < std::chrono::milliseconds(500)) return;
+        timeline_write = now;
+        const int64_t us = timeline_us();
+        while (!timeline_rows.empty() && (timeline_rows.front()[11] < us - 3000000 ||
+                timeline_rows.size() > 12000)) timeline_rows.pop_front();
+        // Do not expose half of a decode window to the server's incremental reader.
+        while (!timeline_rows.empty() && timeline_rows.front()[1] != moe_layers.front())
+            timeline_rows.pop_front();
+        if (timeline_rows.empty()) return;
+        const std::string tmp = std::string(path) + ".nemo.tmp";
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return;
+        f << "{\"v\":2,\"base_ns\":" << timeline_id << ",\"first\":" << timeline_rows.front()[0]
+          << ",\"last\":" << timeline_rows.back()[0] << ",\"now_us\":" << us
+          << ",\"gap\":0,\"reads\":[],\"layers\":[";
+        bool first = true;
+        for (const auto& row : timeline_rows) {
+            if (!first) f << ',';
+            first = false;
+            f << '[';
+            for (size_t i = 0; i < row.size(); ++i) {
+                if (i) f << ',';
+                f << row[i];
+            }
+            f << ']';
+        }
+        f << "]}";
+        f.close();
+        if (f) {
+            std::error_code ec;
+            std::filesystem::rename(tmp, path, ec);
+        }
+    }
+
     Clock::time_point residency_last{};
     uint64_t residency_swaps = 0;
     void write_residency(bool force = false) {
@@ -2305,11 +2376,24 @@ struct Engine {
                 const bool ready = slot >= 0 && slot < sl.capacity() && sl.ready[slot];
                 resident += ready;
                 const int heat = sl.heat.empty() ? 0 : sl.heat[e];
-                js += !ready ? '0' : heat < 2 ? '1' : heat < 8 ? '2' : '3';
+                js += !ready ? (m->layers[li].ffn == 2 && !m->host_experts.empty() ? '8' : '0')
+                             : heat < 2 ? '1' : heat < 8 ? '2' : '3';
             }
             js += '"';
         }
-        js += "],\"resident\":" + std::to_string(resident) + "}";
+        js += "],\"resident\":" + std::to_string(resident) + ",\"routed_layers\":[";
+        bool first = true;
+        for (int li = 0; li < NL; ++li) if (m->layers[li].ffn == 2) {
+            if (!first) js += ',';
+            js += std::to_string(li);
+            first = false;
+        }
+        js += "],\"slots\":[";
+        for (int li = 0; li < NL; ++li) {
+            if (li) js += ',';
+            js += std::to_string(slots[li].capacity());
+        }
+        js += "]}";
         const std::string tmp = std::string(path) + ".nemo.tmp";
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -2323,6 +2407,7 @@ struct Engine {
     bool adaptive_cache = true;
     bool freeze_slots = false;  // diagnostic: preserve the identical resident set across parity passes
     int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
+    int64_t route_clock = 0;          // real token count, independent of prefill chunk size
     void* p_null = nullptr;           // pinned nullptr for clearing a residency-table entry on eviction
     cudaEvent_t ev_slot_free = nullptr;   // recorded at the top of forward: prior tokens' graphs are done
     // Slot admissions: the main thread only queues (li, e, s); a worker thread stages the expert's bytes in
@@ -2419,6 +2504,7 @@ struct Engine {
 
     std::vector<int32_t> live;  // the tokens whose state the engine holds
     int pos = 0;
+    bool held_logits_valid = false;
 
     void init(const Model& model, int ctx_, int threads_, int capacity) {
         if (capacity < 1 || capacity > TMAX) throw std::runtime_error("nemochonk: invalid prompt capacity");
@@ -2426,6 +2512,13 @@ struct Engine {
         m = &model;
         ctx = ctx_;
         threads = threads_ < 1 ? 1 : threads_;
+        // A single shared pool for prompt and decode: the prompt helper and
+        // host submit mutually exclusive jobs, so no duplicate OpenMP teams.
+        if (use_hotrod_pool && threads > 1) {
+            cpu_pool = std::make_unique<KC::ExpertPool>(threads - 1, true, true, pool_affinity);
+            std::fprintf(stderr, "nemochonk: HotRod CPU pool %d pinned workers + host (P=%d E=%d)\n",
+                         cpu_pool->workers(), cpu_pool->p_cores(), cpu_pool->e_cores());
+        }
         CK(cudaStreamCreate(&stream));
         if (mmq_diagnostic || prefill_kernel != PrefillKernel::MMVQ) {
             if (!MMQ::built()) throw std::runtime_error("--prefill-kernel mmq requires the HotRod MMQ build");
@@ -2814,9 +2907,12 @@ struct Engine {
         if (!sl.base) return -1;
         if (e < 0 || e >= NE) throw std::runtime_error("nemochonk: router expert id out of range");
         if (adaptive_cache) {
-            if (token_no - sl.last_decay >= 64) {
-                for (auto& h : sl.heat) h >>= 1;
-                sl.last_decay = token_no;
+            constexpr int decay_tokens = 256;
+            const int64_t epochs = (route_clock - sl.last_decay) / decay_tokens;
+            if (epochs) {
+                const int shift = (int)std::min<int64_t>(epochs, 16);
+                for (auto& h : sl.heat) h = (uint16_t)(h >> shift);
+                sl.last_decay += epochs * decay_tokens;
             }
             if (sl.eviction_epoch != token_no) {
                 sl.eviction_epoch = token_no;
@@ -3109,10 +3205,23 @@ struct Engine {
     }
 
     void warm_profile(const std::vector<uint32_t>& cnt) {
+        // Prior observations must survive a restart and the next short warm
+        // request. Bound prior weight to 2048 tokens/layer; adapt thereafter.
         for (int i = 0; i < NL; ++i) {
             const Layer& L = m->layers[i];
             if (L.ffn != 2 || !slots[i].base) continue;
             const uint32_t* c = cnt.data() + (size_t)i * NE;
+            const uint64_t sum = std::accumulate(c, c + NE, uint64_t{0});
+            if (sum) {
+                for (int ex = 0; ex < NE; ++ex) {
+                    counts[(size_t)i * NE + ex] = (uint32_t)std::max<uint64_t>(c[ex] ? 1 : 0,
+                        std::min<uint64_t>(c[ex], (uint64_t)c[ex] * (2048 * TOPK) / sum));
+                    // Start with a calibrated recent-frequency estimate,
+                    // not one heat point per preloaded expert.
+                    slots[i].heat[ex] = (uint16_t)std::min<uint64_t>(65534,
+                        (uint64_t)c[ex] * (256 * TOPK) / sum);
+                }
+            }
             std::vector<int> order(NE);
             std::iota(order.begin(), order.end(), 0);
             const int take = slots[i].capacity();
@@ -3180,6 +3289,7 @@ struct Engine {
         }
         CK(cudaStreamSynchronize(stream));
         pos = 0;
+        held_logits_valid = false;
         live.clear();
     }
 
@@ -3572,7 +3682,7 @@ struct Engine {
         ce.latent = LAT;
         ce.ff = FF;
         ce.topk = n;
-        run_cpu_experts(ce, p_latent, ids, p_parts, T, threads, h_aq.data(), h_fq.data(), h_ff.data());
+        run_cpu_experts(ce, p_latent, ids, p_parts, T, threads, h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
         stat_cpu_ms += ms_since(c0);
     }
 
@@ -3726,7 +3836,7 @@ struct Engine {
                 ce.latent = LAT;
                 ce.ff = FF;
                 run_cpu_experts_list(ce, p_latent, tok_list.data(), ids.data(), p_parts, ncpu_tot, threads,
-                                     h_aq.data(), h_fq.data(), h_ff.data());
+                                     h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
                 prompt_cpu_ms = ms_since(c0);
             };
             if (prefill_cpu_overlap) prompt_worker.submit(std::move(cpu_job));
@@ -3957,6 +4067,7 @@ struct Engine {
     void forward(const int32_t* toks, int T, int pos0, bool want_head) {
         if (T < 1 || T > chunk_capacity) throw std::runtime_error("nemochonk: prompt exceeds allocated capacity");
         ++token_no;
+        route_clock += T;
         profile_chunk = profile_pp && T > 1 && (token_no % 16 == 1);
         if (profile_chunk) profile_tokens += T;
         {
@@ -3978,6 +4089,7 @@ struct Engine {
         p_pos0[0] = pos0;
         CK(cudaMemcpyAsync(d_pos0, p_pos0, 4, cudaMemcpyHostToDevice, stream));
         if (use_graph && T == 1) {
+            timeline_toggle();
             // decode: one graph per MoE layer segment (g_seg[k] = previous tail + the layers between + this MoE
             // layer's pre/route/experts); the route kernel publishes the ids to pinned memory, the host spins for
             // them and runs the CPU misses, whose parts copies are queued before the next segment's graph (which
@@ -3998,6 +4110,7 @@ struct Engine {
                 const auto s0 = Clock::now();
                 route_wait();
                 stat_sync_ms += ms_since(s0);
+                const int64_t tl0 = timeline_enabled ? timeline_us() : 0;
                 int32_t routed[TOPK];
                 for (int j = 0; j < TOPK; ++j) routed[j] = ((volatile int32_t*)p_route_ids)[j];
                 protect_routes(li, routed, TOPK);
@@ -4015,13 +4128,16 @@ struct Engine {
                         ++stat_miss;
                     }
                 }
+                const int64_t tl_plan = timeline_enabled ? timeline_us() : 0;
                 if (ncpu > 0 && !skip_cpu) {
                     experts_cpu(L, 1, h_cpu_ids.data(), ncpu);
                     for (int i = 0; i < ncpu; ++i)
                         CK(cudaMemcpyAsync(d_parts + (size_t)cpu_k[i] * LAT, p_parts + (size_t)i * LAT,
                                            (size_t)LAT * 4, cudaMemcpyHostToDevice, stream));
                 }
+                if (timeline_enabled) timeline_add(li, skip_cpu ? 0 : ncpu, tl0, tl_plan, timeline_us());
             }
+            timeline_flush();
             if (want_head) {
                 k_hc_read<<<1, 256, 0, stream>>>(d_streams, m->hc_head_read, m->out_norm, d_x, H, m->eps_rms);
                 quant(d_x, H, 1, d_q8h);
@@ -4071,6 +4187,7 @@ struct Engine {
             const int T = (int)std::min<int64_t>(chunk_max, n - done);
             const bool head = done + T == n;
             forward(toks + done, T, pos, head);
+            held_logits_valid = head;
             pos += T;
             done += T;
             if (on_chunk && !on_chunk(done)) break;
@@ -4403,11 +4520,13 @@ struct Engine {
         CK(cudaEventDestroy(e1));
     }
 
-    // The held prefix a new prompt can reuse: it must extend what the state holds, and leave at least one token
-    // to process (the logits of the last prompt token come from that token's own step).
+    // An identical warm-read prompt can also reuse its final logits.
+    // A cancelled partial chunk may not have computed the head: only an
+    // extension can reuse that state, never an identical prompt.
     size_t match_prefix(const std::vector<int32_t>& ids) const {
         const size_t held = (size_t)pos;
-        if (held != live.size() || held >= ids.size()) return 0;
+        if (held != live.size() || held > ids.size() ||
+            (held == ids.size() && !held_logits_valid)) return 0;
         return std::equal(live.begin(), live.end(), ids.begin()) ? held : 0;
     }
 
@@ -4613,10 +4732,12 @@ struct Serve {
         if (reuse < (size_t)E.pos) reuse = 0;
         if (reuse == 0) E.reset();
         E.pos = (int)reuse;
+        if (reuse) out("RESUME " + std::to_string(reuse));
         const int64_t fresh = (int64_t)ids.size() - (int64_t)reuse;
         E.live.resize(reuse);
         E.live.insert(E.live.end(), ids.begin() + (long)reuse, ids.end());
         bool cancelled = false;
+        if (!fresh) out("PP " + std::to_string(reuse) + " " + std::to_string(ids.size()) + " 0 0");
         const double pp_cpu0 = E.stat_cpu_ms, pp_wait0 = E.stat_sync_ms;
         const uint64_t pp_hits0 = E.stat_hit, pp_misses0 = E.stat_miss;
         const int64_t processed = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
@@ -4625,7 +4746,7 @@ struct Serve {
             if (done == fresh) CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
             char buf[160];
-            std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)done, (long long)fresh, ms,
+            std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)(reuse + done), (long long)ids.size(), ms,
                           (double)done / std::max(1e-9, ms / 1000.0));
             out(buf);
             E.write_residency();
@@ -4672,6 +4793,11 @@ struct Serve {
             E.process(&tok, 1, nullptr);
             E.live.push_back(tok);   // the state now holds it: the next prompt can extend this prefix
             E.write_residency();
+            if (!profile_save.empty() && profile_save_every > 0 && generated % 256 == 0 &&
+                ms_since(last_profile_save) >= profile_save_every * 60000.0) {
+                if (E.save_profile(profile_save)) profile_saved = true;
+                last_profile_save = Clock::now();
+            }
         }
         const double decode_ms = ms_since(d0);
         char buf[256];
@@ -4680,13 +4806,14 @@ struct Serve {
                      "tg=%d %.1f tok/s cpu=%.2fms/tok route_wait=%.2fms/tok sample+gpu_tail=%.2fms/tok hit=%.1f%%\n",
                      (long long)processed, reuse, processed * 1000. / std::max(1., prompt_ms),
                      pp_cpu, pp_wait, pp_hits + pp_misses ? 100. * pp_hits / (pp_hits + pp_misses) : 0.,
-                     generated, generated * 1000. / std::max(1., decode_ms),
+                     generated, generated > 1 ? generated * 1000. / std::max(1., decode_ms) : 0.,
                      (E.stat_cpu_ms - tg_cpu0) / std::max(1, generated),
                      (E.stat_sync_ms - tg_wait0) / std::max(1, generated),
                      sample_wait_ms / std::max(1, generated), hits + misses ? 100. * hits / (hits + misses) : 0.);
         std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu %llu %llu", generated, ids.size(), prompt_ms, decode_ms,
                       finish.c_str(), reuse, (unsigned long long)hits, (unsigned long long)(hits + misses));
         E.write_residency(true);
+        E.timeline_flush(true);
         out(buf);
     }
 
@@ -4767,6 +4894,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         bool test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
         GdpPrefill gdp_prefill = GdpPrefill::Register;
         bool prefill_cpu_overlap = true, test_q8 = false, fast_exact = true, test_decode_exact = false;
+        bool use_hotrod_pool = true;
+        KC::PoolAffinity pool_affinity = KC::PoolAffinity::Auto;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
@@ -4804,6 +4933,18 @@ int strata::nemochonk::run(int argc, char** argv) {
             } else if (a == "--pool-workers" || a == "-t" || a == "--threads") {
                 const std::string v = val();
                 if (v != "auto") threads = std::stoi(v);
+            }
+            else if (a == "--nemo-cpu-pool") {
+                const auto v = val();
+                if (v != "hotrod" && v != "omp") throw std::runtime_error("--nemo-cpu-pool must be hotrod or omp");
+                use_hotrod_pool = v == "hotrod";
+            }
+            else if (a == "--pool-affinity") {
+                const auto v = val();
+                if (v == "auto") pool_affinity = KC::PoolAffinity::Auto;
+                else if (v == "p-cores") pool_affinity = KC::PoolAffinity::PCores;
+                else if (v == "all") pool_affinity = KC::PoolAffinity::All;
+                else throw std::runtime_error("--pool-affinity must be auto, p-cores or all");
             }
             else if (a == "--tokens") ids = parse_ids(val().c_str());
             else if (a == "--predict") predict = std::stoi(val());
@@ -4928,6 +5069,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.prompt_fused_q8 = chunk_rows > TDEFAULT;
         E.prefill_cpu_overlap = prefill_cpu_overlap;
         E.fast_exact = fast_exact;
+        E.use_hotrod_pool = use_hotrod_pool;
+        E.pool_affinity = pool_affinity;
         E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -4993,12 +5136,14 @@ int strata::nemochonk::run(int argc, char** argv) {
                 std::vector<std::vector<float>> ref;
                 for (bool fast : {false, true}) {
                     E.fast_exact = false;
+                    E.use_hotrod_pool = false;
                     E.clear_decode_graphs();
                     E.reset();
                     E.process(input.data(), len, nullptr);
                     // A non-multiple prefix may have captured a one-token graph.
                     E.clear_decode_graphs();
                     E.fast_exact = fast;
+                    E.use_hotrod_pool = use_hotrod_pool && fast;
                     for (int i = 0; i < steps; ++i) {
                         E.process(input.data() + len + i, 1, nullptr);
                         E.copy_logits_host();
@@ -5037,6 +5182,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
             auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused, bool overlap, bool fast = false) {
                 E.fast_exact = fast;
+                E.use_hotrod_pool = use_hotrod_pool && fast;
                 E.prefill_cpu_overlap = overlap;
                 E.prefill_kernel = kernel;
                 E.gdp_prefill = gdp;

@@ -707,6 +707,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int e = (int) i / parts_b_, part = (int) i % parts_b_;
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
+        } else if (mode_ == 8) {
+            (*indexed_task_)((int)i);
         } else if (mode_ == 7) {
             dep_task((int) i);   // STRATA_POOL_DEP: the one-batch layer call
         } else if (mode_ >= 5) {
@@ -815,6 +817,15 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     wait_parked("after a phase");
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+}
+
+void ExpertPool::run_indexed(int n, const std::function<void(int)>& task) {
+    if (n <= 0) return;
+    if (n > kMaxTasks) throw std::invalid_argument("indexed expert pool batch exceeds task limit");
+    indexed_task_ = &task;
+    run_phase(8, n);
+    indexed_task_ = nullptr;
+    mode_ = 0;
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {

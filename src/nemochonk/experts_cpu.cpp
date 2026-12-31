@@ -2,6 +2,7 @@
 #include "strata/nemochonk/experts_cpu.hpp"
 
 #include "strata/kernels/cpu/iq_avx2.hpp"
+#include "strata/kernels/cpu/pool.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,11 +12,32 @@
 #include <omp.h>
 
 namespace strata::nemochonk {
+using strata::kernels::cpu::ExpertPool;
+
+// The existing HotRod pool pins workers, lets the host participate and
+// shares the same epoch/park protocol as Qwen. Partition row work into
+// bounded jobs, so even a large prompt does not publish tens of thousands
+// of tiny atomics. The optional OpenMP arm remains for comparison.
+template<class F> static void dispatch(ExpertPool* pool, int threads, int n, const F& fn) {
+    if (n <= 0) return;
+    if (pool) {
+        const int jobs = std::min(n, std::max(1, threads * 4));
+        pool->run_indexed(jobs, [&](int job) {
+            const int begin = (int)((int64_t)n * job / jobs);
+            const int end = (int)((int64_t)n * (job + 1) / jobs);
+            for (int i = begin; i < end; ++i) fn(i);
+        });
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
+        for (int i = 0; i < n; ++i) fn(i);
+    }
+}
+
 
 // Reuse decoded IQ weights across prompt rows routed to the same expert. Keep the original
 // singleton path for decode; all intermediate/output arrays retain their original task order.
 static void run_grouped(const CpuExperts& e, const float* latent, const int32_t* tok, const int32_t* ids,
-                        float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+                        float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff, ExpertPool* pool) {
     namespace KC = strata::kernels::cpu;
     const int lat = e.latent, nff = e.ff;
     const size_t aq_stride = (size_t)(lat / 256) * 73, fq_stride = (size_t)(nff / 256) * 73;
@@ -40,14 +62,11 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
     for (int i = 0; i < tasks; ++i)
         qrow[i] = i > 0 && tok[i] == tok[i - 1] ? qrow[i - 1] : i;
     if (threads < 1) threads = 1;
-#pragma omp parallel num_threads(threads)
-    {
-#pragma omp for schedule(static)
-        for (int i = 0; i < tasks; ++i)
-            if (qrow[i] == i)
-                KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
-#pragma omp for schedule(dynamic, 1)
-        for (int p = 0; p < ng * up_pieces; ++p) {
+    dispatch(pool, threads, tasks, [&](int i) {
+        if (qrow[i] == i)
+            KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
+    });
+    dispatch(pool, threads, ng * up_pieces, [&](int p) {
             const Group g = groups[p / up_pieces];
             const int r0 = (p % up_pieces) * up_chunk, r1 = std::min(r0 + up_chunk, nff);
             const int ex = ids[order[g.start]];
@@ -65,12 +84,11 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                     const float c = 16.f * std::tanh(v * 0.0625f);
                     outs[j][r] = c * c;
                 }
-        }
-#pragma omp for schedule(static)
-        for (int i = 0; i < tasks; ++i)
-            KC::q8k_quant_avx2(ff + (size_t)i * nff, fq + (size_t)i * fq_stride, nff);
-#pragma omp for schedule(dynamic, 1)
-        for (int p = 0; p < ng * dn_pieces; ++p) {
+        });
+    dispatch(pool, threads, tasks, [&](int i) {
+        KC::q8k_quant_avx2(ff + (size_t)i * nff, fq + (size_t)i * fq_stride, nff);
+    });
+    dispatch(pool, threads, ng * dn_pieces, [&](int p) {
             const Group g = groups[p / dn_pieces];
             const int r0 = (p % dn_pieces) * dn_chunk, r1 = std::min(r0 + dn_chunk, lat);
             const int ex = ids[order[g.start]];
@@ -82,20 +100,19 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                 outs[j] = parts + (size_t)i * lat;
             }
             KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, acts, g.n, outs, r0, r1);
-        }
-    }
+        });
 }
 
 // Each task k: expert ids[k] applied to latent row tok[k] (an index into latent's rows of `latent` floats); the
 // result goes to parts + k * latent (unweighted).  One OpenMP region for all tasks, so a prompt chunk's per-token
 // misses of a layer share one fork/join instead of one per token.
 void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_t* tok, const int32_t* ids,
-                          float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+                          float* parts, int tasks, int threads, uint32_t* aq, uint32_t* fq, float* ff, ExpertPool* pool) {
     namespace KC = strata::kernels::cpu;
     if (tasks <= 0) return;
     // The tasks from native prefill are ordered by token; decode never enters this path.
     if (tok[0] != tok[tasks - 1]) {
-        run_grouped(e, latent, tok, ids, parts, tasks, threads, aq, fq, ff);
+        run_grouped(e, latent, tok, ids, parts, tasks, threads, aq, fq, ff, pool);
         return;
     }
     const int lat = e.latent, nff = e.ff;
@@ -108,11 +125,8 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
     // Singleton token: one shared quantized row, no redundant quantization
     // or OpenMP barrier before the row-split up projection.
     KC::q8k_quant_avx2(latent + (size_t)tok[0] * lat, aq, lat);
-#pragma omp parallel num_threads(threads)
-    {
         // 2. up projection + relu2, pieces of rows so the experts spread over the pool
-#pragma omp for schedule(dynamic, 1)
-        for (int p = 0; p < tasks * up_pieces; ++p) {
+    dispatch(pool, threads, tasks * up_pieces, [&](int p) {
             const int i = p / up_pieces;
             const int r0 = (p % up_pieces) * up_chunk;
             const int r1 = r0 + up_chunk < nff ? r0 + up_chunk : nff;
@@ -125,15 +139,13 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
                 const float c = 16.f * std::tanh(v * 0.0625f);
                 out[r] = c * c;
             }
-        }
+        });
         // 3. Q8_K activations of the expert hidden rows
-#pragma omp for schedule(static)
-        for (int i = 0; i < tasks; ++i) {
+    dispatch(pool, threads, tasks, [&](int i) {
             KC::q8k_quant_avx2(ff + (size_t)i * nff, fq + (size_t)i * fq_stride, nff);
-        }
+        });
         // 4. down projection straight into parts
-#pragma omp for schedule(dynamic, 1)
-        for (int p = 0; p < tasks * dn_pieces; ++p) {
+    dispatch(pool, threads, tasks * dn_pieces, [&](int p) {
             const int i = p / dn_pieces;
             const int r0 = (p % dn_pieces) * dn_chunk;
             const int r1 = r0 + dn_chunk < lat ? r0 + dn_chunk : lat;
@@ -142,23 +154,22 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
             float* dst = parts + (size_t)i * lat;
             float* outp = dst;
             KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, &act, 1, &outp, r0, r1);
-        }
-    }
+        });
 }
 
 void run_cpu_experts(const CpuExperts& e, const float* latent, const int32_t* ids, float* parts,
-                     int T, int threads, uint32_t* aq, uint32_t* fq, float* ff) {
+                     int T, int threads, uint32_t* aq, uint32_t* fq, float* ff, ExpertPool* pool) {
     const int tasks = T * e.topk;
     if (tasks <= 0) return;
     int32_t stack_tok[256];
     if (tasks <= 256) {
         for (int i = 0; i < tasks; ++i) stack_tok[i] = i / e.topk;
-        run_cpu_experts_list(e, latent, stack_tok, ids, parts, tasks, threads, aq, fq, ff);
+        run_cpu_experts_list(e, latent, stack_tok, ids, parts, tasks, threads, aq, fq, ff, pool);
         return;
     }
     std::vector<int32_t> tok((size_t)tasks);
     for (int i = 0; i < tasks; ++i) tok[(size_t)i] = i / e.topk;
-    run_cpu_experts_list(e, latent, tok.data(), ids, parts, tasks, threads, aq, fq, ff);
+    run_cpu_experts_list(e, latent, tok.data(), ids, parts, tasks, threads, aq, fq, ff, pool);
 }
 
 }  // namespace strata::nemochonk

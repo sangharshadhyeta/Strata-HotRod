@@ -5393,6 +5393,20 @@ class Service:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
                                             break
+                                        if self.model_arch == "nemochonk":
+                                            # Mistral-style template: the Qwen-specific system
+                                            # message splice cannot work. Reuse the current state
+                                            # and use the template's own end-of-thinking marker.
+                                            recovery_count += 1
+                                            wrap = True
+                                            with self.status_lock:
+                                                st["reasoning_recoveries"] = recovery_count
+                                            if trace is not None:
+                                                trace["reasoning_recoveries"] = recovery_count
+                                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                                            print(f"[strata] NemoChonk repeated reasoning at {n} tokens; closing thinking",
+                                                  flush=True)
+                                            break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
@@ -8331,7 +8345,7 @@ def main() -> int:
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
     svc.answer_room = cfg.get("answer_room") is not False
-    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.reasoning_close_retry = cfg.get("reasoning_close_retry", svc.model_arch == "nemochonk") is True
     svc.prefill_warm = cfg.get("prefill_warm") is not False     # 20 Oct: the web page reads the draft while it is typed (POST /v1/prefill); false turns it off
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -8457,16 +8471,20 @@ def main() -> int:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
-    if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
+    # Nano can keep repeating whole passages for tens of thousands of tokens.
+    # Keep card sampling unchanged; default to a bounded thinking phase. The
+    # config or request can explicitly set zero to opt out.
+    configured_budget = cfg.get("reasoning_budget_tokens", 4096 if svc.model_arch == "nemochonk" else None)
+    if configured_budget is not None:
         try:
-            svc.reasoning_budget_tokens = cfg["reasoning_budget_tokens"]
+            svc.reasoning_budget_tokens = configured_budget
             budget = svc.reasoning_budget({})
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", "recover" if svc.model_arch == "nemochonk" else False)
     if recovery is True:
         recovery = "recover"
     if recovery is not False and recovery not in ("stop", "recover"):

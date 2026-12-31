@@ -448,18 +448,42 @@ function renderConvCache(c) {
 // The layers and experts counts come from the data (DeepSeek: 40 x 384, Qwen: 48 x 512), so nothing here is a constant.
 function renderResidency(r) {
   const card = $("res-card");
-  card.hidden = !r || !r.rows.length;
+  card.hidden = !r || !Array.isArray(r.rows) || !r.rows.length;
   if (card.hidden) return;                         // an older engine, no swap round yet, or a stale file
-  const canvas = $("res-canvas"), n = r.experts, rows = r.rows, L = rows.length;
+  const routed = Array.isArray(r.routed_layers) ? r.routed_layers.filter(l => Number.isInteger(l) && l >= 0 && l < r.rows.length) : null;
+  const layerIds = routed && routed.length ? routed : r.rows.map((_, i) => i);
+  const canvas = $("res-canvas"), n = r.experts, rows = layerIds.map(l => r.rows[l]), L = rows.length;
   // one layer = a block of bw x bh cells (512 experts: 32 x 16), the blocks tiled bcols across with a 1-cell gap: every expert is a square
   const bw = n % 32 === 0 ? 32 : Math.ceil(Math.sqrt(n)), bh = Math.ceil(n / bw);
   const bcols = Math.min(L, 8), brows = Math.ceil(L / bcols);
   const cw = bcols * bw + (bcols - 1), ch = brows * bh + (brows - 1);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-  const total = r.layers * r.experts;
-  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}`;
+  const total = routed ? L * n : r.layers * r.experts;
+  const capacity = Array.isArray(r.slots) ? layerIds.reduce((sum, l) => sum + (+r.slots[l] || 0), 0) : 0;
+  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}` +
+    (routed ? ` · ${L} MoE layers${capacity ? ` · ${fmt(r.resident)}/${fmt(capacity)} slots filled` : ""}` : "");
+  const note = $("res-card").querySelector(".res-note");
+  if (note) {
+    if (routed) {
+      if (!note._standardText) note._standardText = note.textContent;
+      note.textContent = `Only routed MoE layers are shown (${r.rows.length - L} non-MoE layers omitted). Hover for the real layer and expert IDs.`;
+    } else if (note._standardText) {
+      note.textContent = note._standardText;
+      delete note._standardText;
+    }
+  }
+  if (!routed) canvas.title = "";
+  canvas.onmousemove = routed ? (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor((ev.clientX - rect.left) * cw / rect.width), y = Math.floor((ev.clientY - rect.top) * ch / rect.height);
+    const l = Math.floor(y / (bh + 1)) * bcols + Math.floor(x / (bw + 1));
+    const ex = (y % (bh + 1)) * bw + x % (bw + 1);
+    if (l >= L || x % (bw + 1) >= bw || y % (bh + 1) >= bh || ex >= n) { canvas.title = ""; return; }
+    const code = rows[l][ex], state = code === "8" ? "RAM" : code === "0" ? "not in VRAM" : "VRAM";
+    canvas.title = `Layer ${layerIds[l]} · expert ${ex} · ${state}`;
+  } : null;
   const root = document.documentElement;
-  const signature = [root.dataset.theme, root.dataset.palette, n, ...rows].join("|");
+  const signature = [root.dataset.theme, root.dataset.palette, n, ...layerIds, ...rows].join("|");
   if (canvas._signature === signature) return;
   canvas._signature = signature;
   const css = getComputedStyle(root);
@@ -1151,7 +1175,7 @@ $("browser-mcp-card").addEventListener("close", () => {
 $("browser-mcp-enabled").onchange = () => {
   if (busy) { renderBrowserMcp(); return; }
   settings.mcp = $("browser-mcp-enabled").checked;
-  store.set(samplingKey, settings);
+  persistSettings();
   $("s-mcp").setAttribute("aria-checked", String(settings.mcp));
   cancelWarm();
   loadMcp();
@@ -1805,6 +1829,7 @@ const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, ma
                   chatList: false, chatEdit: false, chatAutoName: false, whileBusy: "wait"};
 const NEMO_DEFAULTS = {...DEFAULTS, temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.005};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
+const UI_PREF_KEYS = ["show", "esp", "mcp", "math", "chatList", "chatEdit", "chatAutoName", "whileBusy"];
 let samplingKey = "sampling";
 let activeSamplingDefaults = DEFAULTS;
 function samplingUntouched(s) {
@@ -1817,12 +1842,12 @@ if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 function applySamplingFamily(arch) {
   const nemo = arch === "nemochonk";
   const key = nemo ? "sampling:nemochonk" : "sampling";
-  if (key === samplingKey && !nemo) return;
-  if (key !== samplingKey) {
-    samplingKey = key;
-    activeSamplingDefaults = nemo ? NEMO_DEFAULTS : DEFAULTS;
-    settings = {...activeSamplingDefaults, ...store.get(samplingKey, {})};
-  }
+  if (key === samplingKey) return;
+  // Sampling is model-specific; the presentation and chat controls are not.
+  const common = Object.fromEntries(UI_PREF_KEYS.map(k => [k, settings[k]]));
+  samplingKey = key;
+  activeSamplingDefaults = nemo ? NEMO_DEFAULTS : DEFAULTS;
+  settings = {...activeSamplingDefaults, ...store.get(samplingKey, {}), ...common};
   const k = $("s-topk");
   k.type = nemo ? "number" : "range";
   k.min = nemo ? "0" : "1"; k.max = nemo ? "262144" : "64"; k.required = nemo;
@@ -1830,6 +1855,13 @@ function applySamplingFamily(arch) {
   $("s-temp").max = nemo ? "2" : "1.5";
   $("s-minp-row").hidden = !nemo;
   loadDrawer();
+}
+function persistSettings() {
+  store.set(samplingKey, settings);
+  if (samplingKey !== "sampling") {
+    const common = Object.fromEntries(UI_PREF_KEYS.map(k => [k, settings[k]]));
+    store.set("sampling", {...store.get("sampling", {}), ...common});
+  }
 }
 function samplingFields(s) {
   return {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k,
@@ -2788,7 +2820,7 @@ function wireThinking() {
     for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
     if (settings.thinking !== b.dataset.v) {
       settings.thinking = b.dataset.v;
-      store.set(samplingKey, settings);
+      persistSettings();
       cancelWarm();
       warmKey = null;
       if ($("input").value.trim()) scheduleWarm(300);
@@ -2813,7 +2845,7 @@ function applyThinkingLevels(levels) {
   }));
   if (!levels.includes(settings.thinking)) {
     settings.thinking = levels.includes("high") ? "high" : levels[levels.length - 1];
-    store.set(samplingKey, settings);
+    persistSettings();
   }
   wireThinking();
   for (const b of box.children) b.setAttribute("aria-checked", String(b.dataset.v === settings.thinking));
@@ -2843,7 +2875,7 @@ $("s-apply").onclick = async () => {
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               chatAutoName: checked("s-autoname"),
               whileBusy: segValue("s-busy") || "wait"};
-  store.set(samplingKey, settings);
+  persistSettings();
   renderBrowserMcp();
   StrataMath.reset();                                  // math on or off: every answer is drawn again
   if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);
