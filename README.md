@@ -1,4 +1,11 @@
-<p align="center">Smaller Qwen4 MTP draft vocabulary, measured by lombalo on an 8 GB card, Persian generation: 96.7 tok/s with 32K tokens vs 89.1 with the full vocabulary, draft head VRAM 52.5 vs 245.5 MiB. Files: <a href="https://huggingface.co/lombalo/Qwen4-35B-A3B-HotRod-Draft-Vocab">Qwen4-35B-A3B-HotRod-Draft-Vocab</a> (you may test them)</p>
+<table align="center">
+<tr>
+<td width="110" align="center"><a href="https://github.com/lombalo"><img src="https://github.com/lombalo.png?size=200" width="90" alt="lombalo"></a><br><sub><b>lombalo</b></sub></td>
+<td><b>Smaller Qwen4 MTP draft vocabulary</b><br>
+Measured by lombalo on an 8 GB card, Persian generation: 96.7 tok/s with 32K tokens vs 89.1 with the full vocabulary, draft head VRAM 52.5 vs 245.5 MiB.<br>
+Files: <a href="https://huggingface.co/lombalo/Qwen4-35B-A3B-HotRod-Draft-Vocab">Qwen4-35B-A3B-HotRod-Draft-Vocab</a> (you may test them)</td>
+</tr>
+</table>
 
 <p align="center"><i> Next: QDH - Qwen4-35B at full speed, with a stronger model's experts brought in only where they add quality, when Qwen4 Air comes (work so far: living-model branch).</i></p>
 
