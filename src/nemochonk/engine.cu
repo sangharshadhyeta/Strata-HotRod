@@ -30,6 +30,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <exception>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -78,7 +80,8 @@ constexpr int IDX_D = 128;
 constexpr int IDX_TOPK = 2048;
 constexpr int DSA_TILE = 256;
 constexpr int DSA_TILES = IDX_TOPK / DSA_TILE;
-constexpr int TDEFAULT = 32;   // existing automatic prompt microbatch
+constexpr int TDEFAULT = 32;   // legacy MMQ microbatch and diagnostic size
+constexpr int TAUTO = 64;      // exact register GDP + fused Q8 prompt path
 constexpr int TMAX = 128;      // explicit larger MMVQ batches; projection launches still take <=8 rows
 constexpr int TLEGACY = 8;
 enum class GdpPrefill { Legacy, Tiled, Register };
@@ -93,7 +96,7 @@ const char* gdp_name(GdpPrefill mode) {
 // One prompt policy for native Nemo; MMVQ and MMQ are the shared HotRod kernels.
 // Keep the verified exact microbatch path by default. The selective tensor-core
 // policies are diagnostic/opt-in until end-to-end quality has been established.
-enum class PrefillKernel { MMVQ, MMQ, Dense, Expert, IQDense, FFN };
+enum class PrefillKernel { MMVQ, MMQ, Dense, Expert, IQDense, FFN, SameQ8 };
 const char* prefill_name(PrefillKernel k) {
     switch (k) {
         case PrefillKernel::MMVQ: return "mmvq";
@@ -102,16 +105,17 @@ const char* prefill_name(PrefillKernel k) {
         case PrefillKernel::Expert: return "mmq-expert";
         case PrefillKernel::IQDense: return "mmq-iq";
         case PrefillKernel::FFN: return "mmq-ffn";
+        case PrefillKernel::SameQ8: return "mmq-q8";
     }
     return "mmvq";
 }
 PrefillKernel parse_prefill_kernel(const std::string& name) {
     for (auto k : {PrefillKernel::MMVQ, PrefillKernel::MMQ, PrefillKernel::Dense,
-                   PrefillKernel::Expert, PrefillKernel::IQDense, PrefillKernel::FFN})
+                   PrefillKernel::Expert, PrefillKernel::IQDense, PrefillKernel::FFN, PrefillKernel::SameQ8})
         if (name == prefill_name(k)) return k;
-    throw std::runtime_error("--prefill-kernel must be mmvq, mmq, mmq-dense, mmq-expert, mmq-iq or mmq-ffn");
+    throw std::runtime_error("--prefill-kernel must be mmvq, mmq, mmq-dense, mmq-expert, mmq-iq, mmq-ffn or mmq-q8");
 }
-bool expert_mmq(PrefillKernel k) { return k == PrefillKernel::MMQ || k == PrefillKernel::Expert; }
+bool expert_mmq(PrefillKernel k) { return k == PrefillKernel::MMQ || k == PrefillKernel::Expert || k == PrefillKernel::SameQ8; }
 bool iq_mmq_type(int type) {
     // GGML Q8_0 and tested IQ formats; K-quants have a different activation
     // layout and showed ~40x larger isolated-product error on IQ3_S Nano.
@@ -122,7 +126,7 @@ bool iq_mmq_type(int type) {
 }
 bool dense_mmq(PrefillKernel k, int type, bool ffn) {
     return k == PrefillKernel::MMQ || k == PrefillKernel::Dense ||
-           (k == PrefillKernel::IQDense && iq_mmq_type(type)) ||
+           ((k == PrefillKernel::IQDense || k == PrefillKernel::SameQ8) && iq_mmq_type(type)) ||
            (k == PrefillKernel::FFN && ffn && iq_mmq_type(type));
 }
 constexpr int EOS = 2;         // </s>
@@ -1963,13 +1967,91 @@ int test_nemo_sampling() {
     return ok ? 0 : 2;
 }
 
+// Persistent host worker: overlap the CPU's cold experts with GPU resident work
+// without spawning a new OpenMP team for each layer.
+struct PromptCpuWorker {
+    std::thread thread;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopping = false, busy = false;
+    std::function<void()> job;
+    std::exception_ptr error;
+
+    void submit(std::function<void()> f) {
+        if (!thread.joinable()) thread = std::thread([this] {
+            for (;;) {
+                std::function<void()> task;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return busy || stopping; });
+                    if (!busy && stopping) break;
+                    task = std::move(job);
+                }
+                std::exception_ptr failure;
+                try { task(); } catch (...) { failure = std::current_exception(); }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    error = failure;
+                    busy = false;
+                }
+                cv.notify_all();
+            }
+        });
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (busy) throw std::runtime_error("nemochonk: overlapping CPU expert jobs");
+            error = nullptr;
+            job = std::move(f);
+            busy = true;
+        }
+        cv.notify_one();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return !busy; });
+        if (error) std::rethrow_exception(error);
+    }
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stopping = true;
+        }
+        cv.notify_all();
+        if (thread.joinable()) thread.join();
+    }
+    ~PromptCpuWorker() { shutdown(); }
+};
+
+// D4 MMQ (IQ and Q8_0) uses transposed groups of four Q8_1 blocks.
+// Preserve the exact MMVQ int8 operands and fp16-rounded scales, including
+// padding. Tensor-core accumulation can still differ; this is opt-in.
+struct NemoMmqQ8Block { float d[4]; int8_t qs[128]; };
+static_assert(sizeof(NemoMmqQ8Block) == 144);
+__global__ void k_mmq_pack_same_q8(const K::Q8_1Block* in, const int32_t* src,
+                                   NemoMmqQ8Block* out, int cols, int rows) {
+    const int row = blockIdx.x, k = blockIdx.y, j = threadIdx.x;
+    const int qb = 4*k + j/32;
+    NemoMmqQ8Block& b = out[(size_t)k * rows + row];
+    if (qb < cols/32) {
+        const K::Q8_1Block& a = in[(size_t)(src ? src[row] : row) * (cols/32) + qb];
+        b.qs[j] = a.qs[j%32];
+        if (j%32 == 0) b.d[j/32] = __half2float(__low2half(a.ds));
+    } else {
+        b.qs[j] = 0;
+        if (j%32 == 0) b.d[j/32] = 0.f;
+    }
+}
+
 struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
     int threads = 8;
-    int chunk_max = TDEFAULT;   // prompt chunk rows (--chunk N, 1..TMAX)
+    int chunk_max = TAUTO;   // prompt chunk rows (--chunk N, 1..TMAX)
     int chunk_capacity = TDEFAULT;   // allocated rows, independent of diagnostic chunk changes
     bool prompt_fused_q8 = false;    // reuse fused HC input blocks for large prompt batches
+    bool prefill_cpu_overlap = true;
+    PromptCpuWorker prompt_worker;
+    double prompt_cpu_ms = 0;
     int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
     bool kv_rot_k() const { return kv_mode == 3; }                  // q4_0: K rotated (and the query with it)
     bool kv_rot_q() const { return kv_mode == 3; }
@@ -2023,11 +2105,11 @@ struct Engine {
     float* d_scores = nullptr;
     float *d_dsa_partial = nullptr, *d_dsa_stats = nullptr;
     bool split_dsa = true;
-    GdpPrefill gdp_prefill = GdpPrefill::Legacy; // decode stays on the legacy recurrence
+    GdpPrefill gdp_prefill = GdpPrefill::Register; // decode stays on the legacy recurrence
     PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
     bool mmq_diagnostic = false; // allocate both scratch paths for parity and matrix tests
     std::unique_ptr<MMQ::Context> mmq_ctx;
-    uint8_t *d_mmq_q = nullptr, *d_mmq_w = nullptr;
+    uint8_t *d_mmq_q = nullptr, *d_mmq_w = nullptr, *d_mmq_input = nullptr;
     int32_t *d_mmq_bounds = nullptr, *d_mmq_ident = nullptr, *d_mmq_src = nullptr, *d_mmq_dst = nullptr;
     int32_t *p_mmq_bounds = nullptr, *p_mmq_src = nullptr, *p_mmq_dst = nullptr;
     float* d_mmq_parts = nullptr;
@@ -2075,6 +2157,47 @@ struct Engine {
         size_t bytes = 0;
         for (const auto& sl : slots) bytes += (size_t)sl.capacity() * sl.stride;
         return bytes;
+    }
+    int expert_slot_count() const {
+        int n = 0;
+        for (const auto& sl : slots) n += sl.capacity();
+        return n;
+    }
+    Clock::time_point residency_last{};
+    uint64_t residency_swaps = 0;
+    void write_residency(bool force = false) {
+        const char* path = std::getenv("STRATA_RESIDENCY_FILE");
+        if (!path || !*path) return;
+        const auto now = Clock::now();
+        if (!force && now - residency_last < std::chrono::seconds(2)) return;
+        residency_last = now;
+        std::string js = "{\"v\":1,\"time\":" + std::to_string((long long)std::time(nullptr)) +
+            ",\"layers\":" + std::to_string(NL) + ",\"experts\":" + std::to_string(NE) +
+            ",\"round\":" + std::to_string(token_no) + ",\"swaps\":" +
+            std::to_string(residency_swaps) + ",\"quality_swaps\":0,\"rows\":[";
+        int resident = 0;
+        for (int li = 0; li < NL; ++li) {
+            js += li ? ",\"" : "\"";
+            const auto& sl = slots[li];
+            for (int e = 0; e < NE; ++e) {
+                const int slot = sl.slot_of.empty() ? -1 : sl.slot_of[e];
+                const bool ready = slot >= 0 && slot < sl.capacity() && sl.ready[slot];
+                resident += ready;
+                const int heat = sl.heat.empty() ? 0 : sl.heat[e];
+                js += !ready ? '0' : heat < 2 ? '1' : heat < 8 ? '2' : '3';
+            }
+            js += '"';
+        }
+        js += "],\"resident\":" + std::to_string(resident) + "}";
+        const std::string tmp = std::string(path) + ".nemo.tmp";
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            f << js;
+            if (!f) return;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
     }
     bool adaptive_cache = true;
     bool freeze_slots = false;  // diagnostic: preserve the identical resident set across parity passes
@@ -2230,6 +2353,8 @@ struct Engine {
                 d_mmq_parts = dalloc_t<float>((size_t)capacity * TOPK * LAT);
             }
             d_mmq_q = dalloc_t<uint8_t>(qbytes);
+            if (mmq_diagnostic || prefill_kernel == PrefillKernel::SameQ8)
+                d_mmq_input = dalloc_t<uint8_t>((size_t)capacity * (FFD/32) * sizeof(K::Q8_1Block));
             d_mmq_bounds = dalloc_t<int32_t>(expert_scratch ? 2 * capacity * TOPK + 2 : 2);
             const int ident_rows = expert_scratch ? capacity * TOPK : capacity;
             d_mmq_ident = dalloc_t<int32_t>(ident_rows);
@@ -2613,6 +2738,7 @@ struct Engine {
     }
 
     void enqueue_slot(int li, int e, int ns, bool evict) {
+        residency_swaps += evict;
         SlotLayer& sl = slots[li];
         sl.slot_of[(size_t)e] = (int16_t)ns;
         sl.slot_expert[(size_t)ns] = e;
@@ -2807,6 +2933,7 @@ struct Engine {
     }
 
     ~Engine() {
+        prompt_worker.shutdown();
         if (admit_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(admit_mu);
@@ -2911,9 +3038,21 @@ struct Engine {
         return it->second;
     }
 
-    bool mm_prompt(const Mat& w, const float* x, int ncols, float* y, bool ffn) {
+    void pack_mmq_q8(const void* in, const int32_t* src, int cols, int rows) {
+        if (rows <= 0) return;
+        k_mmq_pack_same_q8<<<dim3(rows, ((cols+511)/512)*4), 128, 0, stream>>>(
+            (const K::Q8_1Block*)in, src, (NemoMmqQ8Block*)d_mmq_q, cols, rows);
+    }
+
+    bool mm_prompt(const Mat& w, const float* x, int ncols, float* y, bool ffn, const void* input_q8 = nullptr) {
         if (!dense_mmq(prefill_kernel, w.type, ffn) || ncols < 16 || w.n_in > FFD || !can_mmq(w.type, w.n_out, w.n_in)) return false;
-        MMQ::quantize(x, nullptr, d_mmq_q, w.type, w.n_in, w.n_in, ncols, stream);
+        if (prefill_kernel == PrefillKernel::SameQ8) {
+            if (!input_q8) {
+                K::quantize_q8_1_rows(x, ncols, w.n_in, d_mmq_input, stream);
+                input_q8 = d_mmq_input;
+            }
+            pack_mmq_q8(input_q8, nullptr, w.n_in, ncols);
+        } else MMQ::quantize(x, nullptr, d_mmq_q, w.type, w.n_in, w.n_in, ncols, stream);
         k_mmq_dense_bounds<<<1, 1, 0, stream>>>(d_mmq_bounds, ncols);
         MMQ::Product p;
         p.w = w.d;
@@ -2952,7 +3091,7 @@ struct Engine {
             mm(w, x, ncols, y, ffn);
             return;
         }
-        if (mm_prompt(w, x, ncols, y, ffn)) return;
+        if (mm_prompt(w, x, ncols, y, ffn, xq8)) return;
         for (int c = 0; c < ncols; c += TLEGACY) {
             const int n = std::min(TLEGACY, ncols - c);
             const uint8_t* q = (const uint8_t*)xq8 + (size_t)c * (w.n_in / 32) * 36;
@@ -3303,7 +3442,7 @@ struct Engine {
         CK(cudaMemcpyAsync(d_mmq_bounds, p_mmq_bounds, (size_t)nb * 4, cudaMemcpyHostToDevice, stream));
         for (const Group& g : groups) {
             auto product = [&](const ExpMat& mat, int nr, int nc, size_t off, const float* input,
-                               const int32_t* src, float* output) {
+                               const void* input_q8, const int32_t* src, float* output) {
                 MMQ::WeightTab tab;
                 const bool direct = MMQ::tab_fits(mat.type, nr) && MMQ::overread_bytes(mat.type, nc) == 0;
                 for (int i = 0; i < g.n; ++i) {
@@ -3312,7 +3451,8 @@ struct Engine {
                     else CK(cudaMemcpyAsync(d_mmq_w + i * mat.stride, w, mat.stride, cudaMemcpyDeviceToDevice, stream));
                 }
                 if (!direct) CK(cudaMemsetAsync(d_mmq_w + g.n * mat.stride, 0, MMQ::kSlotGuard, stream));
-                MMQ::quantize(input, src, d_mmq_q, mat.type, nc, nc, g.rows, stream);
+                if (prefill_kernel == PrefillKernel::SameQ8) pack_mmq_q8(input_q8, src, nc, g.rows);
+                else MMQ::quantize(input, src, d_mmq_q, mat.type, nc, nc, g.rows, stream);
                 MMQ::Product p;
                 p.w = d_mmq_w; p.type = mat.type; p.w_rows = nr; p.w_cols = nc;
                 p.expert_bytes = mat.stride; p.n = g.n; p.xq = d_mmq_q;
@@ -3322,9 +3462,9 @@ struct Engine {
                 mmq_ctx->run(p, stream);
                 ++stat_mmq_expert;
             };
-            product(L.up_exps, FF, LAT, slots[li].up_off, d_latent, d_mmq_src + g.start, d_ff);
+            product(L.up_exps, FF, LAT, slots[li].up_off, d_latent, d_q8lat, d_mmq_src + g.start, d_ff);
             K::relu2_q8_1_rows(d_ff, g.rows, FF, d_q8ff, stream);
-            product(L.down_exps, LAT, FF, slots[li].dn_off, d_ff, nullptr, d_mmq_parts);
+            product(L.down_exps, LAT, FF, slots[li].dn_off, d_ff, d_q8ff, nullptr, d_mmq_parts);
             k_scatter_parts<<<dim3((LAT + 255) / 256, g.rows), 256, 0, stream>>>(
                 d_mmq_parts, d_mmq_dst + g.start, d_parts, g.rows);
         }
@@ -3336,8 +3476,9 @@ struct Engine {
         protect_routes(li, h_route_ids.data(), T * TOPK);
         prime_prompt_slots(li, h_route_ids.data(), T * TOPK);
         const bool use_mmq = expert_mmq(prefill_kernel) && T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
-                                         can_mmq(L.down_exps.type, LAT, FF, true);
-        const int group_cap = use_mmq ? TDEFAULT : TLEGACY;
+                                         can_mmq(L.down_exps.type, LAT, FF, true) &&
+            (prefill_kernel != PrefillKernel::SameQ8 || (iq_mmq_type(L.up_exps.type) && iq_mmq_type(L.down_exps.type)));
+        const int group_cap = use_mmq ? (prefill_kernel == PrefillKernel::SameQ8 ? TMAX : TDEFAULT) : TLEGACY;
         int exp_idx[NE], gpu_group[TOPK * TMAX];
         for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
         std::fill(gpu_group, gpu_group + TMAX * TOPK, -1);
@@ -3370,6 +3511,32 @@ struct Engine {
                 }
             }
             cpu_n[t] = nt;
+        }
+        std::function<void()> cpu_job;
+        if (ncpu_tot > 0) {
+            std::vector<int32_t> tok_list;
+            tok_list.reserve(ncpu_tot);
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < cpu_n[t]; ++j) tok_list.push_back(t);
+            std::vector<int32_t> ids(cpu_ids, cpu_ids + ncpu_tot);
+            cpu_job = [this, &L, tok_list = std::move(tok_list), ids = std::move(ids), ncpu_tot] {
+                const auto c0 = Clock::now();
+                CpuExperts ce;
+                ce.up = L.up_exps.h;
+                ce.up_type = L.up_exps.type;
+                ce.up_row = L.up_exps.row_bytes;
+                ce.up_stride = L.up_exps.stride;
+                ce.down = L.down_exps.h;
+                ce.down_type = L.down_exps.type;
+                ce.down_row = L.down_exps.row_bytes;
+                ce.down_stride = L.down_exps.stride;
+                ce.latent = LAT;
+                ce.ff = FF;
+                run_cpu_experts_list(ce, p_latent, tok_list.data(), ids.data(), p_parts, ncpu_tot, threads,
+                                     h_aq.data(), h_fq.data(), h_ff.data());
+                prompt_cpu_ms = ms_since(c0);
+            };
+            if (prefill_cpu_overlap) prompt_worker.submit(std::move(cpu_job));
         }
         if (ng_exp > 0 && use_mmq) {
             moe_mmq_groups(L, li, T, ng_exp, exp_ncols, exp_slot, gpu_group);
@@ -3437,24 +3604,9 @@ struct Engine {
         pp_end(exp_span, "resident experts");
         const auto merge_span = pp_begin();
         if (ncpu_tot > 0) {
-            const auto c0 = Clock::now();
-            CpuExperts ce;
-            ce.up = L.up_exps.h;
-            ce.up_type = L.up_exps.type;
-            ce.up_row = L.up_exps.row_bytes;
-            ce.up_stride = L.up_exps.stride;
-            ce.down = L.down_exps.h;
-            ce.down_type = L.down_exps.type;
-            ce.down_row = L.down_exps.row_bytes;
-            ce.down_stride = L.down_exps.stride;
-            ce.latent = LAT;
-            ce.ff = FF;
-            // one OpenMP region for every token's misses of this layer (the per-token lists differ in length)
-            int32_t tok_list[TOPK * TMAX];
-            for (int t = 0, k = 0; t < T; ++t)
-                for (int j = 0; j < cpu_n[t]; ++j) tok_list[k++] = t;
-            run_cpu_experts_list(ce, p_latent, tok_list, cpu_ids, p_parts, ncpu_tot, threads, h_aq.data(),
-                                 h_fq.data(), h_ff.data());
+            if (prefill_cpu_overlap) prompt_worker.wait();
+            else cpu_job();
+            stat_cpu_ms += prompt_cpu_ms;
             // Batch larger miss lists into one parts upload and one index upload.
             // The GPU up/down products are already queued on this stream, so d_ff
             // and d_gm_dst can be reused after them without interfering with hits.
@@ -3471,7 +3623,6 @@ struct Engine {
                     CK(cudaMemcpyAsync(d_parts + (size_t)cpu_dst[i] * LAT, p_parts + (size_t)i * LAT, (size_t)LAT * 4,
                                        cudaMemcpyHostToDevice, stream));
             }
-            stat_cpu_ms += ms_since(c0);
         }
         k_moe_combine_t<<<dim3((unsigned)((LAT + 255) / 256), (unsigned)T), 256, 0, stream>>>(d_parts, d_wts,
                                                                                              d_combine, TOPK, LAT);
@@ -4097,6 +4248,7 @@ int test_mmq_products(Engine& E, const Model& model) {
     auto compare = [&](const char* label, int type, int rows, int cols, const uint8_t* weights,
                        size_t stride, int groups, bool guarded) {
         if (rows > FFD || cols > FFD || !E.can_mmq(type, rows, cols, guarded)) return;
+        if (E.prefill_kernel == PrefillKernel::SameQ8 && !iq_mmq_type(type)) return;
         if (!seen.emplace(type, rows, cols, groups).second) return;
         const int per = T / groups;
         // Same deterministic 32 activation rows, partitioned between either one or two matrices.
@@ -4110,7 +4262,10 @@ int test_mmq_products(Engine& E, const Model& model) {
         }
         int32_t bounds[3] = {0, per, T};
         CK(cudaMemcpyAsync(E.d_mmq_bounds, bounds, (groups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, E.stream));
-        MMQ::quantize(x, nullptr, E.d_mmq_q, type, cols, cols, T, E.stream);
+        if (E.prefill_kernel == PrefillKernel::SameQ8) {
+            K::quantize_q8_1_rows(x, T, cols, E.d_mmq_input, E.stream);
+            E.pack_mmq_q8(E.d_mmq_input, nullptr, cols, T);
+        } else MMQ::quantize(x, nullptr, E.d_mmq_q, type, cols, cols, T, E.stream);
         MMQ::Product p;
         p.w = weights; p.type = type; p.w_rows = rows; p.w_cols = cols;
         p.expert_bytes = stride; p.n = groups; p.xq = E.d_mmq_q;
@@ -4269,6 +4424,7 @@ struct Serve {
             std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)done, (long long)fresh, ms,
                           (double)done / std::max(1e-9, ms / 1000.0));
             out(buf);
+            E.write_residency();
             if (stop.load() && done < fresh) {
                 cancelled = true;
                 return false;
@@ -4282,6 +4438,7 @@ struct Serve {
         std::vector<int32_t> reply{ids.back()}; // same penalty window as the other HotRod engines
         const bool penalty_prompt = K::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
         const auto d0 = Clock::now();
+        const uint64_t hits0 = E.stat_hit, misses0 = E.stat_miss;
         while (!cancelled) {
             if (stop.load()) {
                 finish = "cancel";
@@ -4304,19 +4461,24 @@ struct Serve {
             }
             E.process(&tok, 1, nullptr);
             E.live.push_back(tok);   // the state now holds it: the next prompt can extend this prefix
+            E.write_residency();
         }
         const double decode_ms = ms_since(d0);
         char buf[256];
-        std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu", generated, ids.size(), prompt_ms, decode_ms,
-                      finish.c_str(), reuse);
+        const uint64_t hits = E.stat_hit - hits0, misses = E.stat_miss - misses0;
+        std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu %llu %llu", generated, ids.size(), prompt_ms, decode_ms,
+                      finish.c_str(), reuse, (unsigned long long)hits, (unsigned long long)(hits + misses));
+        E.write_residency(true);
         out(buf);
     }
 
     void run() {
-        char buf[128];
+        char buf[512];
         const size_t cache_bytes = E.expert_cache_bytes();
-        std::snprintf(buf, sizeof buf, "INFO arch=nemochonk context=%d expert_slots=%d expert_cache_mib=%zu",
-                      E.ctx, E.n_slots, cache_bytes >> 20);
+        const char* kv_names[] = {"f32", "fp16", "int8", "q4_0", "k8v4"};
+        std::snprintf(buf, sizeof buf, "INFO arch=nemochonk context=%d expert_slots=%d expert_cache_mib=%zu kv=%s pool_workers=%d prefill_cap=%d",
+                      E.ctx, E.expert_slot_count(), cache_bytes >> 20, kv_names[E.kv_mode], E.threads, E.chunk_max);
+        E.write_residency(true);
         out(buf);
         std::snprintf(buf, sizeof buf, "READY %d stop", E.ctx);
         out(buf);
@@ -4344,7 +4506,13 @@ struct Serve {
             std::string line;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return !lines.empty() || eof; });
+                while (lines.empty() && !eof) {
+                    if (!cv.wait_for(lk, std::chrono::seconds(2), [&] { return !lines.empty() || eof; })) {
+                        lk.unlock();
+                        E.write_residency();
+                        lk.lock();
+                    }
+                }
                 if (lines.empty()) break;
                 line = std::move(lines.front());
                 lines.pop_front();
@@ -4369,7 +4537,7 @@ struct Serve {
 int strata::nemochonk::run(int argc, char** argv) {
     try {
         std::string model_path, profile, profile_save, cache_layout = "auto";
-        int ctx = 8192, chunk = TDEFAULT, threads = std::min(8, (int)std::thread::hardware_concurrency());
+        int ctx = 8192, chunk = TAUTO, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         int reserve_mib = 512;
         double expert_vram_gib = -1.0, profile_save_every = 10.0;
@@ -4377,7 +4545,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
         bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
-        GdpPrefill gdp_prefill = GdpPrefill::Legacy;
+        GdpPrefill gdp_prefill = GdpPrefill::Register;
+        bool prefill_cpu_overlap = true, test_q8 = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
@@ -4393,9 +4562,13 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--max-context") ctx = std::stoi(val());
             else if (a == "--prefill") {
                 const std::string v = val();
-                chunk = v == "auto" ? TDEFAULT : v.rfind("auto:", 0) == 0 ? std::min(TDEFAULT, std::stoi(v.substr(5))) : std::stoi(v);
+                chunk = v == "auto" ? TAUTO : v.rfind("auto:", 0) == 0 ? std::min(TAUTO, std::stoi(v.substr(5))) : std::stoi(v);
             } else if (a == "--prefill-kernel") {
                 prefill_kernel = parse_prefill_kernel(val());
+            } else if (a == "--prefill-cpu-overlap") {
+                const auto v = val();
+                if (v != "on" && v != "off") throw std::runtime_error("--prefill-cpu-overlap must be on or off");
+                prefill_cpu_overlap = v == "on";
             } else if (a == "--gdp-prefill") {
                 const auto v = val();
                 if (v == "register") gdp_prefill = GdpPrefill::Register;
@@ -4412,6 +4585,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--predict") predict = std::stoi(val());
             else if (a == "--check") check = true;
             else if (a == "--test-prefill-parity") test_prefill = true;
+            else if (a == "--test-mmq-q8-prefill") { test_prefill = true; test_q8 = true; }
             else if (a == "--test-exact-prefill") { test_prefill = true; test_exact = true; }
             else if (a == "--test-mmq-products") test_products = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
@@ -4502,7 +4676,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (no_cpu && !bench_gpu && !bench_tg && !bench_pp)
             throw std::runtime_error("--bench-no-cpu is diagnostic only");
         // Preserve the 32-row ceiling for experimental approximate MMQ policies.
-        const int limit = prefill_kernel == PrefillKernel::MMVQ ? TMAX : TDEFAULT;
+        const int limit = (prefill_kernel == PrefillKernel::MMVQ || prefill_kernel == PrefillKernel::SameQ8) ? TMAX : TDEFAULT;
         const int chunk_rows = std::max(1, std::min(chunk, std::min(limit, ctx)));
         const int chunk_capacity = std::max(TDEFAULT, test_prefill ? std::min(TMAX, ctx) : chunk_rows);
 
@@ -4527,6 +4701,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.mmq_diagnostic = (test_prefill && !test_exact) || test_products;
         E.gdp_prefill = gdp_prefill;
         E.prompt_fused_q8 = chunk_rows > TDEFAULT;
+        E.prefill_cpu_overlap = prefill_cpu_overlap;
         E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -4559,6 +4734,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      prefill_name(prefill_kernel), chunk_rows);
         std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched, prompt capacity %d, fused Q8 %s\n",
                      gdp_name(gdp_prefill), E.chunk_capacity, E.prompt_fused_q8 ? "on" : "off");
+        std::fprintf(stderr, "nemochonk: prompt CPU/GPU overlap %s\n", E.prefill_cpu_overlap ? "on" : "off");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -4581,7 +4757,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.finish_admissions();
             E.freeze_slots = true;
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
-            auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused) {
+            auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused, bool overlap) {
+                E.prefill_cpu_overlap = overlap;
                 E.prefill_kernel = kernel;
                 E.gdp_prefill = gdp;
                 E.prompt_fused_q8 = fused;
@@ -4593,7 +4770,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                 E.copy_logits_host();
                 return E.h_logits;
             };
-            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, GdpPrefill::Legacy, false);
+            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, GdpPrefill::Legacy, false, false);
             struct Variant { const char* name; int chunk; PrefillKernel kernel; GdpPrefill gdp; bool fused = false; };
             const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,GdpPrefill::Legacy},
                 {"mmvq-legacy",32,PrefillKernel::MMVQ,GdpPrefill::Legacy},
@@ -4604,12 +4781,16 @@ int strata::nemochonk::run(int argc, char** argv) {
                 {"mmvq-tiled",8,PrefillKernel::MMVQ,GdpPrefill::Tiled}, {"mmvq-tiled",32,PrefillKernel::MMVQ,GdpPrefill::Tiled},
                 {"mmq-iq",32,PrefillKernel::IQDense,GdpPrefill::Tiled}, {"mmq-ffn",32,PrefillKernel::FFN,GdpPrefill::Tiled},
                 {"mmq-dense",32,PrefillKernel::Dense,GdpPrefill::Tiled}, {"mmq-expert",32,PrefillKernel::Expert,GdpPrefill::Tiled},
-                {"mmq",32,PrefillKernel::MMQ,GdpPrefill::Tiled}};
+                {"mmq",32,PrefillKernel::MMQ,GdpPrefill::Tiled},
+                {"mmq-q8",32,PrefillKernel::SameQ8,GdpPrefill::Register,true},
+                {"mmq-q8",64,PrefillKernel::SameQ8,GdpPrefill::Register,true},
+                {"mmq-q8",128,PrefillKernel::SameQ8,GdpPrefill::Register,true}};
             bool exact_ok = true;
             for (const auto& v : variants) {
                 if (v.chunk > E.chunk_capacity || v.chunk > (int)prompt.size()) continue;
                 if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
-                const auto got = compare_run(v.chunk, v.kernel, v.gdp, v.fused);
+                if (test_q8 && v.kernel != PrefillKernel::SameQ8) continue;
+                const auto got = compare_run(v.chunk, v.kernel, v.gdp, v.fused, true);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {
@@ -4632,7 +4813,8 @@ int strata::nemochonk::run(int argc, char** argv) {
                              (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
                              (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
-            std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
+            if (test_q8) std::fprintf(stderr, "mmq-q8 parity: diagnostic only (not a quality pass)\n");
+            else std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
             return exact_ok ? 0 : 2;
         }
         if (serve_mode) {

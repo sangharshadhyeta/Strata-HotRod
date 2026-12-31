@@ -381,4 +381,18 @@ The random draw may differ from the other models' sampler for the same seed.
 build/strata --native "$MODEL" --test-nemo-sampling
 build/strata --families
 ```
-GDP legacy stays the default because tiled was bitwise correct but slightly slower on RTX 4060 Ti.
+GDP Register is now the prompt default: it passed the fixed-residency exact MMVQ test and reduced measured GDP recurrence time on RTX 4060 Ti. Decode keeps the original recurrence.
+
+### Exact prompt overlap and monitor telemetry
+
+Automatic Nemo prefill now uses 64-token microbatches (explicit `--chunk` still overrides it), the register GDP recurrence, and fused Q8.1. Cold CPU expert jobs start on a persistent worker before resident GPU products are submitted, and join before the existing ordered merge; `--prefill-cpu-overlap off` restores the serial host submission schedule for comparison. The exact prefill test uses the non-overlapped legacy reference and checks the overlapped variants. CPU and stream times may overlap and are not additive. The other model families are unchanged.
+
+The serve protocol reports total allocated expert slots and actual cache MiB, decode hit/lookups, and a live ready-slot residency map (including during idle). The map shows completed slots, not pending transfers. Profile weighting remains supported with `--expert-profile`.
+
+Experimental `--prefill-kernel mmq-q8` feeds the shared MMQ kernels the same int8 operands and half-rounded Q8.1 scales as MMVQ, using the D4 activation layout for supported IQ/Q8_0 types; unsupported weights fall back to MMVQ. Unlike conventional MMQ, it does not requantize the activation with a different scale. Both dense and grouped resident expert projections are supported up to 128 prompt rows. This does **not** guarantee identical floating-point accumulation, logits, or model accuracy. It stays opt-in pending validation.
+
+```bash
+build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-exact-prefill
+build/strata --native "$MODEL" --max-context 4096 --prefill-kernel mmq-q8 --test-mmq-products
+build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-mmq-q8-prefill
+```
