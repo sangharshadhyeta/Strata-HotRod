@@ -401,12 +401,7 @@ $("unload-btn").onclick = async () => {
 };
 
 function render(m) {
-  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, all = m.engine || {};
-  // a donor model that is not running (its experts riding in the host, or waiting for a hand-off) has no speed, context or
-  // map of its own to show; About still gets its settings
-  const dv = all.donor, idleDonor = !!dv && dv.up === false && !dv.active;
-  const eng = idleDonor ? {...all, donor: null} : all;
-  const h = idleDonor ? {...(m.history || {}), donor_tok_s: undefined, donor_read_tok_s: undefined} : m.history || {};
+  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const last = (m.requests || [])[0];
   // the header pill. modelOp and a local load win over "N queued": with parallel requests, queued stays up through
   // ensure_loaded(), and metrics stay "unloaded" until the engine is READY. An image POST in that window is still a load.
@@ -423,9 +418,7 @@ function render(m) {
     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
     setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
   } else if (live.state === "generating") {
-    const ds = eng && eng.donor_share;   // donor experts inside the host's layers: shown only while they take part
-    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}) +
-            (ds ? " · " + tr("pill.donorShare", "DeepSeek {experts} experts/token · {weight}% weight", {experts: fmt(ds.experts, 1), weight: fmt(ds.weight, 0)}) : ""));
+    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
   } else if (live.state === "unloaded") {
     setPill("idle", tr("pill.unloaded", "Unloaded"));
   } else {
@@ -442,7 +435,7 @@ function render(m) {
   if (tab === "monitor") renderResidency(m.residency);
   if (tab === "monitor") renderDonorResidency(eng.donor);
   if (tab === "monitor") renderTimeline(m.timeline);
-  if (tab === "about") renderAbout(all, hw, st);
+  if (tab === "about") renderAbout(eng, hw, st);
   // the Monitor's recorder (recorder.js) draws from the same poll: the raw histories, the live state, the numbers the cards just got
   document.dispatchEvent(new CustomEvent("strata:metrics", {detail: {m, live, hw, st, eng, h, last}}));
 }
@@ -942,9 +935,6 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     detail = "";
   }
   $("state-label").textContent = label;
-  const ds = eng.donor_share;   // donor experts inside the host's layers, shown beside the headline while the host writes
-  $("state-donor").hidden = !(ds && live.state === "generating");
-  if (ds) $("state-donor").textContent = `DeepSeek ${fmt(ds.experts, 1)} experts/token · ${fmt(ds.weight, 0)}% weight`;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
 

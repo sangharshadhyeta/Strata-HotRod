@@ -108,8 +108,8 @@
     // does not jump with each second's window; otherwise the speed card's number
     $("rec-decode").textContent = live && live.state === "generating" && live.tok_s_mean != null ? fmt1(live.tok_s_mean) : lead("mv-speed");
     $("rec-prefill").textContent = lead("mv-prefill");
-    $("rec-decode-cap").textContent = "";                                    // no caption under the counters: only a rewind says something
-    $("rec-prefill-cap").textContent = "";
+    $("rec-decode-cap").textContent = cap("ms-speed");
+    $("rec-prefill-cap").textContent = cap("ms-prefill");
     const anyRb = S.rb.some((v) => v > 0);                                    // the legend entry shows only once rollback has acted in this window
     for (const el of root.querySelectorAll(".rec__sw--redo, .rec__redo")) el.hidden = !anyRb;
     for (const el of root.querySelectorAll(".rec__sw--donor, .rec__sw--donor-read, .rec__donor")) el.hidden = !S.donor;
