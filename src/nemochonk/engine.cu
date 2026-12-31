@@ -2272,8 +2272,8 @@ struct Engine {
         std::vector<int32_t> last_use;      // token counter of the last use (LRU victim choice)
         std::vector<uint8_t> misses;        // legacy admission policy
         std::vector<uint16_t> heat;         // decaying route frequency (hits and misses)
+        std::vector<uint32_t> recent_hits;  // actual GPU selections since the monitor snapshot
         int64_t last_decay = 0;
-        int eviction_epoch = -1, evictions = 0;
         int next = 0;
         int capacity() const { return (int)ready.size(); }
     };
@@ -2370,14 +2370,29 @@ struct Engine {
         int resident = 0;
         for (int li = 0; li < NL; ++li) {
             js += li ? ",\"" : "\"";
-            const auto& sl = slots[li];
+            auto& sl = slots[li];
+            std::vector<uint32_t> active;
+            for (int e = 0; e < NE && !sl.recent_hits.empty(); ++e) {
+                const int s = sl.slot_of[e];
+                if (s >= 0 && s < sl.capacity() && sl.ready[s] && sl.recent_hits[e])
+                    active.push_back(sl.recent_hits[e]);
+            }
+            // Hot is the upper quartile of actual recent GPU selections,
+            // not a lifetime admission score. Unused resident slots are idle.
+            uint32_t hot = 2;
+            if (!active.empty()) {
+                auto q = active.begin() + (active.size() - 1) * 3 / 4;
+                std::nth_element(active.begin(), q, active.end());
+                hot = std::max<uint32_t>(2, *q);
+            }
             for (int e = 0; e < NE; ++e) {
                 const int slot = sl.slot_of.empty() ? -1 : sl.slot_of[e];
                 const bool ready = slot >= 0 && slot < sl.capacity() && sl.ready[slot];
                 resident += ready;
-                const int heat = sl.heat.empty() ? 0 : sl.heat[e];
+                const uint32_t hits = sl.recent_hits.empty() ? 0 : sl.recent_hits[e];
                 js += !ready ? (m->layers[li].ffn == 2 && !m->host_experts.empty() ? '8' : '0')
-                             : heat < 2 ? '1' : heat < 8 ? '2' : '3';
+                             : !hits ? '1' : hits < hot ? '2' : '3';
+                if (!sl.recent_hits.empty()) sl.recent_hits[e] = 0;
             }
             js += '"';
         }
@@ -2408,6 +2423,7 @@ struct Engine {
     bool freeze_slots = false;  // diagnostic: preserve the identical resident set across parity passes
     int token_no = 0;                 // incremented per forward(); slots used this token are never evicted
     int64_t route_clock = 0;          // real token count, independent of prefill chunk size
+    int previous_route_width = 0;
     void* p_null = nullptr;           // pinned nullptr for clearing a residency-table entry on eviction
     cudaEvent_t ev_slot_free = nullptr;   // recorded at the top of forward: prior tokens' graphs are done
     // Slot admissions: the main thread only queues (li, e, s); a worker thread stages the expert's bytes in
@@ -2505,6 +2521,10 @@ struct Engine {
     std::vector<int32_t> live;  // the tokens whose state the engine holds
     int pos = 0;
     bool held_logits_valid = false;
+    // One host checkpoint of the most recent completed prompt. DSA KV rows
+    // are append-only until reset; only GDP recurrent state and logits need copying.
+    std::vector<int32_t> prompt_checkpoint_ids;
+    std::vector<float> prompt_checkpoint_data;
 
     void init(const Model& model, int ctx_, int threads_, int capacity) {
         if (capacity < 1 || capacity > TMAX) throw std::runtime_error("nemochonk: invalid prompt capacity");
@@ -2881,6 +2901,7 @@ struct Engine {
             sl.last_use.assign((size_t)cap, -1);
             sl.misses.assign(NE, 0);
             sl.heat.assign(NE, 0);
+            sl.recent_hits.assign(NE, 0);
             uint8_t* p = nullptr;
             CK(cudaMalloc(&p, (size_t)cap * sl.stride));
             sl.base = p;
@@ -2907,16 +2928,12 @@ struct Engine {
         if (!sl.base) return -1;
         if (e < 0 || e >= NE) throw std::runtime_error("nemochonk: router expert id out of range");
         if (adaptive_cache) {
-            constexpr int decay_tokens = 256;
+            constexpr int decay_tokens = 128;
             const int64_t epochs = (route_clock - sl.last_decay) / decay_tokens;
             if (epochs) {
                 const int shift = (int)std::min<int64_t>(epochs, 16);
                 for (auto& h : sl.heat) h = (uint16_t)(h >> shift);
                 sl.last_decay += epochs * decay_tokens;
-            }
-            if (sl.eviction_epoch != token_no) {
-                sl.eviction_epoch = token_no;
-                sl.evictions = 0;
             }
             auto& h = sl.heat[(size_t)e];
             if (h < 65535) ++h;
@@ -2927,6 +2944,8 @@ struct Engine {
                 throw std::runtime_error("nemochonk: inconsistent expert residency mapping");
             if (sl.ready[(size_t)s]) {
                 sl.last_use[(size_t)s] = token_no;
+                auto& recent = sl.recent_hits[(size_t)e];
+                if (recent != UINT32_MAX) ++recent;
                 return s;
             }
             return -1;   // in flight: the token runs it on the CPU
@@ -2938,22 +2957,20 @@ struct Engine {
         bool evict = false;
         if (sl.next < sl.capacity()) {
             ns = sl.next++;
-        } else if (adaptive_cache ? (sl.heat[(size_t)e] >= 2 && sl.evictions < 2) : mc >= 2) {
+        } else if (!adaptive_cache && mc >= 2) {
             // Prefer colder residents; hysteresis and a per-pass DMA cap avoid lifetime-miss LRU churn.
             // All current routes and in-flight copies remain protected by the existing eviction rules.
             int best = -1, best_use = token_no;
             int best_heat = 65536;
             for (int k = 0; k < sl.capacity(); ++k) {
                 if (!sl.ready[(size_t)k] || sl.last_use[(size_t)k] >= token_no) continue;
-                const int old = sl.slot_expert[(size_t)k];
-                const int heat = adaptive_cache && old >= 0 ? sl.heat[(size_t)old] : 0;
+                const int heat = 0;
                 if (heat > best_heat || (heat == best_heat && sl.last_use[(size_t)k] >= best_use)) continue;
                 best_use = sl.last_use[(size_t)k];
                 best_heat = heat;
                 best = k;
             }
-            if (best >= 0 && (!adaptive_cache || (int)sl.heat[(size_t)e] >= best_heat + 2)) {
-                if (adaptive_cache) ++sl.evictions;
+            if (best >= 0) {
                 ns = best;
                 evict = true;
                 const int old = sl.slot_expert[(size_t)best];
@@ -2976,12 +2993,64 @@ struct Engine {
         sl.slot_of[(size_t)e] = (int16_t)ns;
         sl.slot_expert[(size_t)ns] = e;
         sl.ready[(size_t)ns] = 0;
+        sl.recent_hits[(size_t)e] = 0;
         sl.last_use[(size_t)ns] = token_no;
         {
             std::lock_guard<std::mutex> lk(admit_mu);
             admit_q.push_back(AdmitReq{li, e, ns, evict});
         }
         admit_cv.notify_one();
+    }
+
+    // Rebalance between forwards, when the previous layer's complete route
+    // histogram is known and no current route holds a pointer. Unlike online
+    // first-miss admission, hot candidates compete against *all* residents,
+    // including those used in the preceding prompt chunk. DMA is still
+    // asynchronous and pending routes run on CPU. Preserve a bounded copy budget.
+    void rebalance_adaptive() {
+        if (!adaptive_cache || freeze_slots || previous_route_width <= 0) return;
+        const int max_swaps = previous_route_width == 1 ? 1 : std::min(8, 1 + previous_route_width / 16);
+        int budget = previous_route_width == 1 ? 8 : 64;
+        {
+            std::lock_guard<std::mutex> lock(admit_mu);
+            const int pending = (int)(admit_q.size() + admit_done.size()) + (admit_busy ? 1 : 0);
+            budget = std::min(budget, std::max(0, 96 - pending));
+        }
+        const int layers = (int)moe_layers.size();
+        for (int j = 0; j < layers && budget > 0; ++j) {
+            const int li = moe_layers[(token_no % layers + j) % layers];
+            auto& sl = slots[li];
+            if (!sl.base || sl.next < sl.capacity()) continue;
+            for (int pass = 0; pass < max_swaps && budget > 0; ++pass) {
+                int candidate = -1, victim = -1;
+                for (int e = 0; e < NE; ++e) {
+                    if (sl.slot_of[e] >= 0 || sl.heat[e] < 2) continue;
+                    if (candidate < 0 || sl.heat[e] > sl.heat[candidate] ||
+                        (sl.heat[e] == sl.heat[candidate] && counts[(size_t)li * NE + e] >
+                            counts[(size_t)li * NE + candidate])) candidate = e;
+                }
+                if (candidate < 0) break;
+                for (int s = 0; s < sl.capacity(); ++s) {
+                    if (!sl.ready[s]) continue;
+                    const int old = sl.slot_expert[s];
+                    if (old < 0) continue;
+                    if (victim < 0 || sl.heat[old] < sl.heat[sl.slot_expert[victim]] ||
+                        (sl.heat[old] == sl.heat[sl.slot_expert[victim]] && sl.last_use[s] < sl.last_use[victim]))
+                        victim = s;
+                }
+                if (victim < 0) break;
+                const int old = sl.slot_expert[victim];
+                // Hysteresis limits transfers for nearly equal frequencies.
+                const int cold = sl.heat[old];
+                if ((int)sl.heat[candidate] < cold + std::max(2, cold / 8)) break;
+                sl.slot_of[old] = -1;
+                sl.recent_hits[old] = 0;
+                CK(cudaMemcpyAsync(d_up_tab[li] + old, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(d_dn_tab[li] + old, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+                enqueue_slot(li, candidate, victim, true);
+                --budget;
+            }
+        }
     }
 
     // During cold prompt reading, admit the most requested missing experts
@@ -3216,10 +3285,9 @@ struct Engine {
                 for (int ex = 0; ex < NE; ++ex) {
                     counts[(size_t)i * NE + ex] = (uint32_t)std::max<uint64_t>(c[ex] ? 1 : 0,
                         std::min<uint64_t>(c[ex], (uint64_t)c[ex] * (2048 * TOPK) / sum));
-                    // Start with a calibrated recent-frequency estimate,
-                    // not one heat point per preloaded expert.
+                    // Calibrate the initial estimate to the 128-token decay window.
                     slots[i].heat[ex] = (uint16_t)std::min<uint64_t>(65534,
-                        (uint64_t)c[ex] * (256 * TOPK) / sum);
+                        (uint64_t)c[ex] * (128 * TOPK) / sum);
                 }
             }
             std::vector<int> order(NE);
@@ -3229,7 +3297,7 @@ struct Engine {
                               [&](int a, int b) { return c[a] != c[b] ? c[a] > c[b] : a < b; });
             for (int k = 0; k < take; ++k) {
                 if (c[order[k]] == 0) break;
-                slot_for(i, order[k]);
+                enqueue_slot(i, order[k], slots[i].next++, false);
             }
         }
     }
@@ -3290,6 +3358,7 @@ struct Engine {
         CK(cudaStreamSynchronize(stream));
         pos = 0;
         held_logits_valid = false;
+        prompt_checkpoint_ids.clear();
         live.clear();
     }
 
@@ -4073,6 +4142,8 @@ struct Engine {
         {
             const auto d0 = Clock::now();
             drain_admissions();
+            rebalance_adaptive();
+            previous_route_width = T;
             stat_drain_ms += ms_since(d0);
         }
         for (int t = 0; t < T; ++t) {
@@ -4530,6 +4601,48 @@ struct Engine {
         return std::equal(live.begin(), live.end(), ids.begin()) ? held : 0;
     }
 
+    void save_prompt_checkpoint(const std::vector<int32_t>& ids) {
+        if (ids.empty() || ids.size() != (size_t)pos || !held_logits_valid ||
+            ids == prompt_checkpoint_ids) return;
+        constexpr size_t conv_n = (size_t)GDP_CH * 3;
+        constexpr size_t state_n = (size_t)GDP_G * 64 * GDP_D;
+        size_t n = VOCAB;
+        for (const auto& s : gdp) if (s.conv) n += conv_n + state_n;
+        prompt_checkpoint_ids.clear();
+        prompt_checkpoint_data.resize(n);
+        float* dst = prompt_checkpoint_data.data();
+        for (const auto& s : gdp) if (s.conv) {
+            CK(cudaMemcpyAsync(dst, s.conv, conv_n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            dst += conv_n;
+            CK(cudaMemcpyAsync(dst, s.state, state_n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            dst += state_n;
+        }
+        CK(cudaMemcpyAsync(dst, d_logits, (size_t)VOCAB * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        prompt_checkpoint_ids = ids;
+    }
+
+    size_t restore_prompt_checkpoint(const std::vector<int32_t>& ids) {
+        const size_t n = prompt_checkpoint_ids.size();
+        if (!n || n > ids.size() || n > (size_t)pos ||
+            !std::equal(prompt_checkpoint_ids.begin(), prompt_checkpoint_ids.end(), ids.begin())) return 0;
+        constexpr size_t conv_n = (size_t)GDP_CH * 3;
+        constexpr size_t state_n = (size_t)GDP_G * 64 * GDP_D;
+        const float* src = prompt_checkpoint_data.data();
+        for (const auto& s : gdp) if (s.conv) {
+            CK(cudaMemcpyAsync(s.conv, src, conv_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+            src += conv_n;
+            CK(cudaMemcpyAsync(s.state, src, state_n * sizeof(float), cudaMemcpyHostToDevice, stream));
+            src += state_n;
+        }
+        CK(cudaMemcpyAsync(d_logits, src, (size_t)VOCAB * sizeof(float), cudaMemcpyHostToDevice, stream));
+        CK(cudaStreamSynchronize(stream));
+        pos = (int)n;
+        held_logits_valid = true;
+        live = prompt_checkpoint_ids;
+        return n;
+    }
+
     void copy_logits_host() {
         CK(cudaMemcpyAsync(h_logits.data(), d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
@@ -4730,7 +4843,8 @@ struct Serve {
         // cannot do, so it is a fresh start (position 0).
         size_t reuse = E.match_prefix(ids);
         if (reuse < (size_t)E.pos) reuse = 0;
-        if (reuse == 0) E.reset();
+        if (!reuse) reuse = E.restore_prompt_checkpoint(ids);
+        if (!reuse) E.reset();
         E.pos = (int)reuse;
         if (reuse) out("RESUME " + std::to_string(reuse));
         const int64_t fresh = (int64_t)ids.size() - (int64_t)reuse;
@@ -4757,6 +4871,7 @@ struct Serve {
             return true;
         });
         E.live.resize(reuse + (size_t)processed);
+        if (!cancelled && E.live.size() == ids.size()) E.save_prompt_checkpoint(ids);
         const double prompt_ms = ms_since(t0);
         const uint64_t pp_hits = E.stat_hit - pp_hits0, pp_misses = E.stat_miss - pp_misses0;
         const double pp_cpu = E.stat_cpu_ms - pp_cpu0, pp_wait = E.stat_sync_ms - pp_wait0;
@@ -5162,7 +5277,22 @@ int strata::nemochonk::run(int argc, char** argv) {
                 }
                 if (len == prefix_len) break;
             }
-            std::fprintf(stderr, "decode-parity exact %s\n", ok ? "PASS" : "FAIL");
+            E.reset();
+            E.process(input.data(), prefix_len, nullptr);
+            std::vector<int32_t> saved(input.begin(), input.begin() + prefix_len);
+            E.save_prompt_checkpoint(saved);
+            E.copy_logits_host();
+            const auto saved_logits = E.h_logits;
+            E.process(input.data() + prefix_len, 1, nullptr);
+            E.copy_logits_host();
+            const auto next_logits = E.h_logits;
+            if (E.restore_prompt_checkpoint(saved) != saved.size()) ok = false;
+            E.copy_logits_host();
+            if (E.h_logits != saved_logits) ok = false;
+            E.process(input.data() + prefix_len, 1, nullptr);
+            E.copy_logits_host();
+            if (E.h_logits != next_logits) ok = false;
+            std::fprintf(stderr, "decode-parity exact (including prompt checkpoint) %s\n", ok ? "PASS" : "FAIL");
             return ok ? 0 : 2;
         }
         if (test_prefill) {

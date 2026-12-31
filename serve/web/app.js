@@ -455,7 +455,7 @@ function renderResidency(r) {
   const canvas = $("res-canvas"), n = r.experts, rows = layerIds.map(l => r.rows[l]), L = rows.length;
   // one layer = a block of bw x bh cells (512 experts: 32 x 16), the blocks tiled bcols across with a 1-cell gap: every expert is a square
   const bw = n % 32 === 0 ? 32 : Math.ceil(Math.sqrt(n)), bh = Math.ceil(n / bw);
-  const bcols = Math.min(L, 8), brows = Math.ceil(L / bcols);
+  const bcols = routed && L === 28 ? 7 : Math.min(L, 8), brows = Math.ceil(L / bcols);
   const cw = bcols * bw + (bcols - 1), ch = brows * bh + (brows - 1);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
   const total = routed ? L * n : r.layers * r.experts;
@@ -466,7 +466,7 @@ function renderResidency(r) {
   if (note) {
     if (routed) {
       if (!note._standardText) note._standardText = note.textContent;
-      note.textContent = `Only routed MoE layers are shown (${r.rows.length - L} non-MoE layers omitted). Hover for the real layer and expert IDs.`;
+      note.textContent = `Only routed MoE layers are shown (${r.rows.length - L} non-MoE layers omitted). Colors reflect actual GPU selections since the previous snapshot; hover for layer and expert IDs.`;
     } else if (note._standardText) {
       note.textContent = note._standardText;
       delete note._standardText;
@@ -479,7 +479,7 @@ function renderResidency(r) {
     const l = Math.floor(y / (bh + 1)) * bcols + Math.floor(x / (bw + 1));
     const ex = (y % (bh + 1)) * bw + x % (bw + 1);
     if (l >= L || x % (bw + 1) >= bw || y % (bh + 1) >= bh || ex >= n) { canvas.title = ""; return; }
-    const code = rows[l][ex], state = code === "8" ? "RAM" : code === "0" ? "not in VRAM" : "VRAM";
+    const code = rows[l][ex], state = ({"0":"not in VRAM","1":"resident, idle","2":"resident, used","3":"resident, hot","8":"RAM"})[code] || "VRAM";
     canvas.title = `Layer ${layerIds[l]} · expert ${ex} · ${state}`;
   } : null;
   const root = document.documentElement;
