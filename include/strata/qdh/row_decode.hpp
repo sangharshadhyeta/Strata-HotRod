@@ -100,7 +100,10 @@ public:
 
     /// Pool rows, captured (see the header): the device part before the host compute, for window rows [tb, tb + n).  `x_tb` = mixed_ + tb * H.
     /// `pos0` = the window's first position in the segment (baby step 27: the supported map's donor state is gathered at pos0 + tb + t).
-    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream);
+    void pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w = nullptr, int KH = 0,
+                    const float* ple_tb = nullptr);
+    /// share_conf: the detector's verdict for the next window (queued on `stream` before the window's graph).
+    void set_fired(bool fired, void* stream);
     /// Pool rows, captured: the device part after the host compute (after the combine that forms bo_tb).
     void post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream);
     /// Pool rows, host (not captured): the host compute of the picks of window rows [tb, tb + n), after pre_launch's copies have landed
@@ -144,11 +147,29 @@ private:
     float* dpc_ = nullptr;                 ///< device [max_t][pca_d]
     std::shared_ptr<const strata::kernels::cpu::DonorStateMap> state_map_; ///< the partner layer's donor states, mapped [n_tokens][donor_n_embd] float32; shared across the rows that use the same partner layer
     std::vector<int32_t> donor_idx_;       ///< [n_host] the donor token index of each host position (-1: none)
+    // baby step 37's single pass: the table input to q, the donor's attention over the translated past, the per-position table dump
+    bool sp_ = false;                        ///< a single-pass row (fwd_ple_W / attn_dir given)
+    uint16_t *pleW_ = nullptr;               ///< [2048][Q] fp16: the table input's map
+    float *ple_mean_ = nullptr;              ///< [2048]
+    float *dple_ = nullptr;                  ///< [max_t][2048] device: the window's table values (shared by the rows: one dump, one buffer)
+    float* hple_ = nullptr;                  ///< [max_t][2048] pinned host staging for the table values (shared, allocated in open())
+    const float* ple_map_ = nullptr;         ///< the mapped ple_file, [n_pos][2048] float32 (shared)
+    size_t ple_rows_ = 0;
+    uint16_t *qa_ = nullptr, *qb_ = nullptr, *kvw_ = nullptr, *woa_ = nullptr, *wob_ = nullptr;   ///< the donor's attention (fp16, shared per donor layer)
+    float *anorm_ = nullptr, *qanorm_ = nullptr, *kvnorm_ = nullptr, *sinks_ = nullptr, *freqs_ = nullptr;
+    uint16_t *qring_ = nullptr, *kring_ = nullptr;   ///< [256][Q] the translated states, [256][512] the roped kv rows (per row)
+    float *attn_o_ = nullptr;                ///< [min(max_t,1024)][32768]: the attention output scratch (per row)
     size_t device_bytes_ = 0, host_bytes_ = 0;
     int renorm_ = 0;
     float min_prob_ = 0.0f;
     // device: the maps and the experts (fp16, and fp32 means)
-    kernels::QdhMapDev fwd_dev_, bwd_dev_;
+    kernels::QdhMapDev fwd_dev_, bwd_dev_, fwd_ple_dev_;
+    float* fwd_ple_in_ = nullptr;
+    uint16_t* fwd_ple_W_ = nullptr;
+    kernels::QdhMapDev fwd_eng_dev_;
+    uint16_t* fwd_eng_W_ = nullptr;
+    float* eng_ = nullptr;   ///< [max_t][din] the window's Engram values
+    float map_score_ = 1.0f;
     float *fwd_in_ = nullptr, *fwd_out_ = nullptr, *bwd_in_ = nullptr, *bwd_out_ = nullptr;
     uint16_t *fwd_W_ = nullptr, *fwd_U_ = nullptr, *fwd_V_ = nullptr, *bwd_W_ = nullptr, *bwd_U_ = nullptr, *bwd_V_ = nullptr;
     uint16_t *gate_ = nullptr, *up_ = nullptr, *down_ = nullptr, *router_w_ = nullptr;   // gate/up/down: v2 only
@@ -168,6 +189,26 @@ private:
     std::string dump_path_;
     uint32_t dump_written_ = 0;           ///< rows written to the dump file so far
     bool dump_failed_ = false;            ///< a write failed: reported once, not retried every window
+    bool share_conf_ = false;
+    bool standin_ = false;
+    int standin_floor_ = 3;
+    float standin_edge_ = 1.0f, standin_budget_ = 0.1f, standin_wmax_ = 0.0f;
+    float* hlog_ = nullptr;               ///< stand-ins: the donor router's logits of the window's rows (pinned)
+    uint64_t standins_ = 0, standin_exact_ = 0;   ///< missed picks replaced / left out because the rule keeps them exact
+    float* share_ = nullptr;
+    int32_t *crank_ = nullptr, *hcrank_ = nullptr;   ///< the donor picks' rank in the combined list (device, pinned) [max_t][K]
+    float *cweight_ = nullptr, *hcweight_ = nullptr;   ///< their weight in it
+    bool standin_combined_ = true;   ///< stand-ins judge a pick by the combined list (STRATA_QDH_STANDIN_RANK=0: the donor's own)
+    float* usual_ = nullptr;
+    int min_donor_ = 0, lag_ = 0;
+    float* ring_ = nullptr;
+    int32_t* ring_at_ = nullptr;
+    int32_t* nbuf_ = nullptr;
+    uint32_t* trace_ = nullptr;
+    int32_t* force_ = nullptr;
+    uint32_t tlast_[16] = {0};
+    uint32_t llast_[16] = {0};   ///< the trace at the last live line
+    double live_at_ = 0.0;        ///< seconds (steady clock) of the last live line
     uint32_t last_[8] = {0, 0, 0, 0, 0, 0, 0, 0};     ///< the counters at the last report()
     // pool (host): the pinned buffers, the tier and the row's source, the host counters
     std::shared_ptr<DonorTier> tier_;

@@ -41,12 +41,17 @@ struct QdhRowArgs {
     int n = 0;                       ///< rows of this call
     // the maps and the experts (device, fixed for the life of the row)
     QdhMapDev fwd, bwd;
+    QdhMapDev fwd_eng;               ///< the Engram input of the fwd map (W null: none)
+    const float* eng = nullptr;      ///< [n][fwd_eng.din] the rows' Engram values
+    QdhMapDev fwd_ple;               ///< the table input of the fwd map (W null: none)
+    const float* ple = nullptr;      ///< [n][H] the host's n-gram table values of the rows' tokens
     const uint16_t* gate = nullptr;  ///< [C][F][Q] (C candidates)
     const uint16_t* up = nullptr;    ///< [C][F][Q]
     const uint16_t* down = nullptr;  ///< [C][Q][F]
     const int32_t* slot_of = nullptr;///< [NE] the candidate slot of each donor expert, -1 when not a candidate
     const uint16_t* router = nullptr;///< [NE][Q] (router mode; null in fixed mode)
     int renorm = 0;                  ///< 0: softmax weights p; 1: renormalised (donor_renorm 1); 2: unit weights w = 1 per pick (pool mode, no scale)
+    float map_score = 1.0f;          ///< share_conf: sqrt of the map score: scales the donor pick's "surer than usual" ratio
     float min_prob = 0.0f;           ///< router mode: a row whose top pick has p < min_prob is skipped (no weights, no add; counter 4); 0: never
     int32_t* skip = nullptr;         ///< [n] (router mode, pool): 1 when the row was skipped by min_prob; null: no skip flag
     uint32_t* hist = nullptr;        ///< [NE] (router mode): the picks of each donor expert, accumulated (null: none; unused by the pool)
@@ -66,6 +71,27 @@ struct QdhRowArgs {
     // is gathered and projected on the host (DecodeRow::pre_launch) and copied here.
     const float* dpc = nullptr;
     int pca_d = 0;
+    // baby step 37's single pass: the table input to q, and the donor's attention over the translated past.
+    // q = (x - fwd_in) @ fwd_W + (ple - ple_mean) @ pleW + fwd_out, then the donor's attention for donor_layer runs over the
+    // translated past (qring/kring, indexed by absolute position) and its output is added to q before the router.
+    const uint16_t* pleW = nullptr;    ///< [2048][5120] the table input's map
+    const float* ple_mean = nullptr;   ///< [2048]
+    struct QdhAttnDev {
+        const uint16_t* q_a = nullptr;      ///< [5120][1280]
+        const uint16_t* q_b = nullptr;      ///< [1280][32768]
+        const uint16_t* kv = nullptr;       ///< [5120][512]
+        const uint16_t* wo_a = nullptr;     ///< [4096][8192], 8 groups of 512 rows (the pack's wo_a.slice layout)
+        const uint16_t* wo_b = nullptr;     ///< [8192][5120]
+        const float* attn_norm = nullptr;   ///< [5120]
+        const float* q_a_norm = nullptr;    ///< [1280]
+        const float* kv_a_norm = nullptr;   ///< [512]
+        const float* sinks = nullptr;       ///< [64]
+    } attn;
+    int64_t pos0 = 0;                 ///< the window's first absolute position (the rings are indexed by position)
+    const uint16_t* qring = nullptr;  ///< [256][5120] the translated-state ring (device, this row's own)
+    const uint16_t* kring = nullptr;  ///< [256][512] the roped kv ring (device, this row's own)
+    const float* freqs = nullptr;     ///< [32] the rope frequencies (10000^(-k/32), k < 32)
+    float* attn_o = nullptr;          ///< [n][32768] the attention output scratch (device, offset by the window's first row)
     // counters and dump (not offset)
     uint32_t* counters = nullptr;    ///< [8]: rows applied, rows seen, picks, picks missed, rows skipped by min_prob (accumulated); 5-7 unused
     uint32_t* dump_n = nullptr;      ///< the dump slot counter (null: no dump)
@@ -75,6 +101,21 @@ struct QdhRowArgs {
     int32_t* dump_pick = nullptr;    ///< [dump_slots][K]
     float* dump_w = nullptr;         ///< [dump_slots][K]
     int dump_slots = 0;
+    // share_conf (all null / 0 when off): the number of donor picks and the row's share are decided per token by router confidence
+    const float* host_w = nullptr;   ///< [n][KH] the host router's weights of the same rows (device)
+    int KH = 0;                      ///< the host's picks per token
+    float* share = nullptr;          ///< [n] the share of the row: the host weight that the winning donor picks displace
+    int32_t* crank = nullptr;        ///< [n][K] each winning donor pick's rank among all experts that run on the row (host kept + donor)
+    float* cweight = nullptr;        ///< [n][K] its weight in that combined mix
+    float* usual = nullptr;          ///< [33]: per rank the sums of the host weights [0..15] and donor weights [16..31], [32] rows (live)
+    int32_t* nbuf = nullptr;         ///< [n] donor picks that won (-1: row off)
+    uint32_t* trace = nullptr;       ///< [16]: [0..8] rows by picks won, [9] up, [10] down, [11] same, [12] last+1, [13] detector rows, [14] share sum (1e-4)
+    const int32_t* force = nullptr;  ///< [1] nonzero: the loop detector fired on this window, every donor pick wins
+    int min_donor = 0;               ///< donor picks that always enter
+    // the shuffled control (null / 0 when off): the row adds the donor output of `lag` tokens back
+    float* ring = nullptr;           ///< [2 lag][H]
+    int32_t* ring_at = nullptr;      ///< [1] tokens seen
+    int lag = 0;                     ///< at least the window's rows
 };
 
 /// Launches the row on `stream` (no host sync).  Null members that the mode needs, n <= 0 or a width <= 0: nothing is launched.

@@ -56,6 +56,7 @@ struct RowSpec {
     int64_t donor_n_ff_req = 0;     ///< optional check against the donor GGUF (0: not given)
     int64_t donor_n_expert_req = 0; ///< optional check against the donor GGUF and the pack header (0: not given)
     float weight = 0.0f;            ///< g, in [0, 1]
+    float map_score = 1.0f;         ///< share_conf: this row's map test R2 from the fit; scales how sure the donor counts
     /// baby step 27 (the donor row in the extra loop pass): 1 = the row is a LOOP row.  It runs only on the extra passes (pass > 0) of a
     /// looping window - with STRATA_LOOP_SKIP=detector, only when the loop detector fired on the window (the plain window runs the plain
     /// graph, whose steps are all pass 0, so the row never runs there).  The normal pass stays pure host.
@@ -65,12 +66,30 @@ struct RowSpec {
     /// shared expert stays).  A replace row runs on every token of its window (no demand gate, no min_prob skip): the host's experts are
     /// replaced, not added beside.
     int64_t replace = 0;
+    /// pool rows: 1 = the donor picks and the row's share are decided per token by router confidence (k_share); `weight` then only
+    /// switches the row on
+    int64_t share_conf = 0;
+    int64_t min_donor = 0;          ///< share_conf: donor picks that always enter, whatever the confidence (0: none)
+    int64_t shuffle_lag = 0;        ///< a test control: the row adds the donor output of this many tokens back (0: off)
+    /// pool router rows: 1 = a winning donor pick that is not in the RAM tier takes the best-scoring RAM-resident donor expert under the
+    /// donor engine's stand-in rank rule (ds4_model.cu, STRATA_STANDIN): ranks below floor - 1 exact; rank floor - 1 within `edge` router
+    /// logits; ranks from the floor on when weight x logit gap <= budget.  wmax > 0: a pick at or above that weight stays.  The values are
+    /// the donor server's own settings, given in the spec.
+    int64_t standin = 0;
+    int64_t standin_floor = 3;
+    double standin_edge = 1.0, standin_budget = 0.1, standin_wmax = 0.2;   // wmax: the DeepSeek server's setting
     /// baby step 27's supported map (step 26's same-token form): the row's donor input is the host's state AND the donor's own state at
     /// the current token, projected to its top components: q = (concat(x, (donor_state - pca_mu) @ pca_V) - supp_in_mean) @ supp_W +
     /// supp_out_mean.  The donor state comes from the donor engine's dump (donor_state_dir: donor_idx.json maps each host token position
     /// to the donor's token index, state_L<L>.bin holds [n_tokens][donor_n_embd] float32 per dumped donor layer).  Given supp_W, the
     /// row's fwd map is not used (the supported map replaces it); the bwd map still translates the donor experts' output back.
     std::string supp_W, supp_in_mean, supp_out_mean, supp_pca_mu, supp_pca_V, donor_state_dir;
+    /// baby step 37 (the single pass): the forward map's second input (Qwen's table values), the donor's attention over the translated
+    /// past, and the per-position table-value dump.  q = (x - fwd_in_mean) @ fwd_W + (ple - fwd_ple_mean) @ fwd_ple_W + fwd_out_mean,
+    /// then the donor's attention for donor_layer runs over the translated past (a 256-deep ring of translated states per row) and its
+    /// output is added to q BEFORE the router; the experts and the bwd (return) map follow as usual.  Given attn_dir, the row is a
+    /// single-pass row.
+    std::string attn_dir, ple_file;   // fwd_ple_W / fwd_ple_mean: below
     /// demand gate (spec key `gate`, demand_gate.hpp): signal 0 = no gate (the row is always on); signal 1 = entropy, the row runs only while
     /// the gate is on (its weight is 0 otherwise, so the row adds nothing and computes nothing)
     DemandGateParams gate;
@@ -82,6 +101,11 @@ struct RowSpec {
     /// host -> donor: either fwd_W [H, Q] (dense) or fwd_U [H, r] and fwd_V [r, Q] with fwd_rank r (low rank); plus the two means
     std::string fwd_W, fwd_U, fwd_V, fwd_in_mean, fwd_out_mean;
     int64_t fwd_rank = 0;
+    /// optional second input of a dense fwd map: the host's n-gram table values of the token, q += (ple - fwd_ple_mean) @ fwd_ple_W [H, Q]
+    std::string fwd_ple_W, fwd_ple_mean;
+    /// optional third input: the donor's Engram rows for the host's tokens (qdh/engram_feed.hpp), q += rows @ fwd_eng_W
+    std::string fwd_eng_W, eng_lookup, eng_pack;
+    int eng_layer = 14;
     /// donor -> host: bwd_W [Q, H], or bwd_U [Q, r] and bwd_V [r, H] with bwd_rank r; plus the two means
     std::string bwd_W, bwd_U, bwd_V, bwd_in_mean, bwd_out_mean;
     int64_t bwd_rank = 0;
@@ -175,6 +199,7 @@ public:
     uint64_t missed() const { return n_missed_; }
 
     const Map& fwd() const { return fwd_; }
+    const Map& fwd_ple() const { return fwd_ple_; }   ///< empty W: no table input
     const Map& bwd() const { return bwd_; }
 
 private:
@@ -194,7 +219,7 @@ private:
     uint64_t role_bytes_[3] = {0, 0, 0};
     uint64_t role_dst_[3] = {0, 0, 0};
     std::vector<float> router_f_;  ///< router mode: the donor router, [NE][Q] float (the GGUF tensor, to_float)
-    Map fwd_, bwd_;
+    Map fwd_, bwd_, fwd_ple_;
     std::vector<float> q_, h_, ye_, y_, acc_, tmp_;   ///< scratch: Q, F, Q, H, Q, rank (preallocated in open)
     std::vector<float> logits_, prob_, wpick_;      ///< router mode scratch: NE, NE, top_n
     std::vector<int64_t> pick_;                     ///< top_n expert ids (fixed mode: one)

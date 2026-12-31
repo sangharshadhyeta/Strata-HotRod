@@ -1,5 +1,6 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
+#include "strata/qdh/row.hpp"
 #include "strata/core/io_channel.hpp"
 #include "strata/core/engine_fatal.hpp"
 #include "strata/core/engine_scope.hpp"
@@ -80,6 +81,7 @@
 #include "strata/kernels/capture_act.hpp"   // SPEC-capture section C: the activation summaries (STRATA_CAPTURE=1)
 #include "strata/kernels/capture_router.hpp"  // SPEC-capture section D: the router ring's host drain at the request's end
 #include "strata/capture/capture_writer.hpp"
+#include "strata/qdh/donor_slots.hpp"
 #include "strata/qdh/row_decode.hpp"   // QDH donor pool: the host expert pool
 #include "strata/core/subfit_samples.hpp"
 #include "strata/core/recheck_cheap.hpp"
@@ -7534,6 +7536,18 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         } else {
             floor_kept = (uint64_t) o.conversation_cache_min_free_mib << 20;
             ram_tier_auto_sized = true;
+            // the donor experts' RAM tier (STRATA_QDH_ROW pool rows, pool_ram_mib, shared: the largest) fills while decoding:
+            // its room stays out of this tier, or the two together take RAM the machine does not have
+            if (const char* sp = std::getenv("STRATA_QDH_ROW"); sp != nullptr && sp[0] != '\0') {
+                std::vector<strata::qdh::RowSpec> rows;
+                std::string err;
+                int64_t mib = 0;
+                if (strata::qdh::load_spec_rows(sp, rows, err))
+                    for (const auto& r : rows)
+                        if (r.pool) mib = std::max(mib, r.pool_ram_mib);
+                floor_kept += (uint64_t) mib << 20;
+                if (mib > 0) std::fprintf(stderr, "strata generate: RAM tier: %lld MiB kept free for the donor experts' RAM tier\n", (long long) mib);
+            }
             // the learned RAM margins (ram-reserve.json): what the engine allocates after this sizing ("gap") and the
             // largest measured one-request drop ("margin"), both in MiB, 0 when no start has learned them yet
             const std::string rkey = ram_reserve_key(o);
@@ -8201,6 +8215,30 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    // donor experts on the tiers: 7 VRAM slots per donor pool row, taken before the host's cache is sized, so the cache gets
+    // that much smaller (donor_slots.hpp)
+    if (const char* sp = std::getenv("STRATA_QDH_ROW"); sp != nullptr && sp[0] != '\0') {
+        std::vector<strata::qdh::RowSpec> rows;
+        std::string qerr;
+        int n_pool = 0;
+        if (strata::qdh::load_spec_rows(sp, rows, qerr))
+            for (const auto& r : rows) n_pool += r.pool ? 1 : 0;
+        strata::qdh::QdhRow donor;
+        for (const auto& r : rows) {
+            if (!r.pool) continue;
+            if (donor.open(r, g.n_embd, qerr)) {
+                const size_t blob = donor.native_format().bytes;
+                const int n_slots = n_pool * strata::qdh::kDonorSlotsPerRow;
+                strata::qdh::donor_slots_set_rule(o.adapt_decay, o.adapt_min_gain);
+                if (strata::qdh::donor_slots_reserve(n_slots, blob))
+                    std::fprintf(stderr, "strata generate: donor experts: %d VRAM slots (%.0f MiB) taken from the expert cache's room\n",
+                                 n_slots, (double) n_slots * (double) blob / 1048576.0);
+                else
+                    std::fprintf(stderr, "strata generate: donor experts: no VRAM for %d slots; they run on the CPU\n", n_slots);
+            }
+            break;
+        }
+    }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = vram_free_for_sizing();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -16433,7 +16471,6 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
-                if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 if (!ver.wait_commit(err)) {
                     io.printf("ERR %s\n", err.c_str());
@@ -16450,6 +16487,129 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     continue;
                 } catch (const std::exception& e) {
                     refuse(std::string("session identity: ") + e.what(), strata::core::SessionError::io);
+                    continue;
+                }
+                // --batch: "<path>.slot<N>" is batch slot N's conversation (its own session and token list); any other path
+                // is the main session, as without --batch.  A hand-off saves both before the engine is stopped.
+                int slot = -1;
+                if (o.batch > 0) {
+                    const size_t at = path.rfind(".slot");
+                    if (at != std::string::npos && at + 5 < path.size() &&
+                        path.find_first_not_of("0123456789", at + 5) == std::string::npos)
+                        slot = std::atoi(path.c_str() + at + 5);
+                }
+                if (slot >= 0) {
+                    if (slot >= (int) bs.size() || bslot_ss.size() != 1) { refuse("no such batch slot"); continue; }
+                    BSlot& sl = bs[(size_t) slot];
+                    strata::core::SessionState& sss = *bslot_ss[0][(size_t) slot];
+                    if (sl.active) { refuse("the slot is running a request"); continue; }
+                    // (--batch-mtp's slot drafters are not in the file.  Otherwise the slot's drafter image is only a drafting
+                    // aid - drafts are verified - and a restored slot goes on as with STRATA_SLOT_DRAFT_KEEP=0)
+                    if (use_mtp && batch_mtp) { refuse("a slot drafter's K/V is not saved: the slot is read again"); continue; }
+                    try {
+                        size_t bytes = 0;
+                        strata::core::SessionStatus st;
+                        if (save) {
+                            if (!sl.cached || sl.ids.empty() || sl.img || sl.tainted) { refuse("no complete session to save"); continue; }
+                            const std::vector<strata::core::ConversationImageKey> no_imgs;
+                            const strata::core::ConversationView view{sl.ids, no_imgs, sl.checks, sl.cvec};
+                            strata::core::SavedConversation meta;
+                            std::vector<strata::core::SessionKvSource> sources;
+                            blocking("capture", 0);
+                            if (!strata::core::conversation_snapshot_sources(meta, sources, view, sss, g, nullptr, err)) {
+                                refuse(err, strata::core::SessionError::io);
+                                continue;
+                            }
+                            strata::core::SessionWriteOptions wo;
+                            wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+                            wo.progress = moving;
+                            wo.phase = blocking;
+                            if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
+                                refuse(err, st.error, st.published);
+                                continue;
+                            }
+                            std::fprintf(stderr, "strata serve: slot %d session saved %zu tokens, %zu bytes in %.1f ms\n",
+                                         slot, sl.ids.size(), bytes, ms());
+                            io.printf("SAVED %zu %zu %.1f\n", sl.ids.size(), bytes, ms());
+                        } else {
+                            strata::core::SavedConversation image;
+                            strata::core::SessionReadLimits limits;
+                            limits.progress = moving;
+                            const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                            limits.admit = [&, floor](uint64_t need, std::string& why) {
+                                auto mem = strata::core::sample_host_memory();
+                                std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                                if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                                // the RAM tier gives back its coldest experts for the restore, as it does for a save (21 Oct: a 45k
+                                // session's restore was refused at 3361 MiB available against 914 + 2560 needed, and the
+                                // conversation was read again from token 0: 68 s instead of 0.7 s)
+                                if (mem && need != UINT64_MAX && src.complement_ready()) {
+                                    adapt_quiesce();   // staged swaps keep the tier from releasing places: they land first
+                                    uint64_t want = need + floor + (256ull << 20) - std::min<uint64_t>(mem->available, need + floor);
+                                    // up to three more rounds, each asking for what is still short, while a round gives something back
+                                    for (int round = 0; round < 4; ++round) {
+                                        const uint64_t got = src.give_back_ram(want, drive.d.usage);
+                                        const uint64_t whole = src.last_union_freed_bytes();
+                                        mem = strata::core::sample_host_memory();
+                                        avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                                        std::fprintf(stderr, "strata serve: the RAM tier gave back %.2f GiB (%.2f GiB in whole huge "
+                                                             "pages) for the session restore (%.2f GiB available now)\n",
+                                                     got / 1073741824.0, whole / 1073741824.0,
+                                                     mem ? mem->available / 1073741824.0 : 0.0);
+                                        if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
+                                        if (got == 0 || !mem) break;
+                                        want = need + floor + (256ull << 20) - std::min<uint64_t>(mem->available, need + floor);
+                                    }
+                                }
+                                why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                                      std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                                      ram_note(mem) + ")";
+                                return false;
+                            };
+                            const strata::core::QsaState* no_draft = nullptr;
+                            if (!strata::core::conversation_session_read_limits(limits, sss, g, no_draft, (uint64_t) o.max_context,
+                                                                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                                refuse(err, strata::core::SessionError::io);
+                                continue;
+                            }
+                            if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
+                                refuse(err, st.error);
+                                continue;
+                            }
+                            blocking("validate", bytes);
+                            if (!strata::core::conversation_snapshot_validate(image, sss, g, no_draft, err)) { refuse(err); continue; }
+                            // the slot's host copy (KV streaming) is pinned as far as the file's cells, before the transfer
+                            if (!kvh_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
+                                refuse("the K/V host copy cannot grow to the saved conversation: no RAM is free", strata::core::SessionError::memory);
+                                continue;
+                            }
+                            sl.cached = false;
+                            blocking("transfer", bytes);
+                            if (strata::core::conversation_snapshot_restore(image, sss, g, no_draft, err) !=
+                                strata::core::ConversationRestore::restored) {
+                                io.printf("FATAL restoring the slot session failed after the device state was changed: %s\n",
+                                          err.c_str());
+                                io.flush();
+                                return 1;
+                            }
+                            sl.ids = std::move(image.live.ids);
+                            sl.checks = std::move(image.checkpoints);
+                            for (const ConvCheckpoint& c : sl.checks) check_clock = std::max(check_clock, c.used);
+                            sl.cvec = image.cvec;
+                            sl.img = false;
+                            sl.tainted = false;
+                            sl.partial = false;
+                            sl.cached = true;
+                            slot_draft[(size_t) slot].on = false;
+                            std::fprintf(stderr, "strata serve: slot %d session restored %zu tokens, %zu bytes in %.1f ms\n",
+                                         slot, sl.ids.size(), bytes, ms());
+                            io.printf("RESTORED %zu %zu %.1f\n", sl.ids.size(), bytes, ms());
+                        }
+                    } catch (const std::bad_alloc&) {
+                        refuse("not enough RAM for the slot session", strata::core::SessionError::memory);
+                        continue;
+                    }
+                    io.flush();
                     continue;
                 }
                 if (save) {
