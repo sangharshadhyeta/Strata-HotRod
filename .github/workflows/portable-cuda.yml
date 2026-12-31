@@ -1,0 +1,490 @@
+# Portable CUDA engine packages. No GPU or model is required for compilation.
+# The NVIDIA display/compute driver is deliberately NOT redistributed.
+name: Portable CUDA builds (Windows)
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch: # Explicit test build; never publishes without a version tag.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-cuda-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: '13.0.2'
+  CUDA_ARCHS: '75-real;80-real;86-real;89-real;120'
+  CMAKE_BUILD_PARALLEL_LEVEL: '6'
+
+jobs:
+  build:
+    name: Windows x64 / CUDA 13
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: '3G'
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools
+        run: python -m pip install "cmake>=3.24,<4" ninja
+      - name: Install CUDA on Windows
+        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: network
+          sub-packages: '["nvcc","crt","nvvm","nvptxcompiler","cudart","cublas","cublas_dev","thrust"]'
+          use-github-cache: false
+          use-local-cache: false
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+          toolset: '14.44'
+      # Cache compiler results, not build trees or finished binaries.
+      - name: Prepare optional ccache
+        id: cache-tool
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            choco install ccache --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'ccache installation failed' }
+          }
+          ccache --version
+          if ($LASTEXITCODE -ne 0) { throw 'ccache unavailable' }
+          $clHash = (Get-FileHash (Get-Command cl.exe).Source -Algorithm SHA256).Hash
+          $nvccHash = (Get-FileHash (Get-Command nvcc.exe).Source -Algorithm SHA256).Hash
+          "fingerprint=$clHash-$nvccHash" >> $env:GITHUB_OUTPUT
+          "STRATA_CCACHE_READY=1" >> $env:GITHUB_ENV
+      - name: Restore and save compiler cache
+        if: steps.cache-tool.outcome == 'success'
+        uses: actions/cache@v4
+        continue-on-error: true
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: strata-ccache-v1-windows-${{ env.CUDA_VERSION }}-${{ steps.cache-tool.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            strata-ccache-v1-windows-${{ env.CUDA_VERSION }}-${{ steps.cache-tool.outputs.fingerprint }}-
+      - name: Reset per-run cache statistics
+        if: steps.cache-tool.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: ccache --zero-stats
+      - name: Create fail-open compiler launcher
+        shell: bash
+        run: |
+          cat > .ci-ccache-launcher.py <<'PY'
+          import os
+          import shutil
+          import subprocess
+          import sys
+
+          command = sys.argv[1:]
+          cache = shutil.which('ccache') if os.environ.get('STRATA_CCACHE_READY') == '1' else None
+          if cache:
+              try:
+                  if subprocess.call([cache, *command]) == 0:
+                      sys.exit(0)
+                  print('ccache failed; retrying directly with the compiler', file=sys.stderr, flush=True)
+              except OSError as error:
+                  print(f'ccache unavailable ({error}); compiling directly', file=sys.stderr, flush=True)
+          sys.exit(subprocess.call(command))
+          PY
+      - name: Resolve pinned llama.cpp (including upstream tokenizer patch)
+        run: python -c "import setup; print(setup.get_llama_cpp())"
+      - name: Configure engine and compile CUDA regression target first
+        shell: bash
+        run: |
+          set -euxo pipefail
+          nvcc --version
+          cmake --version
+          launcher="python;$(cygpath -m "$PWD")/.ci-ccache-launcher.py"
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSTRATA_ENABLE_CUDA=ON -DSTRATA_ENABLE_HIP=OFF \
+            -DSTRATA_PORTABLE=ON -DSTRATA_BUILD_TESTS=OFF \
+            -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_MMQ_KQUANTS=ON \
+            -DSTRATA_GGML_DIR=third_party/llama.cpp \
+            "-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHS" \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CUDA_COMPILER_LAUNCHER=$launcher"
+          # Compile the actual translation unit that previously failed before
+          # spending time compiling all unrelated kernels. Keep every GPU arch.
+          ninja -j "$CMAKE_BUILD_PARALLEL_LEVEL" -C build-release CMakeFiles/strata_prefill.dir/src/prefill/kernels.cu.obj
+      - name: Compile engine and tools
+        shell: bash
+        run: cmake --build build-release --target strata strata_kq strata-gguf strata-dequant strata-plan
+      - name: Compile portable CPU vision helper
+        shell: bash
+        run: |
+          set -euxo pipefail
+          launcher="python;$(cygpath -m "$PWD")/.ci-ccache-launcher.py"
+          cmake -S tools/vision -B build-vision -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON \
+            -DSTRATA_VISION_CUDA=OFF \
+            "-DCMAKE_C_COMPILER_LAUNCHER=$launcher" \
+            "-DCMAKE_CXX_COMPILER_LAUNCHER=$launcher"
+          cmake --build build-vision --target strata-vision
+      - name: Report compiler cache statistics
+        if: always() && steps.cache-tool.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          ccache --show-stats
+          ccache --show-stats | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - name: Package engine and redistributable runtime
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, shutil, urllib.request, zipfile
+          from pathlib import Path
+
+          assert os.name == 'nt', 'Windows runner required'
+          import subprocess
+          root = Path('package'); root.mkdir()
+          # Export tracked project sources only. Keep the upstream installer and runtime data intact.
+          excludes = ('docs', 'doc', 'bench', 'benchmarks', 'tests', '.github', '.gitignore',
+                      '.gitattributes', '.gitmodules', 'third_party/llama.cpp')
+          snapshot = Path('source-snapshot.zip')
+          subprocess.check_call(['git', 'archive', '--format=zip', '-o', str(snapshot), 'HEAD', '--', '.',
+                                 *[':(exclude)' + name for name in excludes]])
+          with zipfile.ZipFile(snapshot) as source:
+              for entry in source.infolist():
+                  path = Path(entry.filename)
+                  if entry.is_dir() or path.suffix.lower() in ('.zip', '.md', '.rst', '.pyc'):
+                      if not path.name.upper().startswith(('LICENSE', 'NOTICE', 'COPYING')):
+                          continue
+                  source.extract(entry, root)
+          snapshot.unlink()
+
+          # setup.get_llama_cpp checks ggml as well as gguf-py. Use the pinned checkout from this build.
+          llama = Path('third_party/llama.cpp')
+          for part in ('ggml', 'gguf-py'):
+              shutil.copytree(llama / part, root / llama / part,
+                              ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.zip', 'tests', 'docs', 'bench'),
+                              dirs_exist_ok=True)
+          shutil.copy2(llama / 'LICENSE', root / llama / 'LICENSE')
+          out = root / 'engine'; out.mkdir(exist_ok=True)
+          ext = '.exe'
+          for name in ('strata', 'strata-gguf', 'strata-dequant', 'strata-plan'):
+              shutil.copy2(Path('build-release') / (name + ext), out)
+          shutil.copy2(Path('build-vision/bin') / ('strata-vision' + ext), out)
+          kq = 'strata_kq.dll'
+          shutil.copy2(Path('build-release') / kq, out)
+
+          # Copy only the CUDA redistributables that the engine needs, not the
+          # GPU driver, developer tools, headers, import libs or stub libraries.
+          toolkit = Path(os.environ['CUDA_PATH'])
+          patterns = ('cudart64_*.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
+          dirs = [toolkit / 'bin', toolkit / 'bin/x64', toolkit / 'bin/x86_64']
+          for pattern in patterns:
+              matches = sorted({p for d in dirs for p in d.glob(pattern) if p.is_file()})
+              if not matches:
+                  raise RuntimeError(f'Missing CUDA runtime component: {pattern}')
+              for p in matches:
+                  shutil.copy2(p, out / p.name, follow_symlinks=True)
+
+          shutil.copy2('LICENSE', out / 'LICENSE-Strata.txt')
+          shutil.copy2('third_party/llama.cpp/LICENSE', out / 'LICENSE-llama.cpp.txt')
+          eula = next((p for p in (toolkit / 'EULA.txt', toolkit / 'doc/EULA.txt',
+                                   toolkit / 'doc/pdf/EULA.pdf') if p.is_file()), None)
+          if eula:
+              shutil.copy2(eula, out / ('LICENSE-NVIDIA' + eula.suffix))
+          else:
+              urllib.request.urlretrieve(
+                  'https://docs.nvidia.com/cuda/archive/13.0.2/eula/index.html',
+                  out / 'LICENSE-NVIDIA.html')
+
+          # Redistributable MSVC CRT DLLs stay beside the engine, if present.
+          redist = os.environ.get('VCToolsRedistDir')
+          if redist:
+              for f in (Path(redist) / 'x64').glob('Microsoft.VC*.CRT/*.dll'):
+                  if not (out / f.name).exists():
+                      shutil.copy2(f, out / f.name)
+          for original in ('START-HERE.bat', 'SETUP.bat', 'UPDATE.bat', 'setup.py', 'requirements.txt'):
+              # git archive may apply core.autocrlf on Windows. Only permit line-ending differences.
+              blob = subprocess.check_output(['git', 'cat-file', 'blob', 'HEAD:' + original])
+              actual = (root / original).read_bytes()
+              assert actual.replace(b'\r\n', b'\n') == blob.replace(b'\r\n', b'\n'), original
+
+          version = re.search(r'project\(strata VERSION ([\d.]+)', Path('CMakeLists.txt').read_text(encoding='utf-8')).group(1)
+          archs = sorted({int(x.split('-')[0]) for x in os.environ['CUDA_ARCHS'].split(';')})
+          metadata = dict(version=version, source='prebuilt', backend='cuda',
+                          archs=archs, ptx=True, portable=True, cuda=os.environ['CUDA_VERSION'],
+                          commit=os.environ['GITHUB_SHA'], vision='cpu', vision_archs=[])
+          (out / 'BUILD.json').write_text(json.dumps(metadata, indent=2) + '\n', encoding='utf-8')
+          (root / 'PORTABLE-README.txt').write_text(
+              'Strata-HotRod Windows x64 CUDA package\n'
+              'This archive contains the project sources and a prebuilt CUDA 13 engine in engine/.\n'
+              'Extract once and use the original START-HERE.bat exactly as in the project documentation.\n'
+              'START-HERE.bat uses system Python 3.10+ and creates .venv. Setup may download dependencies.\n'
+              'For the bundled engine use CUDA 13 on a compatible GPU. Do not select --build.\n'
+              'Requires a compatible NVIDIA driver, AVX2 x64 CPU and model files.\n'
+              'The original installer decides which models and workflows are supported.\n'
+              'No model-specific launchers, defaults or setup changes are included.\n'
+              'For existing checkouts use the separate strata-windows-x64.zip engine-only asset.\n',
+              encoding='utf-8')
+          manifest = {}
+          for path in sorted(root.rglob('*')):
+              if path.is_file():
+                  with path.open('rb') as f:
+                      manifest[path.relative_to(root).as_posix()] = hashlib.file_digest(f, 'sha256').hexdigest()
+          (root / 'MANIFEST.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          PY
+      - name: Inspect Windows binary dependencies
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem package/engine -File | Where-Object { $_.Extension -in '.exe','.dll' }) {
+            $deps = & dumpbin /dependents $file.FullName
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $file" }
+            $deps | Out-Host
+            foreach ($line in $deps) {
+              if ($line -match '^\s*((?:cudart|cublas|nvrtc|nvJitLink)[\w.]+\.dll)\s*$') {
+                if (-not (Test-Path (Join-Path package/engine $Matches[1]))) {
+                  throw "Unbundled CUDA dependency: $($Matches[1])"
+                }
+              }
+            }
+          }
+      - name: Upload standalone package (single archive when downloaded)
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-windows-x64-cuda13
+          path: package/
+          include-hidden-files: true
+          compression-level: 3
+          if-no-files-found: error
+          retention-days: 14
+
+  # Validate the raw package on a fresh runner without CUDA Toolkit on PATH.
+  verify:
+    name: Verify packaged Windows x64
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-windows-x64-cuda13
+          path: downloaded
+      - name: Install PE dependency inspector (Windows only)
+        run: python -m pip install pefile==2024.8.26
+      - name: Verify original setup, manifest and engine executables
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, struct, subprocess, shutil, sys
+          from pathlib import Path
+
+          assert os.name == 'nt', 'Windows runner required'
+          ext = '.exe'
+          root = Path('clean install').resolve()
+          shutil.move('downloaded', root)
+          executables = ['strata', 'strata-gguf', 'strata-dequant', 'strata-plan', 'strata-vision']
+          kq = 'strata_kq.dll'
+          engine = root / 'engine'
+          required = {'engine/' + n + ext for n in executables} | {
+              'engine/' + kq, 'engine/BUILD.json', 'engine/LICENSE-Strata.txt',
+              'engine/LICENSE-llama.cpp.txt', 'PORTABLE-README.txt', 'MANIFEST.json',
+              'START-HERE.bat', 'SETUP.bat', 'UPDATE.bat', 'setup.py', 'requirements.txt',
+              'third_party/llama.cpp/ggml/CMakeLists.txt', 'third_party/llama.cpp/gguf-py/gguf/__init__.py',
+              'tools/_paths.py', 'tools/make_profile.py', 'CMakeLists.txt', 'serve/server.py', 'tools/iq_pack.py', 'tools/mtp_rt_any.py'}
+          files = {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}
+          assert not any(n.startswith(('docs/', 'bench/', 'benchmarks/', '.github/', 'python/', '.venv/'))
+                         or n.lower().endswith(('.zip', '.pyc')) for n in files)
+          assert required <= files, f'Missing files: {required - files}'
+          assert any(n.startswith('engine/LICENSE-NVIDIA.') for n in files), 'CUDA license missing'
+          assert not any(Path(n).name.lower() in ('nvcuda.dll', 'libcuda.so', 'libcuda.so.1') for n in files)
+          manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
+          assert set(manifest) == files - {'MANIFEST.json'}, 'Unexpected manifest entries'
+          for name, digest in manifest.items():
+              with (root / name).open('rb') as f:
+                  assert hashlib.file_digest(f, 'sha256').hexdigest() == digest, f'Hash mismatch: {name}'
+          assert all((root / n).stat().st_size > 0 for n in required), 'Empty packaged file'
+          meta = json.loads((engine / 'BUILD.json').read_text(encoding='utf-8'))
+          assert meta['commit'] == os.environ['GITHUB_SHA'], 'Package commit mismatch'
+          assert meta['backend'] == 'cuda' and meta['portable'] is True
+          assert {75, 80, 86, 89, 120} <= set(meta['archs']), 'Missing CUDA architectures'
+          assert meta['cuda'] == os.environ['CUDA_VERSION']
+          print('PASS: package layout, SHA-256 manifest, build metadata')
+
+          env = {k: v for k, v in os.environ.items()
+                 if not k.upper().startswith(('CUDA_PATH', 'CUDA_HOME', 'PYTHON', 'VIRTUAL_ENV', 'LD_LIBRARY_PATH', 'LD_PRELOAD'))}
+          env['CUDA_VISIBLE_DEVICES'] = '-1'
+          system = Path(os.environ['SystemRoot'])
+          sysdir = system / 'System32'
+          env['PATH'] = os.pathsep.join(map(str, (engine, sysdir, system)))
+          assert not (root / 'portable.py').exists(), 'Unexpected custom launcher'
+          # Test the same lookup used by both packers in a clean venv, with no development checkout.
+          env.pop('STRATA_GGUF_PY', None)
+          subprocess.run([sys.executable, '-m', 'venv', '.venv'], cwd=root, check=True)
+          py = str(root / '.venv/Scripts/python.exe')
+          subprocess.run([py, '-m', 'pip', 'install', '--only-binary=:all:', '-r', 'requirements.txt'],
+                         cwd=root, check=True)
+          subprocess.run([py, 'setup.py', '--help'], cwd=root, env=env, check=True, timeout=90)
+          subprocess.run([py, '-c', """
+          import sys, setup
+          from unittest.mock import patch
+          from pathlib import Path
+          sys.path.insert(0, 'tools')
+          import _paths
+          with patch.object(setup, 'download', side_effect=AssertionError('Unexpected download')):
+              llama = setup.get_llama_cpp()
+              assert Path(_paths.gguf_py()) == llama / 'gguf-py'
+              _paths.add_gguf_py()
+              import gguf
+              assert Path(gguf.__file__).is_relative_to(llama / 'gguf-py')
+              assert setup.get_prebuilt(None, {'arch': 89}, 'none') == setup.ROOT / 'engine'
+          """], cwd=root, env=env, check=True, timeout=90)
+          print('PASS: clean venv finds packaged gguf-py and prebuilt engine')
+          runtime = list(engine.glob('cudart64_*.dll'))
+          assert runtime and (engine / 'cublas64_13.dll').is_file() and (engine / 'cublasLt64_13.dll').is_file()
+          import pefile
+          packaged = {p.name.lower() for p in engine.iterdir()}
+          driver_missing = False
+          for binary in list(engine.glob('*.exe')) + list(engine.glob('*.dll')):
+              with pefile.PE(str(binary), fast_load=True) as pe:
+                  assert pe.FILE_HEADER.Machine == 0x8664, f'Not x64: {binary.name}'
+                  pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
+                                                         pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']])
+                  imports = list(getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])) + list(getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', []))
+                  for item in imports:
+                      dll = item.dll.decode('ascii').lower()
+                      if dll.startswith(('api-ms-win-', 'ext-ms-win-')):
+                          continue
+                      if dll in packaged:
+                          continue
+                      if dll in ('nvcuda.dll', 'nvml.dll'):
+                          if not (sysdir / dll).is_file():
+                              driver_missing = True
+                          continue
+                      # CUDA DLLs must never resolve to the runner's installed toolkit.
+                      assert not dll.startswith(('cudart', 'cublas', 'nvrtc', 'nvjitlink')), f'Unbundled CUDA dependency: {dll}'
+                      assert (sysdir / dll).is_file(), f'{binary.name}: missing {dll}'
+              print(f'PASS: PE imports {binary.name}')
+          print('PASS: dependency inspection without CUDA Toolkit in PATH')
+
+          # A valid, tiny GGUF containing one Q2_0 tensor (one 64-value block).
+          # Exercises both shipped binaries on actual data without a model download.
+          fixture = root / 'smoke.gguf'
+          name = b'blk.0.smoke'
+          header = struct.pack('<4sIQQQ', b'GGUF', 3, 1, 0, len(name)) + name
+          header += struct.pack('<IQIQ', 1, 64, 42, 0)
+          header += bytes((-len(header)) % 32)
+          fixture.write_bytes(header + struct.pack('<H', 0x3c00) + bytes([0xe4]) * 16)
+
+          def invoke(name, *args):
+              result = subprocess.run([str(engine / (name + ext)), *map(str, args)],
+                                      cwd=root, env=env, text=True, errors='replace',
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+              print(name, 'exit', result.returncode, result.stdout)
+              return result.returncode, result.stdout
+
+          rc, output = invoke('strata-gguf', fixture)
+          assert rc == 0 and 'tensors 1' in output, 'GGUF reader smoke test failed'
+          rc, output = invoke('strata-dequant', fixture)
+          assert rc == 0 and 'Q2_0 tensors spot-checked: 1' in output and 'symbolic invariant violations: 0 -> PASS' in output, 'Dequant smoke test failed'
+          rc, output = invoke('strata-vision')
+          assert rc == 2 and 'usage: strata-vision' in output, 'Vision executable did not start'
+          print('PASS: GGUF parser, Q2_0 dequantization, CPU vision CLI')
+
+          rc, output = invoke('strata', '--version')
+          if rc == 0 and str(meta['version']) in output:
+              verdict = 'Engine version CLI started successfully.'
+          elif driver_missing and rc in (3221225781, -1073741515):
+              print('::notice::GPU driver library absent on hosted runner. Engine GPU launch/inference must be tested on a real NVIDIA PC.')
+              verdict = 'Not run: NVIDIA driver library absent on hosted runner.'
+          else:
+              rc, output = invoke('strata', '--help')
+              assert rc in (0, 1, 2) and 'usage' in output.lower(), 'Engine CLI failed to start'
+              verdict = 'Engine help CLI started successfully.'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write('## Portable package validation\n\n')
+              summary.write('- SHA-256 manifest, x64 package contents and dependencies: PASS\n')
+              summary.write('- Original setup recognizes and reuses packaged engine: PASS\n')
+              summary.write('- Real GGUF parsing and Q2_0 dequantization: PASS\n')
+              summary.write('- CPU vision CLI launch: PASS\n')
+              summary.write(f'- Engine CLI: {verdict}\n')
+              summary.write('- GPU inference: not tested by standard GitHub-hosted runners.\n')
+          PY
+
+  # Version tags only: archive the validated raw files once, then publish
+  # the ZIP directly as a release asset. No ZIP inside the Actions artifact.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: strata-windows-x64-cuda13
+          path: package
+      - name: Create and verify direct release ZIPs
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+          root = Path('package')
+          manifest = json.loads((root / 'MANIFEST.json').read_text(encoding='utf-8'))
+          files = {f.relative_to(root).as_posix() for f in root.rglob('*') if f.is_file()}
+          assert files == set(manifest) | {'MANIFEST.json'}
+          for name, digest in manifest.items():
+              with (root / name).open('rb') as f:
+                  assert hashlib.file_digest(f, 'sha256').hexdigest() == digest, name
+          dist = Path('dist'); dist.mkdir()
+          # The normal installer consumes the flat engine archive; the standalone archive
+          # contains the original project files with the same engine already installed.
+          def archive(name, entries):
+              target = dist / name
+              with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+                  for path, arcname in sorted(entries):
+                      z.write(path, arcname)
+              with zipfile.ZipFile(target) as z:
+                  assert set(z.namelist()) == {n for _, n in entries} and z.testzip() is None
+              with target.open('rb') as f:
+                  digest = hashlib.file_digest(f, 'sha256').hexdigest()
+              (dist / (target.name + '.sha256')).write_text(f'{digest}  {target.name}\n', encoding='ascii')
+          archive('strata-windows-x64-portable.zip', [(root / name, name) for name in files])
+          archive('strata-windows-x64.zip',
+                  [(root / name, name.removeprefix('engine/')) for name in files if name.startswith('engine/')])
+          PY
+      - name: Publish direct release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd dist
+          sha256sum -c strata-windows-x64*.zip.sha256
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" strata-windows-x64*.zip strata-windows-x64*.zip.sha256
+          else
+            # Tags with a suffix (e.g. hotrod, rc) publish as prereleases.
+            opts=()
+            if [[ "$TAG" == *-* ]]; then opts+=(--prerelease); fi
+            gh release create "$TAG" strata-windows-x64*.zip strata-windows-x64*.zip.sha256 --verify-tag --generate-notes "${opts[@]}"
+          fi
