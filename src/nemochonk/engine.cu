@@ -553,16 +553,14 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
     __shared__ float s_best[32];
     __shared__ int s_id[32];
     __shared__ int s_sel[TOPK];
+    __shared__ int s_miss;
     const int tid = threadIdx.x, nt = blockDim.x;
-    // the latent row: its q8_1 blocks (the grouped up projection reads them) and a copy to pinned host memory
-    // (the CPU misses read it) while the selection runs, so no stream-ordered D2H memcpy node sits between the
-    // router and the experts
+    // Quantize on-device first. The host only needs the latent on a real cache miss.
     {
         const int lane = tid & 31, warp = tid >> 5, nwarp = nt >> 5;
         for (int blk = warp; blk < lat / 32; blk += nwarp) {
             const int i = blk * 32 + lane;
             const float v = d_lat[i];
-            h_lat[i] = v;
             K::q8_1_store_warp(v, q8_lat, i);
         }
     }
@@ -599,9 +597,8 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
         }
         __syncthreads();
     }
-    __threadfence_system();   // every thread's latent copy is visible to the host before the flag
-    __syncthreads();
     if (tid == 0) {
+        s_miss = 0;
         float sum = 0.f;
         for (int k = 0; k < TOPK; ++k) sum += s_prob[s_sel[k]];
         sum = sum > min_sum ? sum : min_sum;
@@ -610,8 +607,17 @@ __global__ void k_route_topk(const float* __restrict__ router, const float* __re
             wts[k] = s_prob[e] / sum * scale;
             up_ptrs[k] = up_tab[e];
             dn_ptrs[k] = dn_tab[e];
+            s_miss |= !up_ptrs[k] || !dn_ptrs[k];
             h_ids[k] = e;
         }
+    }
+    __syncthreads();
+    if (s_miss) {
+        for (int i = tid; i < lat; i += nt) h_lat[i] = d_lat[i];
+        __threadfence_system();
+        __syncthreads();
+    }
+    if (tid == 0) {
         __threadfence_system();
         *(volatile int32_t*)h_flag = 1;
     }
@@ -870,11 +876,23 @@ __global__ void k_gdp_prenorm(float* mixed, float* qscale) {
 __global__ void k_gdp_register(const float* mixed, const float* g, const float* beta, const float* gate,
                                const float* qscale, float* state, float* out, int T) {
     const int h = blockIdx.x, lane = threadIdx.x, r = blockIdx.y * 32 + lane;
-    float* gst = state + ((size_t)h * 64 + r) * 128;
     float st[128];
     __shared__ float key[128];
+    // The persistent state is row-major. Load 32 contiguous values per
+    // lane group, transpose through a padded shared tile, then keep the
+    // original row's 128 values in registers. No reduction/order change.
+    __shared__ float tile[32][33];
+    float* slab = state + ((size_t)h * 64 + blockIdx.y * 32) * 128;
 #pragma unroll
-    for (int j = 0; j < 128; ++j) st[j] = gst[j];
+    for (int k = 0; k < 128; k += 32) {
+#pragma unroll
+        for (int row = 0; row < 32; ++row)
+            tile[row][lane] = slab[row * 128 + k + lane];
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < 32; ++j) st[k + j] = tile[lane][j];
+        __syncwarp();
+    }
     for (int t = 0; t < T; ++t) {
         const float* mix = mixed + (size_t)t * GDP_CH;
         const float d = expf(g[(size_t)t * GDP_G + h]);
@@ -909,7 +927,15 @@ __global__ void k_gdp_register(const float* mixed, const float* g, const float* 
         __syncwarp();
     }
 #pragma unroll
-    for (int j = 0; j < 128; ++j) gst[j] = st[j];
+    for (int k = 0; k < 128; k += 32) {
+#pragma unroll
+        for (int j = 0; j < 32; ++j) tile[lane][j] = st[k + j];
+        __syncwarp();
+#pragma unroll
+        for (int row = 0; row < 32; ++row)
+            slab[row * 128 + k + lane] = tile[row][lane];
+        __syncwarp();
+    }
 }
 
 // Same 64-lane reduction and multiply order as the original GDP kernel.
@@ -2377,13 +2403,13 @@ struct Engine {
     // weight and output pointers, the first row of each matrix and its output stride.
     struct AttnMerge {
         bool ok = false;
-        int type = -1, n_mat = 0, total_rows = 0;
+        int type = -1, n_mat = 0, total_rows = 0, mask = 0;
         void** d_w = nullptr;
         void** d_y = nullptr;
         int32_t* d_woff = nullptr;
         int32_t* d_nout = nullptr;
     };
-    std::vector<AttnMerge> attn_merge;
+    std::vector<std::vector<AttnMerge>> attn_merge;
     bool use_graph = true;
     bool skip_cpu = false;   // --bench-no-cpu: decode timing with the CPU miss work left out (diagnostic)
     std::vector<uint32_t> counts;  // [NL * NE] routing counts (--expert-profile-save)
@@ -2583,7 +2609,7 @@ struct Engine {
         for (int k = 0; k < capacity * TOPK; ++k) p_route_ids[k] = -1;
         for (int k = 0; k < capacity; ++k) p_flags[k] = 0;
         // the attention input projections that can share one launch (same type, n_in = H, i-quant split kernel)
-        attn_merge.assign(NL, AttnMerge{});
+        attn_merge.resize(NL);
         for (int li = 0; li < NL; ++li) {
             const Layer& L = m->layers[li];
             const Mat* ms[4];
@@ -2595,34 +2621,50 @@ struct Engine {
                 ms[0] = &L.aq; ms[1] = &L.ak; ms[2] = &L.av; ms[3] = &L.iq_k;
                 ys[0] = d_dsaq; ys[1] = d_dsak; ys[2] = d_dsav; ys[3] = d_idx;
             }
-            bool ok = K::iq_split_supported(ms[0]->type);
-            for (int i = 1; i < 4 && ok; ++i)
-                ok = ms[i]->type == ms[0]->type && ms[i]->n_in == H && ms[i]->n_out > 0;
-            if (!ok || ms[0]->n_in != H) continue;
-            AttnMerge& am = attn_merge[li];
-            am.ok = true;
-            am.type = ms[0]->type;
-            am.n_mat = 4;
-            int off = 0;
-            void* hw[4];
-            void* hy[4];
-            int32_t hoff[4], hnout[4];
-            for (int i = 0; i < 4; ++i) {
-                hw[i] = const_cast<uint8_t*>(ms[i]->d);
-                hy[i] = ys[i];
-                hoff[i] = off;
-                hnout[i] = ms[i]->n_out;
-                off += ms[i]->n_out;
+            int used = 0;
+            for (int first = 0; first < 4; ++first) {
+                if (used & (1 << first)) continue;
+                const int type = ms[first]->type;
+                if (!K::iq_split_supported(type) || ms[first]->n_in != H) continue;
+                int mask = 0, n = 0, off = 0;
+                void* hw[4];
+                int32_t hoff[4], hnout[4], which[4];
+                for (int i = first; i < 4; ++i) {
+                    if ((used & (1 << i)) || ms[i]->type != type || ms[i]->n_in != H || ms[i]->n_out <= 0)
+                        continue;
+                    which[n] = i;
+                    hw[n] = const_cast<uint8_t*>(ms[i]->d);
+                    hoff[n] = off;
+                    hnout[n] = ms[i]->n_out;
+                    off += ms[i]->n_out;
+                    ++n;
+                    mask |= 1 << i;
+                }
+                if (n < 2) continue;
+                used |= mask;
+                AttnMerge am;
+                am.ok = true;
+                am.type = type;
+                am.n_mat = n;
+                am.total_rows = off;
+                am.mask = mask;
+                // Immutable output pointer tables, one per exact <=8-column
+                // microbatch. No per-layer host transfer or graph update.
+                const int batches = (capacity + TLEGACY - 1) / TLEGACY;
+                std::vector<void*> hy((size_t)batches * n);
+                for (int b = 0; b < batches; ++b)
+                    for (int i = 0; i < n; ++i)
+                        hy[(size_t)b * n + i] = ys[which[i]] + (size_t)b * TLEGACY * hnout[i];
+                am.d_w = dalloc_t<void*>(n);
+                am.d_y = dalloc_t<void*>(hy.size());
+                am.d_woff = dalloc_t<int32_t>(n);
+                am.d_nout = dalloc_t<int32_t>(n);
+                CK(cudaMemcpy(am.d_w, hw, n * sizeof(void*), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(am.d_y, hy.data(), hy.size() * sizeof(void*), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(am.d_woff, hoff, n * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(am.d_nout, hnout, n * sizeof(int32_t), cudaMemcpyHostToDevice));
+                attn_merge[li].push_back(am);
             }
-            am.total_rows = off;
-            am.d_w = dalloc_t<void*>(4);
-            am.d_y = dalloc_t<void*>(4);
-            am.d_woff = dalloc_t<int32_t>(4);
-            am.d_nout = dalloc_t<int32_t>(4);
-            CK(cudaMemcpy(am.d_w, hw, 4 * sizeof(void*), cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(am.d_y, hy, 4 * sizeof(void*), cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(am.d_woff, hoff, 4 * 4, cudaMemcpyHostToDevice));
-            CK(cudaMemcpy(am.d_nout, hnout, 4 * 4, cudaMemcpyHostToDevice));
         }
 
         gdp.resize(NL);
@@ -3242,10 +3284,34 @@ struct Engine {
     // The attention input projections (q, k, v, gate / aq, ak, av, iq_k) in one launch when their types match
     // (AttnMerge); false = the caller runs them separately.
     bool attn_proj_merged(int li, int T) {
-        const AttnMerge& am = attn_merge[li];
-        if (!am.ok || T > TLEGACY) return false;
-        K::iq_mmvq_shared_x(am.type, reinterpret_cast<const void* const*>(am.d_w), am.d_woff, am.d_nout,
-                            reinterpret_cast<float* const*>(am.d_y), am.n_mat, d_q8h, H, am.total_rows, T, stream);
+        const auto& groups = attn_merge[li];
+        if (groups.empty()) return false;
+        // Retain the original diagnostic path; don't replace explicit MMQ.
+        if (!fast_exact && (groups.size() != 1 || groups[0].mask != 15 || T > TLEGACY)) return false;
+        if (T > TLEGACY && prefill_kernel != PrefillKernel::MMVQ) return false;
+        int mask = 0;
+        for (const AttnMerge& am : groups) {
+            mask |= am.mask;
+            for (int c = 0; c < T; c += TLEGACY) {
+                const int n = std::min(TLEGACY, T - c);
+                const uint8_t* q = (const uint8_t*)d_q8h + (size_t)c * (H / 32) * 36;
+                K::iq_mmvq_shared_x(am.type, reinterpret_cast<const void* const*>(am.d_w), am.d_woff, am.d_nout,
+                    reinterpret_cast<float* const*>(am.d_y + (size_t)(c / TLEGACY) * am.n_mat),
+                    am.n_mat, q, H, am.total_rows, n, stream);
+            }
+        }
+        const Layer& L = m->layers[li];
+        const Mat* ms[4];
+        float* ys[4];
+        if (L.attn == 0) {
+            ms[0] = &L.wq; ms[1] = &L.wk; ms[2] = &L.wv; ms[3] = &L.wg;
+            ys[0] = d_q; ys[1] = d_k; ys[2] = d_v; ys[3] = d_gate;
+        } else {
+            ms[0] = &L.aq; ms[1] = &L.ak; ms[2] = &L.av; ms[3] = &L.iq_k;
+            ys[0] = d_dsaq; ys[1] = d_dsak; ys[2] = d_dsav; ys[3] = d_idx;
+        }
+        for (int i = 0; i < 4; ++i)
+            if (!(mask & (1 << i))) mm_q(*ms[i], d_x, d_q8h, T, ys[i]);
         return true;
     }
 
@@ -4551,7 +4617,12 @@ struct Serve {
         E.live.resize(reuse);
         E.live.insert(E.live.end(), ids.begin() + (long)reuse, ids.end());
         bool cancelled = false;
+        const double pp_cpu0 = E.stat_cpu_ms, pp_wait0 = E.stat_sync_ms;
+        const uint64_t pp_hits0 = E.stat_hit, pp_misses0 = E.stat_miss;
         const int64_t processed = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
+            // The last chunk has an async GPU tail/head. Account for it
+            // in prefill, not in the first decode sample.
+            if (done == fresh) CK(cudaStreamSynchronize(E.stream));
             const double ms = ms_since(t0);
             char buf[160];
             std::snprintf(buf, sizeof buf, "PP %lld %lld %.0f %.1f", (long long)done, (long long)fresh, ms,
@@ -4566,6 +4637,10 @@ struct Serve {
         });
         E.live.resize(reuse + (size_t)processed);
         const double prompt_ms = ms_since(t0);
+        const uint64_t pp_hits = E.stat_hit - pp_hits0, pp_misses = E.stat_miss - pp_misses0;
+        const double pp_cpu = E.stat_cpu_ms - pp_cpu0, pp_wait = E.stat_sync_ms - pp_wait0;
+        const double tg_cpu0 = E.stat_cpu_ms, tg_wait0 = E.stat_sync_ms;
+        double sample_wait_ms = 0.;
         int generated = 0;
         std::string finish = cancelled ? "cancel" : "length";
         std::vector<int32_t> reply{ids.back()}; // same penalty window as the other HotRod engines
@@ -4577,7 +4652,9 @@ struct Serve {
                 finish = "cancel";
                 break;
             }
+            const auto sample_start = Clock::now();
             const int tok = E.pick(smp, generated, penalty_prompt ? E.live : reply);
+            sample_wait_ms += ms_since(sample_start);
             char buf[64];
             std::snprintf(buf, sizeof buf, "T %d", tok);
             out(buf);
@@ -4599,6 +4676,14 @@ struct Serve {
         const double decode_ms = ms_since(d0);
         char buf[256];
         const uint64_t hits = E.stat_hit - hits0, misses = E.stat_miss - misses0;
+        std::fprintf(stderr, "nemochonk: request pp=%lld reused=%zu %.1f tok/s cpu=%.2fms route_wait=%.2fms hit=%.1f%%; "
+                     "tg=%d %.1f tok/s cpu=%.2fms/tok route_wait=%.2fms/tok sample+gpu_tail=%.2fms/tok hit=%.1f%%\n",
+                     (long long)processed, reuse, processed * 1000. / std::max(1., prompt_ms),
+                     pp_cpu, pp_wait, pp_hits + pp_misses ? 100. * pp_hits / (pp_hits + pp_misses) : 0.,
+                     generated, generated * 1000. / std::max(1., decode_ms),
+                     (E.stat_cpu_ms - tg_cpu0) / std::max(1, generated),
+                     (E.stat_sync_ms - tg_wait0) / std::max(1, generated),
+                     sample_wait_ms / std::max(1, generated), hits + misses ? 100. * hits / (hits + misses) : 0.);
         std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu %llu %llu", generated, ids.size(), prompt_ms, decode_ms,
                       finish.c_str(), reuse, (unsigned long long)hits, (unsigned long long)(hits + misses));
         E.write_residency(true);

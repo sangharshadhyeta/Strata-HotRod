@@ -33,12 +33,19 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
         i += n;
     }
     const int ng = (int)groups.size();
+    // Token-major miss list: each token's latent activation is identical
+    // for all routed experts. Quantize it once, then share the read-only
+    // Q8_K row across the expert tasks (as the HotRod native pool does).
+    std::vector<int> qrow((size_t)tasks);
+    for (int i = 0; i < tasks; ++i)
+        qrow[i] = i > 0 && tok[i] == tok[i - 1] ? qrow[i - 1] : i;
     if (threads < 1) threads = 1;
 #pragma omp parallel num_threads(threads)
     {
 #pragma omp for schedule(static)
         for (int i = 0; i < tasks; ++i)
-            KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
+            if (qrow[i] == i)
+                KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
 #pragma omp for schedule(dynamic, 1)
         for (int p = 0; p < ng * up_pieces; ++p) {
             const Group g = groups[p / up_pieces];
@@ -48,7 +55,7 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
             float* outs[max_cols];
             for (int j = 0; j < g.n; ++j) {
                 const int i = order[g.start + j];
-                acts[j] = aq + (size_t)i * aq_stride;
+                acts[j] = aq + (size_t)qrow[i] * aq_stride;
                 outs[j] = ff + (size_t)i * nff;
             }
             KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, acts, g.n, outs, r0, r1);
@@ -92,21 +99,17 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
         return;
     }
     const int lat = e.latent, nff = e.ff;
-    const size_t aq_stride = (size_t)(lat / 256) * 73;
     const size_t fq_stride = (size_t)(nff / 256) * 73;
     const int up_chunk = 128;   // rows per (task, chunk) piece of the up projection (4096 x 768 = 32 x 98K weights)
     const int dn_chunk = 48;    // rows per (task, chunk) piece of the down projection (768 x 4096 = 16 x 196K weights)
     const int up_pieces = (nff + up_chunk - 1) / up_chunk;
     const int dn_pieces = (lat + dn_chunk - 1) / dn_chunk;
     if (threads < 1) threads = 1;
-
+    // Singleton token: one shared quantized row, no redundant quantization
+    // or OpenMP barrier before the row-split up projection.
+    KC::q8k_quant_avx2(latent + (size_t)tok[0] * lat, aq, lat);
 #pragma omp parallel num_threads(threads)
     {
-        // 1. Q8_K activations of the latent rows
-#pragma omp for schedule(static)
-        for (int i = 0; i < tasks; ++i) {
-            KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
-        }
         // 2. up projection + relu2, pieces of rows so the experts spread over the pool
 #pragma omp for schedule(dynamic, 1)
         for (int p = 0; p < tasks * up_pieces; ++p) {
@@ -114,7 +117,7 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
             const int r0 = (p % up_pieces) * up_chunk;
             const int r1 = r0 + up_chunk < nff ? r0 + up_chunk : nff;
             const int ex = ids[i];
-            const void* act = aq + (size_t)i * aq_stride;
+            const void* act = aq;
             float* out = ff + (size_t)i * nff;
             KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, &act, 1, &out, r0, r1);
             for (int r = r0; r < r1; ++r) {

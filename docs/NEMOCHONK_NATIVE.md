@@ -429,3 +429,11 @@ python tools/nemo_rebind.py --expert-host ram --profile "$HOME/nemo/nemo-web.str
 ```
 
 Wait for the host expert load to finish before sending a request. RAM placement removes cold file reads for routed experts; it does not guarantee benchmark rates for real prompts. Use a separate web profile to learn real routing instead of replacing a synthetic benchmark profile. Serving saves after the first completed request and then at the configured interval; an idle shutdown no longer overwrites a trained profile with an empty file.
+
+### Real-request utilization and exact scheduling
+
+Nemo keeps its native GDP/DSA arithmetic and uses shared HotRod IQ MMVQ kernels. The exact path groups compatible attention input matrices by quantization type, including prompt microbatches, and uses coalesced state I/O for the GDP register recurrence. Decode avoids writing the latent to mapped host memory for fully resident routes. CPU misses share a single Q8_K latent row per token. No expert is skipped and no sampling setting is changed.
+
+Serving logs one `nemochonk: request pp=...` line per request with fresh/reused tokens, CPU expert time, route wait, cache hit ratios, and decode sample plus pending GPU-tail time. The last prefill GPU work is included in prefill timing. Compare real requests with the same prompt, sampling settings and warmed profile; utilization alone is not throughput. The synthetic `--bench-tg` does not include token selection.
+
+Use `--test-exact-prefill` and `--test-exact-decode` before comparing performance. These tests verify the native baseline, not equivalence to llama.cpp.
