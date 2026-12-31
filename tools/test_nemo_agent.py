@@ -51,6 +51,16 @@ def local():
     a["messages"][1]["content"][0]["content"] = [{"type": "tool_reference", "tool_name": TOOL["name"]}]
     m, tools, _ = anthropic_to_messages(a, preserve_tool_ids=True)
     assert tools[0]["parameters"] == TOOL["parameters"] and "<tools>" not in m[1]["content"]
+    history = {"messages": [{"role": "system", "content": "System A"},
+                            {"role": "developer", "content": "Developer B"},
+                            {"role": "user", "content": "Question"},
+                            {"role": "system", "content": "Late context"}]}
+    m, _, _ = openai_to_messages(history, preserve_tool_ids=True)
+    assert m[0]["role"] == "system" and m[0]["content"] == "System A\n\nDeveloper B", m
+    assert [x["role"] for x in m] == ["system", "user", "user"], m
+    legacy, _, _ = openai_to_messages(history)
+    assert legacy[1]["role"] == "user", legacy
+    print("PASS: leading native system/developer instructions preserved")
     print("PASS: native Mistral fragments, JSON strings, quoted tools, terminal reasoning calls, IDs and deferred schema")
 
 

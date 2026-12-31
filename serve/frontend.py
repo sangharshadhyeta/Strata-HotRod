@@ -541,6 +541,20 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
+def _normalize_history(messages: list[dict], native_mistral: bool = False) -> list[dict]:
+    # Native Mistral accepts a single leading system message. Preserve the
+    # authority of consecutive system/developer instructions rather than
+    # turning the second one into a user turn.
+    if native_mistral:
+        n = 0
+        while n < len(messages) and messages[n].get("role") == "system":
+            n += 1
+        if n > 1:
+            messages = [dict(messages[0], content="\n\n".join(
+                _text_of(m.get("content")) for m in messages[:n]))] + messages[n:]
+    return _env_to_user(_late_system_to_user(messages))
+
+
 def _object_list(value, name: str) -> list[dict]:
     """#460: a request's "messages" (or a message's "tool_calls") as a list of objects.  Some clients send the array
     double-encoded, as a JSON string, which used to be iterated character by character and crashed on m.get: such a
@@ -684,7 +698,7 @@ def openai_to_messages(req: dict, preserve_tool_ids: bool = False) -> tuple[list
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _normalize_history(messages, native_mistral=preserve_tool_ids), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -834,7 +848,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, preserve_tool_i
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _normalize_history(messages, native_mistral=preserve_tool_ids), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser

@@ -5245,7 +5245,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         const int kv_bpt = 8 * (kv_row_bytes(kv_mode, false) + kv_row_bytes(kv_mode, true) + idx_row_bytes(kv_mode));
         std::fprintf(stderr,
                      "nemochonk: KV %.0f MiB %s (context %d, %d B/token), threads %d, %d GPU expert slots per MoE layer%s\n",
-                     (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, threads, E.n_slots,
+                     (double)ctx * kv_bpt / (1 << 20), kv_names[kv_mode], ctx, kv_bpt, E.threads, E.n_slots,
                      profile.empty() ? " (first use)" : " (uniform-equivalent profile budget)");
         std::fprintf(stderr, "nemochonk: expert cache %.1f MiB allocated\n", (double)E.expert_cache_bytes() / (1 << 20));
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
