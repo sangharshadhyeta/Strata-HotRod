@@ -230,6 +230,7 @@
   "pending.takeBack": "Reprendre",
   "pill.connecting": "Connexion…",
   "pill.generating": "Génération · {rate} tok/s",
+  "pill.donorShare": "DeepSeek {experts} experts/token · {weight} % de poids",
   "pill.idle": "Inactif",
   "pill.image": "Génération de l’image…",
   "pill.keyNeeded": "Clé API requise",

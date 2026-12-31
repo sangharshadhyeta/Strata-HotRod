@@ -380,7 +380,9 @@ function render(m) {
     const pct = live.prompt_total ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;
     setPill("reading", pct != null ? tr("pill.readingPct", "Reading prompt · {pct}%", {pct}) : tr("pill.reading", "Reading prompt"));
   } else if (live.state === "generating") {
-    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}));
+    const ds = eng.donor_share;   // donor experts inside the host's layers: shown only while they take part
+    setPill("generating", tr("pill.generating", "Generating · {rate} tok/s", {rate: fmt(live.tok_s, 1)}) +
+            (ds ? " · " + tr("pill.donorShare", "DeepSeek {experts} experts/token · {weight}% weight", {experts: fmt(ds.experts, 1), weight: fmt(ds.weight, 0)}) : ""));
   } else if (live.state === "unloaded") {
     setPill("idle", tr("pill.unloaded", "Unloaded"));
   } else {
@@ -822,6 +824,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
   }
   $("state-label").textContent = label;
+  const share = eng.donor_share;   // donor experts inside the host's layers, shown on the "Model state" line while it writes
+  $("state-donor").hidden = !(share && live.state === "generating");
+  if (share) $("state-donor").textContent = tr("pill.donorShare", "DeepSeek {experts} experts/token · {weight}% weight", {experts: fmt(share.experts, 1), weight: fmt(share.weight, 0)});
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
 

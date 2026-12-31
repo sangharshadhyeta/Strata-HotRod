@@ -238,6 +238,7 @@
   "pending.takeBack": "Забрать",
   "pill.connecting": "Подключение…",
   "pill.generating": "Пишет · {rate} ток/с",
+  "pill.donorShare": "DeepSeek {experts} экспертов/токен · вес {weight}%",
   "pill.idle": "Ожидание",
   "pill.image": "Создаёт изображение…",
   "pill.keyNeeded": "Нужен ключ API",

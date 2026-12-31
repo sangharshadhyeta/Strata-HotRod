@@ -230,6 +230,7 @@
   "pending.takeBack": "پس گرفتن",
   "pill.connecting": "در حال اتصال…",
   "pill.generating": "در حال تولید · {rate} توکن/ثانیه",
+  "pill.donorShare": "DeepSeek {experts} متخصص/توکن · وزن {weight}%",
   "pill.idle": "آماده‌به‌کار",
   "pill.image": "در حال تولید تصویر…",
   "pill.keyNeeded": "کلید API لازم است",

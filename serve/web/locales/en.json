@@ -230,6 +230,7 @@
   "pending.takeBack": "Take back",
   "pill.connecting": "Connecting…",
   "pill.generating": "Generating · {rate} tok/s",
+  "pill.donorShare": "DeepSeek {experts} experts/token · {weight}% weight",
   "pill.idle": "Idle",
   "pill.image": "Generating image…",
   "pill.keyNeeded": "API key needed",

@@ -88,8 +88,8 @@
     S.v.prefill = S.prefill.length ? S.prefill[S.prefill.length - 1] : 0;
     $("rec-decode").textContent = lead("mv-speed");
     $("rec-prefill").textContent = lead("mv-prefill");
-    $("rec-decode-cap").textContent = cap("ms-speed");
-    $("rec-prefill-cap").textContent = cap("ms-prefill");
+    $("rec-decode-cap").textContent = "";                                    // no caption under the counters: only a rewind says something
+    $("rec-prefill-cap").textContent = "";
     const anyRb = S.rb.some((v) => v > 0);                                    // the legend entry shows only once rollback has acted in this window
     for (const el of root.querySelectorAll(".rec__sw--redo, .rec__redo")) el.hidden = !anyRb;
     const rbk = live && live.rollback;                                        // what the engine is doing now, in words, under the decode figure
@@ -97,7 +97,15 @@
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
     root.dataset.state = live.state;
     if (eng) {
-      plate.querySelector(".plate__id").textContent = String(eng.model || "–");
+      // a lower-case model id (qwen4-35b-a3b-heretic-v3-q4kxl) shows its first three parts, so the plate stays on one row;
+      // ids with capitals stay as they are, and the full id is in the tooltip
+      const plateName = (id) => {
+        const t = String(id);
+        if (t !== t.toLowerCase()) return t;
+        return t.split("-").slice(0, 3).map((w, i) => (i === 0 ? w.charAt(0).toUpperCase() + w.slice(1) : w.toUpperCase())).join(" ");
+      };
+      const idEl = plate.querySelector(".plate__id");
+      idEl.textContent = eng.model ? plateName(eng.model) : "–"; idEl.title = String(eng.model || "");
       const dn = plate.querySelector(".plate__donor");                            // a donor model beside this one: "+ name", lit while it writes
       dn.hidden = !(eng.donor && eng.donor.model);
       if (!dn.hidden) { dn.textContent = "+ " + eng.donor.model; dn.dataset.active = eng.donor.active ? "1" : "0"; }

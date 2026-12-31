@@ -230,6 +230,7 @@
   "pending.takeBack": "Retirar",
   "pill.connecting": "Conectando…",
   "pill.generating": "Escrevendo · {rate} tok/s",
+  "pill.donorShare": "DeepSeek {experts} especialistas/token · {weight}% de peso",
   "pill.idle": "Ocioso",
   "pill.image": "Gerando imagem…",
   "pill.keyNeeded": "Falta a chave de API",

@@ -226,6 +226,7 @@
   "pending.takeBack": "取回",
   "pill.connecting": "正在连接…",
   "pill.generating": "生成中 · {rate} tok/s",
+  "pill.donorShare": "DeepSeek {experts} 专家/词元 · 权重 {weight}%",
   "pill.idle": "空闲",
   "pill.image": "正在生成图片…",
   "pill.keyNeeded": "需要 API 密钥",

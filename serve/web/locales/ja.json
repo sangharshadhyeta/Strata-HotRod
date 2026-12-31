@@ -226,6 +226,7 @@
   "pending.takeBack": "取り下げる",
   "pill.connecting": "接続中…",
   "pill.generating": "生成中 · {rate} tok/s",
+  "pill.donorShare": "DeepSeek {experts} エキスパート/トークン · 重み {weight}%",
   "pill.idle": "待機中",
   "pill.image": "画像を生成中…",
   "pill.keyNeeded": "API キーが必要です",
