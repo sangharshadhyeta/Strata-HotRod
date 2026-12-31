@@ -2138,7 +2138,7 @@ struct Engine {
     int chunk_capacity = TDEFAULT;   // allocated rows, independent of diagnostic chunk changes
     bool prompt_fused_q8 = false;    // reuse fused HC input blocks for large prompt batches
     bool prefill_cpu_overlap = true;
-    bool fast_exact = false;
+    bool fast_exact = true;
     PromptCpuWorker prompt_worker;
     double prompt_cpu_ms = 0;
     int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
@@ -4670,7 +4670,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
         bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
         GdpPrefill gdp_prefill = GdpPrefill::Register;
-        bool prefill_cpu_overlap = true, test_q8 = false, fast_exact = false, test_decode_exact = false;
+        bool prefill_cpu_overlap = true, test_q8 = false, fast_exact = true, test_decode_exact = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
@@ -4840,6 +4840,13 @@ int strata::nemochonk::run(int argc, char** argv) {
         if (cache_layout == "profile" && (profile.empty() || expert_slots >= 0))
             throw std::runtime_error("profile expert-cache layout requires --expert-profile and --expert-cache auto");
         std::vector<uint32_t> profile_counts;
+        // A serving profile is persistent: bootstrap without a profile on the
+        // first run, then warm from the last complete saved file. Explicit
+        // --expert-profile remains strict (including when a file is missing).
+        if (serve_mode && profile.empty() && !profile_save.empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(profile_save, ec)) profile = profile_save;
+        }
         if (!profile.empty()) {
             std::string perr;
             if (!Engine::read_profile(profile, profile_counts, perr)) {

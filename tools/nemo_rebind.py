@@ -20,6 +20,9 @@ def main():
     ap.add_argument("--exe", type=Path, default=root / "build" / "strata")
     ap.add_argument("--kv", choices=["f32", "fp16", "int8", "q4_0", "k8v4"])
     ap.add_argument("--reserve", type=int)
+    ap.add_argument("--profile", type=Path, help="Persistent expert profile; existing file is warmed on launch")
+    ap.add_argument("--prefill", choices=["auto", "16", "32", "64", "128"])
+    ap.add_argument("--fast-exact", choices=["on", "off"])
     args = ap.parse_args()
     if args.reserve is not None and args.reserve < 0:
         ap.error("--reserve must be non-negative MiB")
@@ -48,10 +51,27 @@ def main():
         else:
             flags.extend([key, str(value)])
     cfg["exe"] = str(exe)
+    cfg["nemo_exe_override"] = str(exe)  # setup must not silently rebind to an old installed engine
+    cfg["lib_dirs"] = [str(exe.parent)] + [d for d in (cfg.get("lib_dirs") or []) if d != str(exe.parent)]
     if args.kv is not None:
         setarg("--kv", args.kv)
     if args.reserve is not None:
         setarg("--vram-reserve-mib", args.reserve)
+    if args.prefill is not None:
+        setarg("--prefill", args.prefill)
+        if "--chunk" in flags:
+            i = flags.index("--chunk")
+            del flags[i:i+2]
+    if args.fast_exact is not None:
+        setarg("--nemo-fast-exact", args.fast_exact)
+    if args.profile is not None:
+        # Explicitly replacing a previous path, including a deleted /tmp profile.
+        if "--expert-profile" in flags:
+            i = flags.index("--expert-profile")
+            if i + 1 >= len(flags):
+                ap.error("missing config value for --expert-profile")
+            del flags[i:i+2]
+        setarg("--expert-profile-save", args.profile.resolve())
     if "--expert-cache" not in flags and "--expert-slots" not in flags:
         setarg("--expert-cache", "auto")
     backup = path.with_name(path.name + ".pre-nemo-rebind")

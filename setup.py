@@ -5791,6 +5791,17 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     if cfg.get("arch") == "nemochonk":
         if len(cards) != 1:
             fail("NemoChonk currently supports one CUDA GPU", "rerun setup with one --gpu")
+        override = cfg.get("nemo_exe_override")
+        if override:
+            exe = Path(override)
+            if exe.name != EXE or not exe.is_file() or "nemochonk" not in engine_families(exe.parent):
+                fail("the explicitly selected NemoChonk engine is missing or does not support NemoChonk",
+                     "rebuild it and run tools/nemo_rebind.py again; remove nemo_exe_override to use the installed engine")
+            dirs = [str(exe.parent)] + [d for d in (cfg.get("lib_dirs") or []) if d != str(exe.parent)]
+            if cfg.get("exe") != str(exe) or cfg.get("lib_dirs") != dirs:
+                cfg["exe"], cfg["lib_dirs"] = str(exe), dirs
+                write_config(cfg_path, cfg)
+            return cfg
         eng = engine_dir(tk)
         if not (eng / EXE).exists() or "nemochonk" not in engine_families(eng) or not engine_runs_on(cards[0], tk):
             eng = build_engine(cards[0], "none", yes, get_llama_cpp(), toolkit=tk, nemo=True)

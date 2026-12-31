@@ -107,7 +107,7 @@ def options_of(key: str, cfg: dict | None = None) -> list:
         if key == "--kv":
             return [(v, v) for v in ("f32", "fp16", "int8", "q4_0", "k8v4")]
         if key == "--prefill":
-            return [(v, v) for v in ("auto", "auto:16384", "auto:32768", "1", "2", "4", "8")]
+            return [(v, v) for v in ("auto", "auto:16384", "auto:32768", "1", "2", "4", "8", "16", "32", "64", "128")]
     if "write" in s:
         if s["kind"] == "toggle":
             return [(True, "On"), (False, "Off")]
