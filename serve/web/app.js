@@ -942,6 +942,9 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
     detail = "";
   }
   $("state-label").textContent = label;
+  const ds = eng.donor_share;   // donor experts inside the host's layers, shown beside the headline while the host writes
+  $("state-donor").hidden = !(ds && live.state === "generating");
+  if (ds) $("state-donor").textContent = `DeepSeek ${fmt(ds.experts, 1)} experts/token · ${fmt(ds.weight, 0)}% weight`;
   $("state-detail").textContent = detail;
   $("state-bar").style.width = `${pct}%`;
 

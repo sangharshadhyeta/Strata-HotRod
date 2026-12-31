@@ -192,7 +192,7 @@ body { background: var(--st-bg); }
 .rec__read small { grid-row: 2; font: 500 12px var(--st-font-mono); color: var(--st-ink-muted); white-space: nowrap; }   /* "tok/s" stays on one line at 100+ */
 .rec__read > span { grid-column: 1 / -1; grid-row: 1; margin: 0 0 6px; font: 400 17px var(--st-font-display); letter-spacing: .15em; text-transform: uppercase; margin-top: 3px; }
 .rec__read em { grid-row: 3; margin-top: 6px; grid-column: 1 / -1; font: normal 400 12px var(--st-font); color: var(--st-ink-muted); min-height: 1.2em; }
-.rec__read em#rec-donor-share { grid-row: 4; margin-top: 2px; }
+.rec__read em:empty { display: none; }
 .rec__read--red b, .rec__read--red > span { color: var(--candy-hi); }
 .rec__read--teal b, .rec__read--teal > span { color: var(--teal); }
 :root:not([data-theme="dark"]) .rec__read--red b, :root:not([data-theme="dark"]) .rec__read--red > span { color: var(--candy); }
@@ -847,3 +847,7 @@ body::after {
 .chat-empty__chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 12px; }
 .chat-empty__chip { height: 34px; font-size: 15px; letter-spacing: .06em; cursor: default; }
 .chat-empty__chip[data-state="queued"] { border-color: var(--st-warn); }
+
+/* the donor experts' share, on the "Model state" line */
+.donor-chip { padding: 4px 13px; border-radius: 999px; background: linear-gradient(90deg, var(--candy), var(--flame-hi)); color: #fff; text-shadow: 0 1px 2px rgba(20, 10, 6, .55); font: 600 15px var(--st-font); letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.donor-chip[hidden] { display: none; }
