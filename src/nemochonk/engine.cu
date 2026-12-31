@@ -81,6 +81,14 @@ constexpr int DSA_TILES = IDX_TOPK / DSA_TILE;
 constexpr int TDEFAULT = 32;   // existing automatic prompt microbatch
 constexpr int TMAX = 128;      // explicit larger MMVQ batches; projection launches still take <=8 rows
 constexpr int TLEGACY = 8;
+enum class GdpPrefill { Legacy, Tiled, Register };
+const char* gdp_name(GdpPrefill mode) {
+    switch (mode) {
+        case GdpPrefill::Tiled: return "tiled";
+        case GdpPrefill::Register: return "register";
+        default: return "legacy";
+    }
+}
 
 // One prompt policy for native Nemo; MMVQ and MMQ are the shared HotRod kernels.
 // Keep the verified exact microbatch path by default. The selective tensor-core
@@ -731,6 +739,94 @@ __global__ void k_gdp(const float* mixed, const float* g, const float* beta, con
     }
     if (i < ROWS)
         for (int j = 0; j < 128; ++j) gst[(size_t)r * 128 + j] = st[j][i];
+}
+
+// Normalization is independent of recurrent state. Do all token/group keys
+// in parallel, preserving the legacy 64-lane reduction and scale order.
+// Keys in mixed are consumed only by the recurrence. Query normalization
+// retains the raw q and stores its scale separately, as in k_gdp.
+__global__ void k_gdp_prenorm(float* mixed, float* qscale) {
+    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    float* mix = mixed + (size_t)t * GDP_CH;
+    __shared__ float red[64];
+    for (int step = 0; step < GDP_R; ++step) {
+        float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
+        float s = 0.f;
+        for (int j = i; j < 128; j += 64) {
+            const float v = ks[j];
+            s += v * v;
+        }
+        red[i] = s;
+        __syncthreads();
+        for (int off = 32; off > 0; off >>= 1) {
+            if (i < off) red[i] += red[i + off];
+            __syncthreads();
+        }
+        const float kn = rsqrtf(red[0] + 1e-6f);
+        for (int j = i; j < 128; j += 64) ks[j] *= kn;
+        __syncthreads();
+    }
+    const float* qs = mix + h * 128;
+    float s = 0.f;
+    for (int j = i; j < 128; j += 64) {
+        const float v = qs[j];
+        s += v * v;
+    }
+    red[i] = s;
+    __syncthreads();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (i < off) red[i] += red[i + off];
+        __syncthreads();
+    }
+    if (i == 0) qscale[(size_t)t * GDP_G + h] = rsqrtf(red[0] + 1e-6f) * rsqrtf((float)128);
+}
+
+// One warp owns 32 independent state rows. Keep the 128 state values of
+// each row in registers across the prompt. Unroll only the state dimension;
+// token and Householder update order, dot order and gate math remain unchanged.
+__global__ void k_gdp_register(const float* mixed, const float* g, const float* beta, const float* gate,
+                               const float* qscale, float* state, float* out, int T) {
+    const int h = blockIdx.x, lane = threadIdx.x, r = blockIdx.y * 32 + lane;
+    float* gst = state + ((size_t)h * 64 + r) * 128;
+    float st[128];
+    __shared__ float key[128];
+#pragma unroll
+    for (int j = 0; j < 128; ++j) st[j] = gst[j];
+    for (int t = 0; t < T; ++t) {
+        const float* mix = mixed + (size_t)t * GDP_CH;
+        const float d = expf(g[(size_t)t * GDP_G + h]);
+#pragma unroll
+        for (int j = 0; j < 128; ++j) st[j] *= d;
+        for (int step = 0; step < GDP_R; ++step) {
+            const float* ks = mix + H + ((size_t)step * GDP_G + h) * 128;
+#pragma unroll
+            for (int j = lane; j < 128; j += 32) key[j] = ks[j];
+            __syncwarp();
+            const float* vs = mix + 12288 + ((size_t)step * GDP_G + h) * 64;
+            const float b = beta[(size_t)t * 72 + (size_t)step * GDP_G + h];
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < 128; ++j) dot += st[j] * key[j];
+            const float delta = b * (vs[r] - dot);
+#pragma unroll
+            for (int j = 0; j < 128; ++j) st[j] += delta * key[j];
+            __syncwarp();
+        }
+        const float* qs = mix + h * 128;
+#pragma unroll
+        for (int j = lane; j < 128; j += 32) key[j] = qs[j];
+        __syncwarp();
+        float o = 0.f;
+#pragma unroll
+        for (int j = 0; j < 128; ++j) o += st[j] * key[j];
+        o *= qscale[(size_t)t * GDP_G + h];
+        const float gt = gate[(size_t)t * 1536 + h * 64 + r];
+        o *= gt / (1.f + expf(-gt));
+        out[(size_t)t * 1536 + h * 64 + r] = o;
+        __syncwarp();
+    }
+#pragma unroll
+    for (int j = 0; j < 128; ++j) gst[j] = st[j];
 }
 
 // Same 64-lane reduction and multiply order as the original GDP kernel.
@@ -1927,7 +2023,7 @@ struct Engine {
     float* d_scores = nullptr;
     float *d_dsa_partial = nullptr, *d_dsa_stats = nullptr;
     bool split_dsa = true;
-    bool tiled_gdp = false; // opt-in until exact parity is verified; decode is unchanged
+    GdpPrefill gdp_prefill = GdpPrefill::Legacy; // decode stays on the legacy recurrence
     PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
     bool mmq_diagnostic = false; // allocate both scratch paths for parity and matrix tests
     std::unique_ptr<MMQ::Context> mmq_ctx;
@@ -2030,9 +2126,7 @@ struct Engine {
     // Prompt-chunk GPU experts: the chunk's T*10 selections grouped by expert (m distinct resident experts, up
     // to TMAX columns each): up/dn pointers, per-expert column count, activation rows (tokens for the up, compact
     // rows of d_ff/d_q8ff for the down) and destination rows in d_parts (t*10 + k).
-    static constexpr int kGmCols = 16;  // metadata stride; legacy launches still use 8
-    int expert_group_width = TLEGACY;
-    uint64_t stat_exp_groups = 0, stat_exp_wide_groups = 0;
+    static constexpr int kGmCols = TLEGACY;
     void **d_gm_up = nullptr, **d_gm_dn = nullptr;
     int32_t *d_gm_ncols = nullptr, *d_gm_acol = nullptr, *d_gm_row = nullptr, *d_gm_dst = nullptr;
     void **p_gm_up = nullptr, **p_gm_dn = nullptr;
@@ -2890,6 +2984,7 @@ struct Engine {
     }
 
     void gdp_layer(const Layer& L, int li, int T, bool x_q8_ready = false) {
+        const auto proj_span = pp_begin();
         if (!x_q8_ready) quant(d_x, H, T, d_q8h);
         if (!attn_proj_merged(li, T)) {
             mm_q(L.wq, d_x, d_q8h, T, d_q);
@@ -2899,10 +2994,20 @@ struct Engine {
         }
         mm(L.walpha, d_x, T, d_alpha);
         mm(L.wbeta, d_x, T, d_beta);
+        pp_end(proj_span, "GDP input projections");
+        const auto conv_span = pp_begin();
         k_gdp_gb_conv<<<(GDP_CH + 255) / 256, 256, 0, stream>>>(d_q, d_k, d_v, L.conv, gdp[li].conv, d_mix, d_alpha,
                                                                 d_beta, L.ssm_dt, L.ssm_a, d_g, d_beta, T, m->decay_min,
                                                                 m->has_dmin ? 1 : 0);
-        if (T > 1 && tiled_gdp) {
+        pp_end(conv_span, "GDP convolution");
+        const auto rec_span = pp_begin();
+        if (T > 1 && gdp_prefill == GdpPrefill::Register) {
+            // d_alpha is no longer needed after the convolution and fits qscale.
+            k_gdp_prenorm<<<dim3(GDP_G, T), 64, 0, stream>>>(d_mix, d_alpha);
+            k_gdp_register<<<dim3(GDP_G, 2), 32, 0, stream>>>(d_mix, d_g, d_beta, d_gate, d_alpha,
+                                                             gdp[li].state, d_gdp, T);
+            k_gdp_rms<<<dim3(GDP_G, T), 64, 0, stream>>>(d_gdp, L.ssm_norm, m->eps_rms);
+        } else if (T > 1 && gdp_prefill == GdpPrefill::Tiled) {
             k_gdp<16><<<dim3(GDP_G, 4), 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm,
                                                               gdp[li].state, d_gdp, T, m->eps_rms);
             k_gdp_rms<<<dim3(GDP_G, T), 64, 0, stream>>>(d_gdp, L.ssm_norm, m->eps_rms);
@@ -2910,7 +3015,10 @@ struct Engine {
             k_gdp<64><<<GDP_G, 64, 0, stream>>>(d_mix, d_g, d_beta, d_gate, L.ssm_norm,
                                                       gdp[li].state, d_gdp, T, m->eps_rms);
         }
+        pp_end(rec_span, "GDP recurrence");
+        const auto out_span = pp_begin();
         mm(L.wo, d_gdp, T, d_u);
+        pp_end(out_span, "GDP output projection");
     }
 
     void dsa_attention(int li, int T, const int32_t* ids) {
@@ -3229,7 +3337,7 @@ struct Engine {
         prime_prompt_slots(li, h_route_ids.data(), T * TOPK);
         const bool use_mmq = expert_mmq(prefill_kernel) && T >= 16 && can_mmq(L.up_exps.type, FF, LAT, true) &&
                                          can_mmq(L.down_exps.type, LAT, FF, true);
-        const int group_cap = use_mmq ? TDEFAULT : expert_group_width;
+        const int group_cap = use_mmq ? TDEFAULT : TLEGACY;
         int exp_idx[NE], gpu_group[TOPK * TMAX];
         for (int e = 0; e < NE; ++e) exp_idx[e] = -1;
         std::fill(gpu_group, gpu_group + TMAX * TOPK, -1);
@@ -3266,8 +3374,8 @@ struct Engine {
         if (ng_exp > 0 && use_mmq) {
             moe_mmq_groups(L, li, T, ng_exp, exp_ncols, exp_slot, gpu_group);
         } else if (ng_exp > 0) {
-            static constexpr int nbuckets = 6;
-            static const int bwidth[nbuckets] = {1, 2, 3, 4, 8, 16};
+            static constexpr int nbuckets = 5;
+            static const int bwidth[nbuckets] = {1, 2, 3, 4, 8};
             int bstart[nbuckets], bcount[nbuckets], pos_of[TOPK * TMAX], col_fill[TOPK * TMAX];
             int cur = 0;
             for (int b = 0; b < nbuckets; ++b) {
@@ -3283,8 +3391,6 @@ struct Engine {
                     }
                 }
             }
-            stat_exp_groups += ng_exp;
-            stat_exp_wide_groups += bcount[nbuckets - 1];
             for (int y = 0; y < ng_exp; ++y) {
                 col_fill[y] = 0;
                 const int ny = pos_of[y];
@@ -3576,14 +3682,14 @@ struct Engine {
         }
         for (int li = 0; li < NL; ++li) {
             const Layer& L = m->layers[li];
-            const auto attn_span = pp_begin();
+            const auto attn_span = L.attn == 0 ? nullptr : pp_begin();
             hc_read_q8(L.hc_attn_read, L.attn_norm, d_x, d_q8h, T);
             if (L.attn == 0)
                 gdp_layer(L, li, T, true);
             else
                 dsa_layer(L, li, T, pos0, true);
             hc_write(L.hc_attn_mix, L.hc_attn_write, d_u, T);
-            pp_end(attn_span, L.attn == 0 ? "GDP attention" : "DSA attention");
+            pp_end(attn_span, "DSA attention");
             if (L.ffn != 0) {
                 hc_read_q8(L.hc_ffn_read, L.ffn_norm, d_x, d_q8h, T);
                 if (L.ffn == 1) {
@@ -4271,9 +4377,9 @@ int strata::nemochonk::run(int argc, char** argv) {
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
         bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
-        bool tiled_gdp = false;
+        GdpPrefill gdp_prefill = GdpPrefill::Legacy;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
-        int bench_prefix = 0, expert_group_width = TLEGACY;
+        int bench_prefix = 0;
         std::vector<int32_t> ids;
         int predict = 32, bench_tg = 0, bench_pp = 0, bench_warmup = 1, bench_gpu = 0;
         for (int i = 1; i < argc; ++i) {
@@ -4292,9 +4398,10 @@ int strata::nemochonk::run(int argc, char** argv) {
                 prefill_kernel = parse_prefill_kernel(val());
             } else if (a == "--gdp-prefill") {
                 const auto v = val();
-                if (v == "tiled") tiled_gdp = true;
-                else if (v == "legacy") tiled_gdp = false;
-                else throw std::runtime_error("--gdp-prefill must be tiled or legacy");
+                if (v == "register") gdp_prefill = GdpPrefill::Register;
+                else if (v == "tiled") gdp_prefill = GdpPrefill::Tiled;
+                else if (v == "legacy") gdp_prefill = GdpPrefill::Legacy;
+                else throw std::runtime_error("--gdp-prefill must be register, tiled or legacy");
             } else if (a == "--chunk") {
                 chunk = std::stoi(val());
             } else if (a == "--pool-workers" || a == "-t" || a == "--threads") {
@@ -4321,11 +4428,6 @@ int strata::nemochonk::run(int argc, char** argv) {
                 if (v == "ram") ram_experts = true;
                 else if (v == "mmap") ram_experts = false;
                 else throw std::runtime_error("--expert-host must be mmap or ram");
-            }
-            else if (a == "--expert-group-width") {
-                expert_group_width = std::stoi(val());
-                if (expert_group_width != 8 && expert_group_width != 16)
-                    throw std::runtime_error("--expert-group-width must be 8 or 16");
             }
             else if (a == "--bench-prefix") bench_prefix = std::stoi(val());
             else if (a == "--expert-cache-layout") {
@@ -4423,9 +4525,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.split_dsa = split_dsa;
         E.prefill_kernel = prefill_kernel;
         E.mmq_diagnostic = (test_prefill && !test_exact) || test_products;
-        E.tiled_gdp = tiled_gdp;
+        E.gdp_prefill = gdp_prefill;
         E.prompt_fused_q8 = chunk_rows > TDEFAULT;
-        E.expert_group_width = expert_group_width;
         E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -4456,8 +4557,8 @@ int strata::nemochonk::run(int argc, char** argv) {
         std::fprintf(stderr, "nemochonk: expert cache policy %s, DSA attention %s, prefill %s:%d\n",
                      adaptive_cache ? "adaptive" : "lru", split_dsa ? "split" : "legacy",
                      prefill_name(prefill_kernel), chunk_rows);
-        std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched, prompt capacity %d, fused Q8 %s, expert group width %d\n",
-                     tiled_gdp ? "tiled" : "legacy", E.chunk_capacity, E.prompt_fused_q8 ? "on" : "off", E.expert_group_width);
+        std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched, prompt capacity %d, fused Q8 %s\n",
+                     gdp_name(gdp_prefill), E.chunk_capacity, E.prompt_fused_q8 ? "on" : "off");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -4472,46 +4573,43 @@ int strata::nemochonk::run(int argc, char** argv) {
             std::vector<int32_t> prompt((size_t)std::min(ctx, 160));
             for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (int32_t)((i * 37) % 997);
             E.prefill_kernel = PrefillKernel::MMVQ;
-            E.tiled_gdp = false;
+            E.gdp_prefill = GdpPrefill::Legacy;
             E.prompt_fused_q8 = false;
-            E.expert_group_width = TLEGACY;
             E.chunk_max = TLEGACY;
             E.reset();
             E.process(prompt.data(), prompt.size(), nullptr);
             E.finish_admissions();
             E.freeze_slots = true;
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
-            auto compare_run = [&](int chunk, PrefillKernel kernel, bool tiled, bool fused, int group_width) {
+            auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused) {
                 E.prefill_kernel = kernel;
-                E.tiled_gdp = tiled;
+                E.gdp_prefill = gdp;
                 E.prompt_fused_q8 = fused;
-                E.expert_group_width = group_width;
                 E.chunk_max = chunk;
                 E.reset();
                 E.stat_mmq_dense = E.stat_mmq_expert = 0;
-                E.stat_exp_groups = E.stat_exp_wide_groups = 0;
                 E.stat_hit = E.stat_miss = 0;
                 E.process(prompt.data(), prompt.size(), nullptr);
                 E.copy_logits_host();
                 return E.h_logits;
             };
-            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, false, false, TLEGACY);
-            struct Variant { const char* name; int chunk; PrefillKernel kernel; bool tiled; bool fused = false; int group_width = TLEGACY; };
-            const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,false},
-                {"mmvq-legacy",32,PrefillKernel::MMVQ,false},
-                {"mmvq-fused",32,PrefillKernel::MMVQ,false,true},
-                {"mmvq-large",64,PrefillKernel::MMVQ,false,true},
-                {"mmvq-group16",64,PrefillKernel::MMVQ,false,true,16},
-                {"mmvq-large",128,PrefillKernel::MMVQ,false,true},
-                {"mmvq-tiled",8,PrefillKernel::MMVQ,true}, {"mmvq-tiled",32,PrefillKernel::MMVQ,true},
-                {"mmq-iq",32,PrefillKernel::IQDense,true}, {"mmq-ffn",32,PrefillKernel::FFN,true},
-                {"mmq-dense",32,PrefillKernel::Dense,true}, {"mmq-expert",32,PrefillKernel::Expert,true},
-                {"mmq",32,PrefillKernel::MMQ,true}};
+            const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, GdpPrefill::Legacy, false);
+            struct Variant { const char* name; int chunk; PrefillKernel kernel; GdpPrefill gdp; bool fused = false; };
+            const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,GdpPrefill::Legacy},
+                {"mmvq-legacy",32,PrefillKernel::MMVQ,GdpPrefill::Legacy},
+                {"mmvq-fused",32,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
+                {"mmvq-large",64,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
+                {"mmvq-register",64,PrefillKernel::MMVQ,GdpPrefill::Register,true},
+                {"mmvq-large",128,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
+                {"mmvq-tiled",8,PrefillKernel::MMVQ,GdpPrefill::Tiled}, {"mmvq-tiled",32,PrefillKernel::MMVQ,GdpPrefill::Tiled},
+                {"mmq-iq",32,PrefillKernel::IQDense,GdpPrefill::Tiled}, {"mmq-ffn",32,PrefillKernel::FFN,GdpPrefill::Tiled},
+                {"mmq-dense",32,PrefillKernel::Dense,GdpPrefill::Tiled}, {"mmq-expert",32,PrefillKernel::Expert,GdpPrefill::Tiled},
+                {"mmq",32,PrefillKernel::MMQ,GdpPrefill::Tiled}};
             bool exact_ok = true;
             for (const auto& v : variants) {
                 if (v.chunk > E.chunk_capacity || v.chunk > (int)prompt.size()) continue;
                 if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
-                const auto got = compare_run(v.chunk, v.kernel, v.tiled, v.fused, v.group_width);
+                const auto got = compare_run(v.chunk, v.kernel, v.gdp, v.fused);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {
@@ -4527,12 +4625,11 @@ int strata::nemochonk::run(int argc, char** argv) {
                 int overlap = 0;
                 for (int id : a) if (std::find(b.begin(), b.end(), id) != b.end()) ++overlap;
                 std::fprintf(stderr, "prefill-parity %s:%d vs mmvq:%d: top1 %d/%d, top5 overlap %d/5, "
-                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu; groups16=%llu/%llu; hits=%llu misses=%llu\n",
+                             "max_abs=%g rel_rmse=%g cosine=%.8f; dense MMQ %llu expert MMQ %llu; hits=%llu misses=%llu\n",
                              v.name, v.chunk, TLEGACY, a[0], b[0], overlap, max_abs,
                              std::sqrt(diff2 / std::max(1e-30, norm2)),
                              dot / std::sqrt(std::max(1e-30, norm2 * got2)),
                              (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
-                             (unsigned long long)E.stat_exp_wide_groups, (unsigned long long)E.stat_exp_groups,
                              (unsigned long long)E.stat_hit, (unsigned long long)E.stat_miss);
             }
             std::fprintf(stderr, "prefill-parity exact MMVQ %s\n", exact_ok ? "PASS" : "FAIL");
@@ -4559,7 +4656,6 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.stat_hit = 0;
             E.stat_miss = 0;
             E.stat_mmq_dense = E.stat_mmq_expert = 0;
-            E.stat_exp_groups = E.stat_exp_wide_groups = 0;
             std::vector<int32_t> toks((size_t)bench_pp, 1);
             if (pp_varied)
                 for (size_t i = 0; i < toks.size(); ++i) toks[i] = 1 + (int32_t)((i * 37) % 997);
@@ -4575,9 +4671,8 @@ int strata::nemochonk::run(int argc, char** argv) {
                          (unsigned long long)E.stat_admits.load(), E.stat_drain_ms,
                          (unsigned long long)E.stat_hit, (unsigned long long)tot,
                          tot ? 100.0 * (double)E.stat_hit / (double)tot : 0.0);
-            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu, groups16=%llu/%llu\n",
-                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert,
-                         (unsigned long long)E.stat_exp_wide_groups, (unsigned long long)E.stat_exp_groups);
+            std::fprintf(stderr, "bench-pp kernels: dense MMQ %llu, expert MMQ products %llu\n",
+                         (unsigned long long)E.stat_mmq_dense, (unsigned long long)E.stat_mmq_expert);
             if (pp_profile) E.pp_report();
             finish();
             return 0;

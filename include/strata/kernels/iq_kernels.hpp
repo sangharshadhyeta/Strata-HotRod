@@ -38,7 +38,7 @@ void iq_grouped(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, fl
 /// Grouped experts with several activation columns per expert (a prompt chunk): expert y (w_ptrs[y]) is applied
 /// to ncols[y] (1..nc) activation rows, column c at x_q8_1 + acol[y*col_stride + c] * x_row_blocks blocks, and
 /// written to y rows dst[y*col_stride + c].  Each weight row is decoded once and applied to all the expert's
-/// columns; `nc` (1, 2, 3, 4, 8 or 16) is the column width of this launch (the caller buckets experts by ncols).
+/// columns; `nc` (1, 2, 3, 4 or 8) is the column width of this launch (the caller buckets experts by ncols).
 void iq_grouped_multi(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y,
                       const int32_t* ncols, const int32_t* acol, const int32_t* dst, int col_stride, int n_in,
                       int n_out, int n_experts, int x_row_blocks, int nc, void* stream);

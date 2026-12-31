@@ -3803,7 +3803,6 @@ void launch_grouped_multi(bool sub8, dim3 grid, dim3 grid8, cudaStream_t s, cons
             case 2: grouped_mmvq_multi_sub8_kernel<TY, 2><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             case 3: grouped_mmvq_multi_sub8_kernel<TY, 3><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             case 4: grouped_mmvq_multi_sub8_kernel<TY, 4><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
-            case 16: grouped_mmvq_multi_sub8_kernel<TY, 16><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             default: grouped_mmvq_multi_sub8_kernel<TY, 8><<<grid8, 128, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
         }
     } else {
@@ -3813,7 +3812,6 @@ void launch_grouped_multi(bool sub8, dim3 grid, dim3 grid8, cudaStream_t s, cons
             case 2: grouped_mmvq_multi_kernel<TY, 2><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             case 3: grouped_mmvq_multi_kernel<TY, 3><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             case 4: grouped_mmvq_multi_kernel<TY, 4><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
-            case 16: grouped_mmvq_multi_kernel<TY, 16><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
             default: grouped_mmvq_multi_kernel<TY, 8><<<grid, block, 0, s>>>(W, rb, X, y, ncols, acol, dst, col_stride, n_in, n_out, x_row_blocks); break;
         }
     }
