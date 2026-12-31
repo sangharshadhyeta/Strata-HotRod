@@ -7,27 +7,27 @@ Files: <a href="https://huggingface.co/lombalo/Qwen4-35B-A3B-HotRod-Draft-Vocab"
 </tr>
 <tr>
 <td width="110" align="center"><a href="https://github.com/jonotonfoto"><img src="https://github.com/jonotonfoto.png?size=200" width="90" alt="jonotonfoto"></a><br><sub><b>jonotonfoto</b></sub></td>
-<td><b>Long agent sessions and Windows</b><br>
-Opt-in speed fixes for long sessions, a memory plan for prompt reading, two server bug fixes, Windows build fixes and a one-click updater.<br>
-<a href="https://github.com/jonotonfoto/Strata-HotRod">Their fork</a></td>
+<td><b>Long agent sessions and prompt reading</b><br>
+Measured by jonotonfoto on a 16 GB card under Windows with Qwen3.8: after three context compactions decode held at 60.2 tok/s with their opt-in switches vs 38.0 without, and a cold 90K-token prompt was read in 96.4 s vs 137.1 s.<br>
+Files: <a href="https://github.com/jonotonfoto/Strata-HotRod">their fork</a> (you may test them)</td>
 </tr>
 <tr>
 <td width="110" align="center"><a href="https://github.com/adrianhoehne"><img src="https://github.com/adrianhoehne.png?size=200" width="90" alt="adrianhoehne"></a><br><sub><b>adrianhoehne</b></sub></td>
 <td><b>A second GPU as a shelf for experts</b><br>
-Measured by adrianhoehne on an RTX 3060 with a second card: a cold 95K-token prompt went from 325 s to 293 s.<br>
-<a href="https://github.com/adrianhoehne/Strata-HotRod/commit/ca0d7fdc5">The commit</a></td>
+Measured by adrianhoehne on an RTX 3060 plus a second card that only holds experts: a cold 95K-token prompt was read in 293 s vs 325 s, with the second card carrying half of the experts that did not fit in RAM.<br>
+Files: <a href="https://github.com/adrianhoehne/Strata-HotRod/commit/ca0d7fdc5">the commit</a> (you may test it)</td>
 </tr>
 <tr>
 <td width="110" align="center"><a href="https://github.com/crhy"><img src="https://github.com/crhy.png?size=200" width="90" alt="crhy"></a><br><sub><b>crhy</b></sub></td>
 <td><b>Faster prompt reading and CPU decode</b><br>
-One merged Q/K/V projection for prompt reading, and one-token CPU expert windows decoded once.<br>
-<a href="https://github.com/crhy/Strata-HotRod/tree/ab02-qkv-fusion">The branch</a></td>
+The three Q/K/V projections of prompt reading merged into one GPU product, with a switch to compare against the old path, and one-token CPU expert windows decoded once, bit-identical to ggml.<br>
+Files: <a href="https://github.com/crhy/Strata-HotRod/tree/ab02-qkv-fusion">the branch</a> (you may test it)</td>
 </tr>
 <tr>
 <td width="110" align="center"><a href="https://github.com/phzfi"><img src="https://github.com/phzfi.png?size=200" width="90" alt="phzfi"></a><br><sub><b>phzfi</b></sub></td>
 <td><b>Sparse prompt reading (research prototype)</b><br>
-Reads long prompts sparsely, with a feasibility study.<br>
-<a href="https://github.com/phzfi/phz-strata-mithril/tree/phz-strata-mithril">The branch</a></td>
+A small draft model scores chunks of a cold prompt and the large model reads only the best ones. phzfi estimates about 1.1 to 1.2x at 45K tokens; it is built but not yet run on a GPU.<br>
+Files: <a href="https://github.com/phzfi/phz-strata-mithril/tree/phz-strata-mithril">the branch</a> (you may test it)</td>
 </tr>
 </table>
 
