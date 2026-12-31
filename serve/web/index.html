@@ -125,6 +125,7 @@
       <div class="st-card state-card">
         <div class="state-card__head">
           <span class="card-title">Model state</span>
+          <span class="donor-chip" id="state-donor" hidden></span>
           <span class="badges" id="state-badges">
             <span class="st-badge" data-s="idle">Idle</span>
             <span class="st-badge" data-s="unloaded">Unloaded</span>
@@ -133,7 +134,6 @@
             <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
             <span class="st-badge st-badge--error" data-s="error">Error</span>
           </span>
-          <span class="donor-chip" id="state-donor" hidden></span>
         </div>
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
