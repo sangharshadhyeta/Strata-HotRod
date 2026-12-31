@@ -5,6 +5,42 @@
 Measured by lombalo on an 8 GB card, Persian generation: 96.7 tok/s with 32K tokens vs 89.1 with the full vocabulary, draft head VRAM 52.5 vs 245.5 MiB.<br>
 Files: <a href="https://huggingface.co/lombalo/Qwen4-35B-A3B-HotRod-Draft-Vocab">Qwen4-35B-A3B-HotRod-Draft-Vocab</a> (you may test them)</td>
 </tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/jonotonfoto"><img src="https://github.com/jonotonfoto.png?size=200" width="90" alt="jonotonfoto"></a><br><sub><b>jonotonfoto</b></sub></td>
+<td><b>Long agent sessions and Windows</b><br>
+Opt-in speed fixes for long sessions, a memory plan for prompt reading, two server bug fixes, Windows build fixes and a one-click updater.<br>
+<a href="https://github.com/jonotonfoto/Strata-HotRod">Their fork</a></td>
+</tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/adrianhoehne"><img src="https://github.com/adrianhoehne.png?size=200" width="90" alt="adrianhoehne"></a><br><sub><b>adrianhoehne</b></sub></td>
+<td><b>A second GPU as a shelf for experts</b><br>
+Measured by adrianhoehne on an RTX 3060 with a second card: a cold 95K-token prompt went from 325 s to 293 s.<br>
+<a href="https://github.com/adrianhoehne/Strata-HotRod/commit/ca0d7fdc5">The commit</a></td>
+</tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/crhy"><img src="https://github.com/crhy.png?size=200" width="90" alt="crhy"></a><br><sub><b>crhy</b></sub></td>
+<td><b>Faster prompt reading and CPU decode</b><br>
+One merged Q/K/V projection for prompt reading, and one-token CPU expert windows decoded once.<br>
+<a href="https://github.com/crhy/Strata-HotRod/tree/ab02-qkv-fusion">The branch</a></td>
+</tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/phzfi"><img src="https://github.com/phzfi.png?size=200" width="90" alt="phzfi"></a><br><sub><b>phzfi</b></sub></td>
+<td><b>Sparse prompt reading (research prototype)</b><br>
+Reads long prompts sparsely, with a feasibility study.<br>
+<a href="https://github.com/phzfi/phz-strata-mithril/tree/phz-strata-mithril">The branch</a></td>
+</tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/Julius-S-Prog"><img src="https://github.com/Julius-S-Prog.png?size=200" width="90" alt="Julius-S-Prog"></a><br><sub><b>Julius-S-Prog</b></sub></td>
+<td><b>Windows build fix</b><br>
+The automatic resident budget sizes itself and the native router compiles.<br>
+<a href="https://github.com/Julius-S-Prog/Strata-HotRod/commit/34716c764">The commit</a></td>
+</tr>
+<tr>
+<td width="110" align="center"><a href="https://github.com/qwertie"><img src="https://github.com/qwertie.png?size=200" width="90" alt="qwertie"></a><br><sub><b>qwertie</b></sub></td>
+<td><b>HIP build on Windows (merged)</b><br>
+Tested on a Strix Halo.<br>
+<a href="https://github.com/sangharshadhyeta/Strata-HotRod/pull/20">Pull request #20</a></td>
+</tr>
 </table>
 
 <p align="center"><i> Next: QDH - Qwen4-35B at full speed, with a stronger model's experts brought in only where they add quality, when Qwen4 Air comes (work so far: living-model branch).</i></p>
