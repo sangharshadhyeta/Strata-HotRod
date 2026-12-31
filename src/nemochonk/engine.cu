@@ -390,6 +390,54 @@ __global__ void k_f32mm(const float* w, const float* x, float* y, int n_in, int 
         for (int c = 0; c < ncols; ++c) y[(size_t)c * n_out + r] = sh[c][0];
 }
 
+// Same FP32 product and reduction tree; reuse weights across up to 16 rows.
+template<int NC>
+__global__ void k_f32mm_wide(const float* w, const float* x, float* y, int n_in, int n_out, int ncols) {
+    __shared__ float sh[NC][256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    float acc[NC] = {};
+    const float* wr = w + (size_t)r * n_in;
+    if ((n_in & 3) == 0) {
+        const int n4 = n_in >> 2;
+        const float4* wr4 = reinterpret_cast<const float4*>(wr);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 wv = wr4[i];
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c >= ncols) continue;
+                const float4 xv = reinterpret_cast<const float4*>(x + (size_t)c * n_in)[i];
+                acc[c] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+    } else {
+        for (int i = tid; i < n_in; i += blockDim.x) {
+            const float wv = wr[i];
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) if (c < ncols) acc[c] += wv * x[(size_t)c * n_in + i];
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < NC; ++c) sh[c][tid] = acc[c];
+    __syncthreads();
+    for (int off = 128; off >= 32; off >>= 1) {
+        if (tid < off) {
+            #pragma unroll
+            for (int c = 0; c < NC; ++c) sh[c][tid] += sh[c][tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid < 32) {
+        #pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            float v = sh[c][tid];
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            if (tid == 0 && c < ncols) y[(size_t)c * n_out + r] = v;
+        }
+    }
+}
+
 // relu(16 * tanh(x / 16))^2 then the q8_1 quantization of the same values: K::relu2_q8_1_rows (iq_kernels.cu).
 
 __global__ void k_add(float* a, const float* b, int64_t n) {
@@ -415,6 +463,37 @@ __global__ void k_moe_combine_t(const float* parts, const float* wts, float* out
     for (int k = 0; k < topk; ++k)
         s += wts[(size_t)t * topk + k] * parts[((size_t)t * topk + k) * lat + j];
     out[(size_t)t * lat + j] = s;
+}
+
+// Match prompt rms_norm_weighted_kernel's warp reduction and multiplication
+// order (not the decode's 256-lane RMS). Fuse the three prompt launches.
+__global__ void k_moe_prompt_norm_q8(const float* parts, const float* wts,
+                                      const float* norm, float* out, K::Q8_1Block* q8,
+                                      float eps, int T) {
+    const int t = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (t >= T) return;
+    float vals[LAT/32];
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < LAT/32; ++j) {
+        const int i = lane + j * 32;
+        float z = 0.f;
+#pragma unroll
+        for (int k = 0; k < TOPK; ++k)
+            z += wts[(size_t)t * TOPK + k] * parts[((size_t)t * TOPK + k) * LAT + i];
+        vals[j] = z;
+        acc += z * z;
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const float inv = __shfl_sync(0xffffffffu, lane == 0 ? rsqrtf(acc / (float)LAT + eps) : 0.f, 0);
+#pragma unroll
+    for (int j = 0; j < LAT/32; ++j) {
+        const int i = lane + j * 32;
+        const float v = (vals[j] * norm[i]) * inv;
+        out[(size_t)t * LAT + i] = v;
+        K::q8_1_store_warp(v, q8 + (size_t)t * (LAT/32), i);
+    }
 }
 
 // A dense MMQ product is one group with bounds [0, rows]. Keep this tiny
@@ -1282,8 +1361,17 @@ __device__ __forceinline__ void idx_topk_impl(const float* __restrict__ scores, 
         __syncthreads();
         for (int i = tid; i < S; i += nt) {
             const uint32_t k = float_key(scores[i]);
-            if (pass == 0 || (k >> (shift + 8)) == (prefix >> (shift + 8)))
-                atomicAdd(&hist[(k >> shift) & 0xFFu], 1u);
+            if (pass == 0 || (k >> (shift + 8)) == (prefix >> (shift + 8))) {
+                const unsigned bin = (k >> shift) & 0xFFu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                // Exact integer histogram; aggregate colliding bins within the active warp.
+                const unsigned peers = __match_any_sync(__activemask(), bin);
+                if ((tid & 31) == __ffs((int)peers) - 1)
+                    atomicAdd(&hist[bin], (unsigned)__popc(peers));
+#else
+                atomicAdd(&hist[bin], 1u);
+#endif
+            }
         }
         __syncthreads();
         if (tid == 0) {
@@ -2050,6 +2138,7 @@ struct Engine {
     int chunk_capacity = TDEFAULT;   // allocated rows, independent of diagnostic chunk changes
     bool prompt_fused_q8 = false;    // reuse fused HC input blocks for large prompt batches
     bool prefill_cpu_overlap = true;
+    bool fast_exact = false;
     PromptCpuWorker prompt_worker;
     double prompt_cpu_ms = 0;
     int kv_mode = 0;        // --kv: 0 f32 (default), 1 fp16, 2 int8, 3 q4_0, 4 k8v4 (see the KV formats block)
@@ -3001,7 +3090,8 @@ struct Engine {
                 std::filesystem::create_directories(dir, ec);
             }
         }
-        std::ofstream f(path, std::ios::binary);
+        const std::string temp = path + ".nemo.tmp";
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         const uint32_t n = (uint32_t)order.size(), hdr[] = {1, (uint32_t)NL, (uint32_t)NE, n, n};
         f.write("STRP", 4);
@@ -3011,7 +3101,24 @@ struct Engine {
             f.write(reinterpret_cast<const char*>(pair), sizeof pair);
         }
         f.write(reinterpret_cast<const char*>(counts.data()), (std::streamsize)counts.size() * 4);
-        return bool(f);
+        f.close();
+        if (!f) return false;
+        std::error_code ec;
+        std::filesystem::rename(temp, path, ec);
+        if (ec) {
+            std::error_code ignored;
+            std::filesystem::remove(temp, ignored);
+        }
+        return !ec;
+    }
+
+    void clear_decode_graphs() {
+        CK(cudaStreamSynchronize(stream));
+        for (auto* set : {&g_seg, &g_seg_long})
+            for (auto& g : *set) {
+                if (g.ex) CK(cudaGraphExecDestroy(g.ex));
+                g = Graph{};
+            }
     }
 
     void reset() {
@@ -3069,6 +3176,18 @@ struct Engine {
     // The exact legacy kernels never see more than eight columns, even in a 32-row prompt.
     void mm(const Mat& w, const float* x, int ncols, float* y, bool ffn = false) {
         if (mm_prompt(w, x, ncols, y, ffn)) return;
+        if (fast_exact && w.type == 0) {
+            const float* weights = reinterpret_cast<const float*>(w.d);
+            for (int c = 0; c < ncols; c += 16) {
+                const int n = std::min(16, ncols - c);
+                const float* xx = x + (size_t)c * w.n_in;
+                float* yy = y + (size_t)c * w.n_out;
+                if (n == 1) k_f32mm_wide<1><<<w.n_out, 256, 0, stream>>>(weights, xx, yy, w.n_in, w.n_out, n);
+                else if (n <= 8) k_f32mm_wide<8><<<w.n_out, 256, 0, stream>>>(weights, xx, yy, w.n_in, w.n_out, n);
+                else k_f32mm_wide<16><<<w.n_out, 256, 0, stream>>>(weights, xx, yy, w.n_in, w.n_out, n);
+            }
+            return;
+        }
         for (int c = 0; c < ncols; c += TLEGACY) {
             const int n = std::min(TLEGACY, ncols - c);
             const float* xx = x + (size_t)c * w.n_in;
@@ -3140,7 +3259,7 @@ struct Engine {
                                                                 m->has_dmin ? 1 : 0);
         pp_end(conv_span, "GDP convolution");
         const auto rec_span = pp_begin();
-        if (T > 1 && gdp_prefill == GdpPrefill::Register) {
+        if ((T > 1 && gdp_prefill == GdpPrefill::Register) || (T == 1 && fast_exact)) {
             // d_alpha is no longer needed after the convolution and fits qscale.
             k_gdp_prenorm<<<dim3(GDP_G, T), 64, 0, stream>>>(d_mix, d_alpha);
             k_gdp_register<<<dim3(GDP_G, 2), 32, 0, stream>>>(d_mix, d_g, d_beta, d_gate, d_alpha,
@@ -3624,10 +3743,15 @@ struct Engine {
                                        cudaMemcpyHostToDevice, stream));
             }
         }
-        k_moe_combine_t<<<dim3((unsigned)((LAT + 255) / 256), (unsigned)T), 256, 0, stream>>>(d_parts, d_wts,
-                                                                                             d_combine, TOPK, LAT);
-        K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
-        quant(d_combine, LAT, T, d_q8c);
+        if (fast_exact) {
+            k_moe_prompt_norm_q8<<<(T + 3)/4, 128, 0, stream>>>(d_parts, d_wts, L.routed_norm,
+                d_combine, (K::Q8_1Block*)d_q8c, m->eps_rms, T);
+        } else {
+            k_moe_combine_t<<<dim3((unsigned)((LAT + 255) / 256), (unsigned)T), 256, 0, stream>>>(d_parts, d_wts,
+                                                                                                 d_combine, TOPK, LAT);
+            K::rms_norm_weighted(d_combine, L.routed_norm, T, LAT, m->eps_rms, stream);
+            quant(d_combine, LAT, T, d_q8c);
+        }
         mm_q(L.latent_up, d_combine, d_q8c, T, d_u2);
         k_add<<<(unsigned)(((int64_t)T * H + 255) / 256), 256, 0, stream>>>(d_u, d_u2, (int64_t)T * H);
         pp_end(merge_span, "misses and merge");
@@ -4546,7 +4670,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
         bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
         GdpPrefill gdp_prefill = GdpPrefill::Register;
-        bool prefill_cpu_overlap = true, test_q8 = false;
+        bool prefill_cpu_overlap = true, test_q8 = false, fast_exact = false, test_decode_exact = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
         int bench_prefix = 0;
         std::vector<int32_t> ids;
@@ -4569,6 +4693,10 @@ int strata::nemochonk::run(int argc, char** argv) {
                 const auto v = val();
                 if (v != "on" && v != "off") throw std::runtime_error("--prefill-cpu-overlap must be on or off");
                 prefill_cpu_overlap = v == "on";
+            } else if (a == "--nemo-fast-exact") {
+                const auto v = val();
+                if (v != "on" && v != "off") throw std::runtime_error("--nemo-fast-exact must be on or off");
+                fast_exact = v == "on";
             } else if (a == "--gdp-prefill") {
                 const auto v = val();
                 if (v == "register") gdp_prefill = GdpPrefill::Register;
@@ -4587,6 +4715,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             else if (a == "--test-prefill-parity") test_prefill = true;
             else if (a == "--test-mmq-q8-prefill") { test_prefill = true; test_q8 = true; }
             else if (a == "--test-exact-prefill") { test_prefill = true; test_exact = true; }
+            else if (a == "--test-exact-decode") test_decode_exact = true;
             else if (a == "--test-mmq-products") test_products = true;
             else if (a == "--test-dsa-topk") test_dsa = true;
             else if (a == "--test-nemo-sampling") test_sampling = true;
@@ -4702,6 +4831,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.gdp_prefill = gdp_prefill;
         E.prompt_fused_q8 = chunk_rows > TDEFAULT;
         E.prefill_cpu_overlap = prefill_cpu_overlap;
+        E.fast_exact = fast_exact;
         E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
@@ -4734,7 +4864,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                      prefill_name(prefill_kernel), chunk_rows);
         std::fprintf(stderr, "nemochonk: GDP prefill %s, DSA selection batched, prompt capacity %d, fused Q8 %s\n",
                      gdp_name(gdp_prefill), E.chunk_capacity, E.prompt_fused_q8 ? "on" : "off");
-        std::fprintf(stderr, "nemochonk: prompt CPU/GPU overlap %s\n", E.prefill_cpu_overlap ? "on" : "off");
+        std::fprintf(stderr, "nemochonk: prompt CPU/GPU overlap %s, fast exact %s\n", E.prefill_cpu_overlap ? "on" : "off", E.fast_exact ? "on" : "off");
         auto finish = [&]() {
             if (!profile_save.empty() && !E.save_profile(profile_save))
                 std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
@@ -4743,12 +4873,57 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.reset();
             return 0;
         }
+        if (test_decode_exact) {
+            if (ctx < 96) throw std::runtime_error("--test-exact-decode needs context >= 96");
+            constexpr int steps = 8;
+            const int prefix_len = ctx >= IDX_TOPK + steps + 1 ? IDX_TOPK + 1 : 64;
+            std::vector<int32_t> input((size_t)prefix_len + steps);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = 1 + (int32_t)((i * 37) % 997);
+            E.prefill_kernel = PrefillKernel::MMVQ;
+            E.fast_exact = false;
+            E.reset();
+            E.process(input.data(), prefix_len, nullptr);
+            E.finish_admissions();
+            E.freeze_slots = true;
+            bool ok = true;
+            for (int len : {64, prefix_len}) {
+                std::vector<std::vector<float>> ref;
+                for (bool fast : {false, true}) {
+                    E.fast_exact = false;
+                    E.clear_decode_graphs();
+                    E.reset();
+                    E.process(input.data(), len, nullptr);
+                    // A non-multiple prefix may have captured a one-token graph.
+                    E.clear_decode_graphs();
+                    E.fast_exact = fast;
+                    for (int i = 0; i < steps; ++i) {
+                        E.process(input.data() + len + i, 1, nullptr);
+                        E.copy_logits_host();
+                        if (!fast) ref.push_back(E.h_logits);
+                        else {
+                            float mx = 0.f;
+                            for (size_t j = 0; j < E.h_logits.size(); ++j) {
+                                if (!std::isfinite(E.h_logits[j]) || !std::isfinite(ref[i][j]))
+                                    throw std::runtime_error("nonfinite decode logits");
+                                mx = std::max(mx, std::abs(E.h_logits[j] - ref[i][j]));
+                            }
+                            if (mx != 0.f) ok = false;
+                            std::fprintf(stderr, "decode-parity prefix=%d step=%d max_abs=%g\n", len, i+1, mx);
+                        }
+                    }
+                }
+                if (len == prefix_len) break;
+            }
+            std::fprintf(stderr, "decode-parity exact %s\n", ok ? "PASS" : "FAIL");
+            return ok ? 0 : 2;
+        }
         if (test_prefill) {
             // Compare identical input and resident expert set. First warm the cache,
             // then prohibit any admissions/evictions while the test takes place.
             std::vector<int32_t> prompt((size_t)std::min(ctx, 160));
             for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1 + (int32_t)((i * 37) % 997);
             E.prefill_kernel = PrefillKernel::MMVQ;
+            E.fast_exact = false;
             E.gdp_prefill = GdpPrefill::Legacy;
             E.prompt_fused_q8 = false;
             E.chunk_max = TLEGACY;
@@ -4757,7 +4932,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             E.finish_admissions();
             E.freeze_slots = true;
             std::fprintf(stderr, "prefill-parity: fixed resident expert set, %d slots/layer\n", E.n_slots);
-            auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused, bool overlap) {
+            auto compare_run = [&](int chunk, PrefillKernel kernel, GdpPrefill gdp, bool fused, bool overlap, bool fast = false) {
+                E.fast_exact = fast;
                 E.prefill_cpu_overlap = overlap;
                 E.prefill_kernel = kernel;
                 E.gdp_prefill = gdp;
@@ -4771,12 +4947,14 @@ int strata::nemochonk::run(int argc, char** argv) {
                 return E.h_logits;
             };
             const auto ref = compare_run(TLEGACY, PrefillKernel::MMVQ, GdpPrefill::Legacy, false, false);
-            struct Variant { const char* name; int chunk; PrefillKernel kernel; GdpPrefill gdp; bool fused = false; };
+            struct Variant { const char* name; int chunk; PrefillKernel kernel; GdpPrefill gdp; bool fused = false; bool fast = false; };
             const Variant variants[] = {{"mmvq-repeat",8,PrefillKernel::MMVQ,GdpPrefill::Legacy},
                 {"mmvq-legacy",32,PrefillKernel::MMVQ,GdpPrefill::Legacy},
                 {"mmvq-fused",32,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
                 {"mmvq-large",64,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
                 {"mmvq-register",64,PrefillKernel::MMVQ,GdpPrefill::Register,true},
+                {"mmvq-fast-exact",64,PrefillKernel::MMVQ,GdpPrefill::Register,true,true},
+                {"mmvq-fast-exact",128,PrefillKernel::MMVQ,GdpPrefill::Register,true,true},
                 {"mmvq-large",128,PrefillKernel::MMVQ,GdpPrefill::Legacy,true},
                 {"mmvq-tiled",8,PrefillKernel::MMVQ,GdpPrefill::Tiled}, {"mmvq-tiled",32,PrefillKernel::MMVQ,GdpPrefill::Tiled},
                 {"mmq-iq",32,PrefillKernel::IQDense,GdpPrefill::Tiled}, {"mmq-ffn",32,PrefillKernel::FFN,GdpPrefill::Tiled},
@@ -4790,7 +4968,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                 if (v.chunk > E.chunk_capacity || v.chunk > (int)prompt.size()) continue;
                 if (test_exact && v.kernel != PrefillKernel::MMVQ) continue;
                 if (test_q8 && v.kernel != PrefillKernel::SameQ8) continue;
-                const auto got = compare_run(v.chunk, v.kernel, v.gdp, v.fused, true);
+                const auto got = compare_run(v.chunk, v.kernel, v.gdp, v.fused, true, v.fast);
                 double diff2 = 0., norm2 = 0., dot = 0., got2 = 0.;
                 float max_abs = 0.f;
                 for (size_t i = 0; i < ref.size(); ++i) {

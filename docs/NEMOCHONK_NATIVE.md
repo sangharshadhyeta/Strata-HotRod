@@ -396,3 +396,14 @@ build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --t
 build/strata --native "$MODEL" --max-context 4096 --prefill-kernel mmq-q8 --test-mmq-products
 build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-mmq-q8-prefill
 ```
+
+### Exact-kernel candidate and decode parity
+
+`--nemo-fast-exact on` enables a 16-row F32 projection tile with the legacy reduction tree, a one-warp-per-row fused prompt expert combine/RMSNorm/Q8.1 kernel preserving the prompt norm order, and register GDP for single-token decode. It is off by default until the new parity and throughput checks are run. The DSA radix histogram uses warp-aggregated integer atomics on CUDA SM70+ with the same threshold/tie ordering. Profile saves now replace the previous complete file atomically.
+
+```bash
+build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-exact-prefill
+build/strata --native "$MODEL" --max-context 4096 --kv int8 --pool-workers 9 --test-exact-decode
+```
+
+Decode parity replays eight single-token steps with identical fixed residency and prefix state, both before and after the DSA selection threshold when the context permits. It compares all logits at each step and recaptures CUDA graphs when changing the candidate. Test short and long decode throughput separately; GPU-only `--bench-gpu` provides the graph/matrix bandwidth breakdown. A zero-difference diagnostic is not a full llama.cpp accuracy evaluation.
