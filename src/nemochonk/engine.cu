@@ -1762,14 +1762,20 @@ uint64_t available_host_bytes() {
 #endif
 }
 
-void configure_host_experts(Model& m, bool ram) {
+void configure_host_experts(Model& m, const std::string& policy, bool serving) {
     uint64_t bytes = 0;
     for (const Layer& l : m.layers)
         if (l.ffn == 2) bytes += (uint64_t)NE * (l.up_exps.stride + l.down_exps.stride);
-    std::fprintf(stderr, "nemochonk: host experts %.2f GiB (%s)\n", (double)bytes / (1ull << 30),
-                 ram ? "anonymous RAM" : "file mmap / OS page cache");
+    const uint64_t avail = available_host_bytes();
+    // Serve on a RAM-rich desktop without page faults in the token loop.
+    // Keep a larger automatic reserve than the explicit RAM override.
+    const bool ram = policy == "ram" ||
+        (policy == "auto" && serving && avail >= bytes && avail - bytes >= (8ull << 30));
+    std::fprintf(stderr, "nemochonk: host experts %.2f GiB (%s, policy %s, available %.1f GiB)\n",
+                 (double)bytes / (1ull << 30), ram ? "anonymous RAM" : "file mmap / OS page cache",
+                 policy.c_str(), (double)avail / (1ull << 30));
     if (!ram) return;
-    const uint64_t avail = available_host_bytes(), reserve = 4ull << 30;
+    const uint64_t reserve = 4ull << 30;
     if (avail < bytes || avail - bytes < reserve)
         throw std::runtime_error("--expert-host ram requires expert bytes plus 4 GiB of available system RAM; use mmap");
     const auto start = Clock::now();
@@ -3081,6 +3087,8 @@ struct Engine {
         std::vector<int> order;
         for (int i = 0; i < NL * NE; ++i)
             if (counts[(size_t)i]) order.push_back(i);
+        // An idle launch/unload must not destroy a previously trained profile.
+        if (order.empty()) return true;
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[(size_t)a] > counts[(size_t)b]; });
         {
             const std::string dir = path.find('/') == std::string::npos ? std::string()
@@ -4458,8 +4466,9 @@ struct Serve {
     bool eof = false;
     std::atomic<bool> stop{false};
     std::string profile_save;
-    double profile_save_every = 10.0; // minutes; zero saves only on shutdown
+    double profile_save_every = 1.0; // minutes; zero saves only on shutdown
     Clock::time_point last_profile_save = Clock::now();
+    bool profile_saved = false;
 
     static void out(const std::string& s) {
         std::printf("%s\n", s.c_str());
@@ -4644,9 +4653,10 @@ struct Serve {
             if (line == "QUIT") break;
             request(line);
             if (!profile_save.empty() && profile_save_every > 0 &&
-                ms_since(last_profile_save) >= profile_save_every * 60000.0) {
+                (!profile_saved || ms_since(last_profile_save) >= profile_save_every * 60000.0)) {
                 if (!E.save_profile(profile_save))
                     std::fprintf(stderr, "nemochonk: could not write %s\n", profile_save.c_str());
+                else profile_saved = true;
                 last_profile_save = Clock::now();
             }
         }
@@ -4664,11 +4674,12 @@ int strata::nemochonk::run(int argc, char** argv) {
         int ctx = 8192, chunk = TAUTO, threads = std::min(8, (int)std::thread::hardware_concurrency());
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         int reserve_mib = 512;
-        double expert_vram_gib = -1.0, profile_save_every = 10.0;
+        double expert_vram_gib = -1.0, profile_save_every = 1.0;
         bool serve_mode = false, check = false, no_graph = false, no_cpu = false, pp_varied = false, pp_profile = false;
         int kv_mode = 0;
         bool adaptive_cache = true, test_dsa = false, split_dsa = true, test_attention = false;
-        bool ram_experts = false, test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
+        std::string expert_host = "auto";
+        bool test_prefill = false, test_products = false, test_exact = false, test_sampling = false;
         GdpPrefill gdp_prefill = GdpPrefill::Register;
         bool prefill_cpu_overlap = true, test_q8 = false, fast_exact = true, test_decode_exact = false;
         PrefillKernel prefill_kernel = PrefillKernel::MMVQ;
@@ -4728,9 +4739,9 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
             else if (a == "--expert-host") {
                 const std::string v = val();
-                if (v == "ram") ram_experts = true;
-                else if (v == "mmap") ram_experts = false;
-                else throw std::runtime_error("--expert-host must be mmap or ram");
+                if (v != "ram" && v != "mmap" && v != "auto")
+                    throw std::runtime_error("--expert-host must be auto, mmap or ram");
+                expert_host = v;
             }
             else if (a == "--bench-prefix") bench_prefix = std::stoi(val());
             else if (a == "--expert-cache-layout") {
@@ -4821,7 +4832,7 @@ int strata::nemochonk::run(int argc, char** argv) {
                                         [](const Layer& l) { return l.attn == 0; }),
                      (int)std::count_if(model.layers.begin(), model.layers.end(),
                                         [](const Layer& l) { return l.attn == 1; }));
-        if (!check) configure_host_experts(model, ram_experts);
+        if (!check) configure_host_experts(model, expert_host, serve_mode);
         Engine E;
         E.kv_mode = kv_mode;
         E.adaptive_cache = adaptive_cache;
@@ -4837,8 +4848,6 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.chunk_max = chunk_rows;
         E.skip_cpu = no_cpu;
         if (test_products) return test_mmq_products(E, model);
-        if (cache_layout == "profile" && (profile.empty() || expert_slots >= 0))
-            throw std::runtime_error("profile expert-cache layout requires --expert-profile and --expert-cache auto");
         std::vector<uint32_t> profile_counts;
         // A serving profile is persistent: bootstrap without a profile on the
         // first run, then warm from the last complete saved file. Explicit
@@ -4847,6 +4856,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             std::error_code ec;
             if (std::filesystem::is_regular_file(profile_save, ec)) profile = profile_save;
         }
+        if (cache_layout == "profile" && (profile.empty() || expert_slots >= 0))
+            throw std::runtime_error("profile expert-cache layout requires an existing profile and --expert-cache auto");
         if (!profile.empty()) {
             std::string perr;
             if (!Engine::read_profile(profile, profile_counts, perr)) {

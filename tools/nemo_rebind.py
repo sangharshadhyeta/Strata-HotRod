@@ -23,9 +23,13 @@ def main():
     ap.add_argument("--profile", type=Path, help="Persistent expert profile; existing file is warmed on launch")
     ap.add_argument("--prefill", choices=["auto", "16", "32", "64", "128"])
     ap.add_argument("--fast-exact", choices=["on", "off"])
+    ap.add_argument("--expert-host", choices=["mmap", "ram"], help="Explicit placement of routed expert weights")
+    ap.add_argument("--profile-save-every", type=float, help="Save the live profile every N minutes (0 on shutdown)")
     args = ap.parse_args()
     if args.reserve is not None and args.reserve < 0:
         ap.error("--reserve must be non-negative MiB")
+    if args.profile_save_every is not None and (not 0 <= args.profile_save_every < float("inf")):
+        ap.error("--profile-save-every must be finite and non-negative")
     path = args.config.resolve()
     exe = args.exe.resolve()
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -64,6 +68,10 @@ def main():
             del flags[i:i+2]
     if args.fast_exact is not None:
         setarg("--nemo-fast-exact", args.fast_exact)
+    if args.expert_host is not None:
+        setarg("--expert-host", args.expert_host)
+    if args.profile_save_every is not None:
+        setarg("--expert-profile-save-every", args.profile_save_every)
     if args.profile is not None:
         # Explicitly replacing a previous path, including a deleted /tmp profile.
         if "--expert-profile" in flags:

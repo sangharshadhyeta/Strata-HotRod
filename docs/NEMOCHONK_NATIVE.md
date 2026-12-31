@@ -418,3 +418,14 @@ python tools/nemo_rebind.py --exe build/strata --kv int8 --prefill 128 --fast-ex
 ```
 
 The rebind is Nemo-only and persists the explicit shared executable choice through the launcher. The server warms from an existing profile-save file on restart and writes the next complete profile atomically; a missing save file is allowed on first launch. Explicit load paths still fail if absent.
+
+### Cold start versus real chat
+
+On RAM-rich machines, serving now defaults to `--expert-host auto`: copy routed expert weights into anonymous RAM when MemAvailable covers their size plus 8 GiB, otherwise keep mmap. Benchmarks continue to use mmap unless requested. Explicit `--expert-host ram` retains its prior memory guard (4 GiB reserve); `--expert-host mmap` retains file-backed paging. The RTX 4060 Ti / 64 GB IQ3_S deployment can use the existing explicit RAM option without recompiling:
+
+```bash
+python tools/nemo_rebind.py --expert-host ram --profile "$HOME/nemo/nemo-web.strp" --profile-save-every 1
+./run-nemochonk-iq3_s.sh
+```
+
+Wait for the host expert load to finish before sending a request. RAM placement removes cold file reads for routed experts; it does not guarantee benchmark rates for real prompts. Use a separate web profile to learn real routing instead of replacing a synthetic benchmark profile. Serving saves after the first completed request and then at the configured interval; an idle shutdown no longer overwrites a trained profile with an empty file.
