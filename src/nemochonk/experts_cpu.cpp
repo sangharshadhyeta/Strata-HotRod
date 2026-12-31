@@ -26,7 +26,7 @@ template<class F> static void dispatch(ExpertPool* pool, int threads, int n, con
             const int begin = (int)((int64_t)n * job / jobs);
             const int end = (int)((int64_t)n * (job + 1) / jobs);
             for (int i = begin; i < end; ++i) fn(i);
-        });
+        }, std::max(0, threads - 1));
     } else {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(threads)
         for (int i = 0; i < n; ++i) fn(i);
@@ -66,6 +66,36 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
         if (qrow[i] == i)
             KC::q8k_quant_avx2(latent + (size_t)tok[i] * lat, aq + (size_t)i * aq_stride, lat);
     });
+    // Enough independent groups: keep each intermediate on its worker and
+    // remove two global barriers. The same rows, quantizer and activation
+    // are used as the row-split fallback for smaller batches.
+    if (pool && ng >= 2 * threads) {
+        dispatch(pool, threads, ng, [&](int p) {
+            const Group g = groups[p];
+            const int ex = ids[order[g.start]];
+            const void* acts[max_cols];
+            float* outs[max_cols];
+            for (int j = 0; j < g.n; ++j) {
+                const int i = order[g.start + j];
+                acts[j] = aq + (size_t)qrow[i] * aq_stride;
+                outs[j] = ff + (size_t)i * nff;
+            }
+            KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, acts, g.n, outs, 0, nff);
+            for (int j = 0; j < g.n; ++j) {
+                const int i = order[g.start + j];
+                for (int r = 0; r < nff; ++r) {
+                    const float v = outs[j][r] > 0.f ? outs[j][r] : 0.f;
+                    const float c = 16.f * std::tanh(v * 0.0625f);
+                    outs[j][r] = c * c;
+                }
+                KC::q8k_quant_avx2(outs[j], fq + (size_t)i * fq_stride, nff);
+                acts[j] = fq + (size_t)i * fq_stride;
+                outs[j] = parts + (size_t)i * lat;
+            }
+            KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, acts, g.n, outs, 0, lat);
+        });
+        return;
+    }
     dispatch(pool, threads, ng * up_pieces, [&](int p) {
             const Group g = groups[p / up_pieces];
             const int r0 = (p % up_pieces) * up_chunk, r1 = std::min(r0 + up_chunk, nff);

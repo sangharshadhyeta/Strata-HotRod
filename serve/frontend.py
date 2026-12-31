@@ -635,9 +635,10 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, preserve_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
+    names = {}
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
@@ -655,8 +656,19 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                call = {"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}}
+                if preserve_tool_ids and c.get("id"):
+                    call.update(id=c["id"], type="function")
+                    names[c["id"]] = fn.get("name")
+                calls.append(call)
             out["tool_calls"] = calls
+        if preserve_tool_ids and role == "tool":
+            tid = m.get("tool_call_id")
+            if tid:
+                out["tool_call_id"] = tid
+            name = m.get("name") or names.get(tid)
+            if name:
+                out["name"] = name
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
@@ -729,14 +741,16 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, preserve_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     declared = _tool_list(req.get("tools"), None)
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
+    loaded = set()
     messages = []
+    names = {}
     system = req.get("system")
     if system:
         messages.append({"role": "system",
@@ -761,13 +775,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}}
+                if preserve_tool_ids and block.get("id"):
+                    call.update(id=block["id"], type="function")
+                    names[block["id"]] = block.get("name")
+                calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
+                result = block.get("content")
+                if preserve_tool_ids and isinstance(result, list):
+                    # Mistral encodes schemas in AVAILABLE_TOOLS, not Qwen's
+                    # XML tool-definition snippet inside a result.
+                    loaded.update(p.get("tool_name") for p in result
+                                  if isinstance(p, dict) and p.get("type") == "tool_reference"
+                                  and p.get("tool_name") in deferred)
+                    result = [{"type": "text", "text": "Tool available: " + p["tool_name"]}
+                              if isinstance(p, dict) and p.get("type") == "tool_reference"
+                              and p.get("tool_name") in deferred else p for p in result]
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                    _tool_references(result, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
+                if preserve_tool_ids and block.get("tool_use_id"):
+                    tid = block["tool_use_id"]
+                    messages[-1]["tool_call_id"] = tid
+                    if names.get(tid):
+                        messages[-1]["name"] = names[tid]
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -776,7 +809,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
-    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
+    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred or t["name"] in loaded] or None
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
     # "output_config": {"effort": "low" | "medium" | "high"}
@@ -943,7 +976,13 @@ def _json_value_end(text: str) -> tuple[int, object]:
     start = len(text) - len(s)
     if not s:
         return -1, None
-    if s[0] in "{[\"":
+    if s[0] == '"':
+        try:
+            value, end = json.JSONDecoder().raw_decode(s)
+            return start + end, value
+        except ValueError:
+            return -1, None
+    if s[0] in "{[":
         depth, instr, esc = 0, False, False
         for k, ch in enumerate(s):
             if instr:
@@ -1397,6 +1436,30 @@ class OutputParser:
             if self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
+                if self.call_start != CALL_START:
+                    cs = self.call_start
+                    body = self.buf[len(cs):]
+                    ai = body.find(MISTRAL_ARGS)
+                    think = body.find(self.think_end)
+                    end, value = (-1, None) if ai < 0 else _json_value_end(body[ai + len(MISTRAL_ARGS):])
+                    if end >= 0:
+                        end += ai + len(MISTRAL_ARGS)
+                    if end >= 0 and (think < 0 or think >= end):
+                        raw = cs + body[:end]
+                        call = self._mistral_call(body[:ai].strip(), value)
+                        if call is not None or self.pending:
+                            self.pending.append([raw, call])
+                        else:
+                            out.append(Event("reasoning", self._track(raw)))
+                        self.buf, self.state = body[end:], "reasoning"
+                    elif think >= 0 or len(body) > RCALL_MAX:
+                        out += self._release(False)
+                        n = think if think >= 0 else len(body)
+                        out.append(Event("reasoning", self._track(cs + body[:n])))
+                        self.buf, self.state = body[n:], "reasoning"
+                    else:
+                        return out
+                    continue
                 body = self.buf[len(CALL_START):]
                 end, think = call_end(body), body.find(self.think_end)
                 if end >= 0 and (think < 0 or think >= end):
@@ -1444,17 +1507,17 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
-                    if self.buf.startswith(CALL_START):
+                    if self.buf.startswith(self.call_start):
                         self.state = "rcall"
                     elif self.buf.startswith(self.think_end):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or self.think_end.startswith(self.buf):
+                    elif self.call_start.startswith(self.buf) or self.think_end.startswith(self.buf):
                         return out
                     else:
                         out += self._release(False)
                     continue
                 i = self.buf.find(self.think_end)
-                tool = self.buf.find(CALL_START) if self.schemas else -1
+                tool = self.buf.find(self.call_start) if self.schemas else -1
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
@@ -1462,11 +1525,11 @@ class OutputParser:
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
-                        out.append(Event("reasoning", self._track(CALL_START)))
-                        self.buf = self.buf[tool + len(CALL_START):]
+                        out.append(Event("reasoning", self._track(self.call_start)))
+                        self.buf = self.buf[tool + len(self.call_start):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (self.think_end, CALL_START) if self.schemas else (self.think_end,))
+                    keep = self._hold(self.buf, (self.think_end, self.call_start) if self.schemas else (self.think_end,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1626,6 +1689,18 @@ class OutputParser:
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
 
+    def _mistral_call(self, name, value):
+        # The wire contract is a JSON object, not a stringified object or fake
+        # {"raw": ...}. Decode once; never manufacture missing tool inputs.
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return None
+        if not isinstance(value, dict) or name not in self.schemas:
+            return None
+        return ToolCall(name=name, arguments=value)
+
     def _mistral_content(self) -> list[Event]:
         """The content state for the Mistral/Tekken v15 tool-call syntax: `[TOOL_CALLS]name[ARGS]{json}` (one or
         more calls back to back, the arguments a JSON object or string).  Holds a partial marker, the name until
@@ -1652,8 +1727,11 @@ class OutputParser:
                 end, value = _json_value_end(rest)
                 if end < 0:
                     return out
-                args = value if isinstance(value, dict) else {"raw": rest[:end].strip()}
-                out.append(Event("tool_call", call=ToolCall(name=name, arguments=args)))
+                call = self._mistral_call(name, value)
+                if call is None:
+                    out.append(Event("content", self._track(cs + self.buf[:ai + len(MISTRAL_ARGS)] + rest[:end])))
+                else:
+                    out.append(Event("tool_call", call=call))
                 self.buf = rest[end:]
                 self.state = "content"
                 continue
@@ -1666,6 +1744,10 @@ class OutputParser:
                 return out
             if i > 0:
                 out.append(Event("content", self._track(self.buf[:i])))
+            if self._in_code():
+                out.append(Event("content", self._track(cs)))
+                self.buf = self.buf[i + len(cs):]
+                continue
             self.buf = self.buf[i + len(cs):]
             self.state = "mcall"
 

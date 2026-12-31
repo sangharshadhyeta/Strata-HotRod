@@ -23,7 +23,7 @@ def request(proc, ids):
             fields = line.split()
             if len(tokens) != 1 or int(fields[1]) != 1 or int(fields[2]) != len(ids):
                 raise AssertionError((tokens, fields))
-            return tokens, int(fields[-1])
+            return tokens, int(fields[8])
 
 
 def main():

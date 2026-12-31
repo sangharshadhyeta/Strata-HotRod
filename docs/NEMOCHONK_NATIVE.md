@@ -447,3 +447,23 @@ CPU misses use the shared persistent HotRod CPU pool by default; `--nemo-cpu-poo
 Adaptive residency now rebalances between forwards, choosing the strongest missing expert against the coldest ready resident using the completed route history, even if the resident was active in the previous prompt chunk. It bounds transfers globally, and pending copies still execute on the CPU. The monitor uses actual GPU hit counts since the last snapshot (idle = none, used = active, hot = upper quartile with at least two hits). An idle snapshot may correctly show no hot or used entries. This is independent of the admission score.
 
 A single host prompt checkpoint preserves exact GDP state and logits, while DSA KV remains append-only. Regenerating or extending the last completed prompt restores that checkpoint without reprocessing common tokens; unrelated prompts fall back to the usual reset. The exact decode test also checks checkpoint restoration and continuation. This is not a multi-conversation cache. Real-prompt throughput must still be measured on the target machine; cold prompts with no useful profile cannot start with guaranteed maximum cache hits.
+
+### Hybrid CPU scheduling and agent correctness
+
+Nemo uses the shared HotRod pool with physical P cores first. With the default
+`--pool-affinity auto`, decode stays on P cores and prefill uses all physical
+cores; `--nemo-prefill-workers N` limits the latter, and `--pool-affinity all`
+allows E cores in decode. `--pool-workers` limits decode, including its host.
+The CPU miss group fast path uses identical activation/quantization and rows,
+but keeps the group together to avoid global barriers. Adaptive cache admissions
+are rate-limited and require a larger frequency advantage; existing profiles
+are still valid. No quantization or sampling changes are required.
+
+Run `python tools/test_nemo_agent.py` for protocol regressions; with a live
+server add `--url http://127.0.0.1:8080`. The optional `--reference-url` runs
+the same two-turn test on an independent OpenAI-compatible server.
+This supplements, rather than replaces, exact prefill/decode and external
+model quality tests. Nemo's full vocabulary (262144) is used for target sampling.
+No Qwen draft vocabulary is shared; this native implementation does not yet
+execute Nemo MTP, and a truncated draft vocabulary would not accelerate it.
+

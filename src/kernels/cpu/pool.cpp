@@ -689,7 +689,8 @@ void ExpertPool::wait_done(int n) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    (void) id;
+    const int limit = indexed_workers_.load(std::memory_order_relaxed);
+    if (id >= 0 && limit >= 0 && id >= limit) return;
     for (;;) {
         const int ci = claim(epoch);
         if (ci < 0) break;
@@ -819,11 +820,13 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
-void ExpertPool::run_indexed(int n, const std::function<void(int)>& task) {
+void ExpertPool::run_indexed(int n, const std::function<void(int)>& task, int active_workers) {
     if (n <= 0) return;
     if (n > kMaxTasks) throw std::invalid_argument("indexed expert pool batch exceeds task limit");
     indexed_task_ = &task;
+    indexed_workers_.store(host_works_ || active_workers < 0 ? active_workers : (std::max)(1, active_workers), std::memory_order_relaxed);
     run_phase(8, n);
+    indexed_workers_.store(-1, std::memory_order_relaxed);
     indexed_task_ = nullptr;
     mode_ = 0;
 }

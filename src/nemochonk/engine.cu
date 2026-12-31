@@ -2091,8 +2091,15 @@ int test_nemo_sampling() {
 
 // Persistent host worker: overlap the CPU's cold experts with GPU resident work
 // without spawning a new OpenMP team for each layer.
+struct ScopedNemoAffinity {
+    KC::ThreadAffinity saved;
+    explicit ScopedNemoAffinity(int core) : saved(KC::pin_current_thread(core)) {}
+    ~ScopedNemoAffinity() { KC::restore_thread_affinity(saved); }
+};
+
 struct PromptCpuWorker {
     std::thread thread;
+    int host_core = -1;
     std::mutex mu;
     std::condition_variable cv;
     bool stopping = false, busy = false;
@@ -2101,6 +2108,7 @@ struct PromptCpuWorker {
 
     void submit(std::function<void()> f) {
         if (!thread.joinable()) thread = std::thread([this] {
+            KC::pin_current_thread(host_core);
             for (;;) {
                 std::function<void()> task;
                 {
@@ -2168,6 +2176,8 @@ struct Engine {
     const Model* m = nullptr;
     int ctx = 8192;
     int threads = 8;
+    int prefill_threads = 0; // 0 = all available physical cores
+    int decode_host_core = -1;
     int chunk_max = TAUTO;   // prompt chunk rows (--chunk N, 1..TMAX)
     int chunk_capacity = TDEFAULT;   // allocated rows, independent of diagnostic chunk changes
     bool prompt_fused_q8 = false;    // reuse fused HC input blocks for large prompt batches
@@ -2531,13 +2541,22 @@ struct Engine {
         chunk_capacity = capacity;
         m = &model;
         ctx = ctx_;
-        threads = threads_ < 1 ? 1 : threads_;
-        // A single shared pool for prompt and decode: the prompt helper and
-        // host submit mutually exclusive jobs, so no duplicate OpenMP teams.
-        if (use_hotrod_pool && threads > 1) {
-            cpu_pool = std::make_unique<KC::ExpertPool>(threads - 1, true, true, pool_affinity);
-            std::fprintf(stderr, "nemochonk: HotRod CPU pool %d pinned workers + host (P=%d E=%d)\n",
-                         cpu_pool->workers(), cpu_pool->p_cores(), cpu_pool->e_cores());
+        const auto topo = KC::detect_cpu_topology(true, KC::PoolAffinity::All);
+        const int physical = topo.host_core >= 0 ? 1 + (int)topo.worker_cores.size() :
+            std::max(1, (int)std::thread::hardware_concurrency());
+        const int p = topo.is_hybrid ? std::max(1, std::min(physical, topo.p_cores)) : physical;
+        const int decode_cap = pool_affinity == KC::PoolAffinity::All ? physical : p;
+        const int prompt_cap = pool_affinity == KC::PoolAffinity::PCores ? p : physical;
+        threads = std::max(1, std::min(threads_, decode_cap));
+        prefill_threads = prefill_threads > 0 ? std::min(prefill_threads, prompt_cap) : prompt_cap;
+        decode_host_core = topo.host_core;
+        prompt_worker.host_core = topo.host_core;
+        // One pool, two phase-specific participation limits; no competing teams.
+        const int pool_threads = std::max(threads, prefill_threads);
+        if (use_hotrod_pool && pool_threads > 1) {
+            cpu_pool = std::make_unique<KC::ExpertPool>(pool_threads - 1, true, true, KC::PoolAffinity::All);
+            std::fprintf(stderr, "nemochonk: HotRod CPU pool %d pinned workers + host (P=%d E=%d), prefill=%d decode=%d\n",
+                         cpu_pool->workers(), cpu_pool->p_cores(), cpu_pool->e_cores(), prefill_threads, threads);
         }
         CK(cudaStreamCreate(&stream));
         if (mmq_diagnostic || prefill_kernel != PrefillKernel::MMVQ) {
@@ -2928,7 +2947,7 @@ struct Engine {
         if (!sl.base) return -1;
         if (e < 0 || e >= NE) throw std::runtime_error("nemochonk: router expert id out of range");
         if (adaptive_cache) {
-            constexpr int decay_tokens = 128;
+            constexpr int decay_tokens = 256;
             const int64_t epochs = (route_clock - sl.last_decay) / decay_tokens;
             if (epochs) {
                 const int shift = (int)std::min<int64_t>(epochs, 16);
@@ -3009,12 +3028,13 @@ struct Engine {
     // asynchronous and pending routes run on CPU. Preserve a bounded copy budget.
     void rebalance_adaptive() {
         if (!adaptive_cache || freeze_slots || previous_route_width <= 0) return;
-        const int max_swaps = previous_route_width == 1 ? 1 : std::min(8, 1 + previous_route_width / 16);
-        int budget = previous_route_width == 1 ? 8 : 64;
+        if (previous_route_width == 1 && token_no % 4 != 0) return;
+        const int max_swaps = previous_route_width == 1 ? 1 : 2;
+        int budget = previous_route_width == 1 ? 4 : 12;
         {
             std::lock_guard<std::mutex> lock(admit_mu);
             const int pending = (int)(admit_q.size() + admit_done.size()) + (admit_busy ? 1 : 0);
-            budget = std::min(budget, std::max(0, 96 - pending));
+            budget = std::min(budget, std::max(0, 24 - pending));
         }
         const int layers = (int)moe_layers.size();
         for (int j = 0; j < layers && budget > 0; ++j) {
@@ -3024,7 +3044,7 @@ struct Engine {
             for (int pass = 0; pass < max_swaps && budget > 0; ++pass) {
                 int candidate = -1, victim = -1;
                 for (int e = 0; e < NE; ++e) {
-                    if (sl.slot_of[e] >= 0 || sl.heat[e] < 2) continue;
+                    if (sl.slot_of[e] >= 0 || sl.heat[e] < 4) continue;
                     if (candidate < 0 || sl.heat[e] > sl.heat[candidate] ||
                         (sl.heat[e] == sl.heat[candidate] && counts[(size_t)li * NE + e] >
                             counts[(size_t)li * NE + candidate])) candidate = e;
@@ -3042,7 +3062,7 @@ struct Engine {
                 const int old = sl.slot_expert[victim];
                 // Hysteresis limits transfers for nearly equal frequencies.
                 const int cold = sl.heat[old];
-                if ((int)sl.heat[candidate] < cold + std::max(2, cold / 8)) break;
+                if ((int)sl.heat[candidate] < cold + std::max(4, cold / 3)) break;
                 sl.slot_of[old] = -1;
                 sl.recent_hits[old] = 0;
                 CK(cudaMemcpyAsync(d_up_tab[li] + old, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
@@ -3285,9 +3305,9 @@ struct Engine {
                 for (int ex = 0; ex < NE; ++ex) {
                     counts[(size_t)i * NE + ex] = (uint32_t)std::max<uint64_t>(c[ex] ? 1 : 0,
                         std::min<uint64_t>(c[ex], (uint64_t)c[ex] * (2048 * TOPK) / sum));
-                    // Calibrate the initial estimate to the 128-token decay window.
+                    // Calibrate the initial estimate to the 256-token decay window.
                     slots[i].heat[ex] = (uint16_t)std::min<uint64_t>(65534,
-                        (uint64_t)c[ex] * (128 * TOPK) / sum);
+                        (uint64_t)c[ex] * (256 * TOPK) / sum);
                 }
             }
             std::vector<int> order(NE);
@@ -3751,7 +3771,7 @@ struct Engine {
         ce.latent = LAT;
         ce.ff = FF;
         ce.topk = n;
-        run_cpu_experts(ce, p_latent, ids, p_parts, T, threads, h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
+        run_cpu_experts(ce, p_latent, ids, p_parts, T, T > 1 ? prefill_threads : threads, h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
         stat_cpu_ms += ms_since(c0);
     }
 
@@ -3904,7 +3924,7 @@ struct Engine {
                 ce.down_stride = L.down_exps.stride;
                 ce.latent = LAT;
                 ce.ff = FF;
-                run_cpu_experts_list(ce, p_latent, tok_list.data(), ids.data(), p_parts, ncpu_tot, threads,
+                run_cpu_experts_list(ce, p_latent, tok_list.data(), ids.data(), p_parts, ncpu_tot, prefill_threads,
                                      h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
                 prompt_cpu_ms = ms_since(c0);
             };
@@ -4881,6 +4901,7 @@ struct Serve {
         std::string finish = cancelled ? "cancel" : "length";
         std::vector<int32_t> reply{ids.back()}; // same penalty window as the other HotRod engines
         const bool penalty_prompt = K::penalty_counts_prompt(std::getenv("STRATA_PENALTY_PROMPT"));
+        const ScopedNemoAffinity decode_affinity(E.use_hotrod_pool ? E.decode_host_core : -1);
         const auto d0 = Clock::now();
         const uint64_t hits0 = E.stat_hit, misses0 = E.stat_miss;
         while (!cancelled) {
@@ -4999,6 +5020,7 @@ int strata::nemochonk::run(int argc, char** argv) {
     try {
         std::string model_path, profile, profile_save, cache_layout = "auto";
         int ctx = 8192, chunk = TAUTO, threads = std::min(8, (int)std::thread::hardware_concurrency());
+        int prefill_threads = 0;
         int expert_slots = -1;  // -1 auto, 0 = no GPU expert slots
         int reserve_mib = 512;
         double expert_vram_gib = -1.0, profile_save_every = 1.0;
@@ -5048,6 +5070,11 @@ int strata::nemochonk::run(int argc, char** argv) {
             } else if (a == "--pool-workers" || a == "-t" || a == "--threads") {
                 const std::string v = val();
                 if (v != "auto") threads = std::stoi(v);
+            }
+            else if (a == "--nemo-prefill-workers") {
+                const auto v = val();
+                prefill_threads = v == "auto" ? 0 : std::stoi(v);
+                if (v != "auto" && prefill_threads < 1) throw std::runtime_error("--nemo-prefill-workers must be auto or positive");
             }
             else if (a == "--nemo-cpu-pool") {
                 const auto v = val();
@@ -5186,6 +5213,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.fast_exact = fast_exact;
         E.use_hotrod_pool = use_hotrod_pool;
         E.pool_affinity = pool_affinity;
+        E.prefill_threads = prefill_threads;
         E.init(model, ctx, threads, chunk_capacity);
         E.use_graph = !no_graph;
         E.chunk_max = chunk_rows;
