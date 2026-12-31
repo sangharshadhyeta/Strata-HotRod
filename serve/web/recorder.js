@@ -28,7 +28,7 @@
       <div class="rec__paper"><canvas class="rec__canvas" role="img" aria-label="Decode and prefill speed over the last minute"></canvas></div>
       </div>
       <div class="rec__reads">
-        <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em></div>
+        <div class="rec__read rec__read--red"><b id="rec-decode">–</b><small>tok/s</small><span>Decode</span><em id="rec-decode-cap"></em><em id="rec-donor-share" hidden></em></div>
         <div class="rec__read rec__read--purple" id="rec-dn-decode-box" hidden><b id="rec-dn-decode">–</b><small>tok/s</small><span>Donor decode</span></div>
         <div class="rec__read rec__read--teal"><b id="rec-prefill">–</b><small>tok/s</small><span>Prefill</span><em id="rec-prefill-cap"></em></div>
         <div class="rec__read rec__read--blue" id="rec-dn-read-box" hidden><b id="rec-dn-read">–</b><small>tok/s</small><span>Donor prefill</span></div>
@@ -115,6 +115,9 @@
     for (const el of root.querySelectorAll(".rec__sw--donor, .rec__sw--donor-read, .rec__donor")) el.hidden = !S.donor;
     const rbk = live && live.rollback;                                        // what the engine is doing now, in words, under the decode figure
     if (rbk && rbk.rewinds > 0) $("rec-decode-cap").textContent = (rbk.state === 2 ? "rewound" : rbk.state === 1 ? "redoing" : "decoding") + `, ${rbk.rewinds} rewind${rbk.rewinds === 1 ? "" : "s"}`;
+    const ds = eng && eng.donor_share;                                        // donor experts inside the host's layers, while it writes
+    $("rec-donor-share").hidden = !(ds && live && live.state === "generating");
+    if (ds) $("rec-donor-share").textContent = `DeepSeek ${ds.experts.toFixed(1)} experts/token · ${ds.weight.toFixed(0)}% weight`;
     canvas.setAttribute("aria-label", `Decode ${lead("mv-speed")} and prefill ${lead("mv-prefill")} tokens per second, over the last minute`);
     root.dataset.state = live.state;
     if (eng) {

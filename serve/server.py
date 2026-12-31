@@ -4953,6 +4953,41 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
+    def _donor_share(self):
+        """The donor experts' part in the host's layers, from the engine's `strata qdh live:` log lines (one per donor
+        layer, every few seconds while decoding): {experts per token, weight share %, layers} over the layers reported in
+        the last 30 s.  None when no donor expert takes part."""
+        path = getattr(getattr(self, "engine", None), "log_path", None)
+        if not path:
+            return None
+        st = getattr(self, "_share_state", None)
+        try:
+            size = os.path.getsize(path)
+            if st is None or st["path"] != path or size < st["pos"]:
+                st = self._share_state = {"path": path, "pos": size, "layers": {}}
+            if size > st["pos"]:
+                with open(path, "rb") as f:
+                    f.seek(max(st["pos"], size - 65536))
+                    chunk = f.read(size - f.tell())
+                end = chunk.rfind(b"\n") + 1
+                st["pos"] = size - (len(chunk) - end)
+                for line in chunk[:end].decode("utf-8", "replace").splitlines():
+                    if not line.startswith("strata qdh live: layer "):
+                        continue
+                    try:
+                        layer = int(line.split()[4])
+                        experts = float(line.split("per token: DeepSeek ", 1)[1].split(",", 1)[0])
+                        weight = float(line.split("weight share ", 1)[1].split("%", 1)[0])
+                    except (IndexError, ValueError):
+                        continue
+                    st["layers"][layer] = (experts, weight, time.monotonic())
+        except OSError:
+            return None
+        rows = [v for v in st["layers"].values() if time.monotonic() - v[2] < 30.0 and v[0] > 0]
+        if not rows:
+            return None
+        return {"experts": sum(v[0] for v in rows) / len(rows), "weight": sum(v[1] for v in rows) / len(rows), "layers": len(rows)}
+
     def metrics(self, all_requests=False, tl_after=None, tl_base=None) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -5036,6 +5071,9 @@ class Service:
             engine["donor"] = {**(engine.get("donor") or {"model": self.sequential.cfg.model}), **self.donor_map.view()}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
+        share = self._donor_share()
+        if share:
+            engine = {**engine, "donor_share": share}
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked), "residency": residency_view(),
                 "timeline": timeline_view(tl_after, tl_base),
