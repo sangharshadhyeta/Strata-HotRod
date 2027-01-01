@@ -2689,11 +2689,30 @@ void qdh_decode_start(int64_t n_embd, int64_t n_layers, int64_t max_t, bool bloc
         }
     }
     std::shared_ptr<strata::qdh::DonorTier> tier = std::make_shared<strata::qdh::DonorTier>(tier_mib << 20, (int) rows.size());
+    // Step 42's card-resident mode shares the RAM tier by DONOR layer, not by host row: the 16 looping rows use 10
+    // donor layers, and the old per-host-row keys duplicated the same blobs and split one budget 16 ways.
+    const bool card_resident_tier = [] {
+        const char* v = std::getenv("STRATA_QDH_CARD_RESIDENT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    std::vector<int> tier_row_of(rows.size(), 0);
+    if (card_resident_tier) {
+        std::vector<int64_t> seen;
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+            if (!rows[ri].pool) continue;
+            auto it = std::find(seen.begin(), seen.end(), rows[ri].donor_layer);
+            if (it == seen.end()) { seen.push_back(rows[ri].donor_layer); tier_row_of[ri] = (int) seen.size() - 1; }
+            else tier_row_of[ri] = (int) (it - seen.begin());
+        }
+        if (!seen.empty())
+            std::fprintf(stderr, "strata qdh: card-resident donor tier: %zu pool rows share %zu donor-layer RAM tiers\n",
+                         rows.size(), seen.size());
+    }
     std::vector<std::unique_ptr<strata::qdh::DecodeRow>> ds;
     for (size_t ri = 0; ri < rows.size(); ++ri) {
         const auto& rs = rows[ri];
         auto d = std::make_unique<strata::qdh::DecodeRow>();
-        if (!d->open(rs, n_embd, n_layers, max_t, tier, (int) ri, err)) {
+        if (!d->open(rs, n_embd, n_layers, max_t, tier, rs.pool ? tier_row_of[ri] : (int) ri, err)) {
             std::fprintf(stderr, "strata qdh: STRATA_QDH_ROW refused on the window path: %s; the decode row is off\n", err.c_str());
             return;
         }

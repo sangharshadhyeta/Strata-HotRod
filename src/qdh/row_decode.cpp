@@ -988,7 +988,8 @@ void DecodeRow::host_hop(int64_t tb, int n) {
     std::vector<Job> jobs;
     std::vector<DonorGpuPick> gpu;
     std::vector<std::pair<int64_t, PickRef>> gpu_ref;   // the card's picks: their expert, row and rank
-    if (slots && n <= kDonorRows)   // the card path takes the small (live) windows; a larger window is computed on the CPU
+    // Step 42's card-resident mode takes any window size in chunks of 16.  The default keeps step 40/41's small-window rule.
+    if (slots && (slots->resident() || n <= kDonorRows))
         for (auto it = by_e.begin(); it != by_e.end();) {
             const int s = slots->slot(donor_layer_, it->first);
             if (s < 0 || std::any_of(it->second.begin(), it->second.end(), [](const PickRef& p) { return p.k >= kDonorK; })) {
@@ -1014,6 +1015,23 @@ void DecodeRow::host_hop(int64_t tb, int n) {
         }
         hits_ += kv.second.size();
         jobs.push_back(Job{blob, kv.second, kv.first});
+    }
+    // The slots' swaps start before the CPU pool, so their pinned staging copies and HtoD DMA run beside the host's
+    // expert compute (the window's natural overlap point).  A copy lands by the next window's slot() check.
+    if (slots) {
+        for (int room = slots->copies_free(); room > 0; --room) {
+            const Job* best = nullptr;
+            int64_t be = -1;
+            int bs = -1;
+            for (const Job& jb : jobs) {
+                if (best != nullptr && jb.picks.size() <= best->picks.size()) continue;
+                const int s = slots->choose(donor_layer_, jb.expert);
+                if (s >= 0) { best = &jb; be = jb.expert; bs = s; }
+            }
+            if (best == nullptr) break;
+            slots->admit(bs, donor_layer_, be, best->blob, fmt.bytes);
+        }
+        slots->decay();
     }
     // the CPU compute: each job's picks in chunks of at most MAXT tokens (one read of the blob per chunk), run in batches of the pool's cap
     std::vector<ExpertJobMulti> ej;
@@ -1048,22 +1066,6 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
             done[(size_t) p.r] += p.w;
         }
-    }
-    // the slots' swaps: the most used experts of this window that are in RAM and not in a slot take the coldest slots
-    if (slots) {
-        for (int room = slots->copies_free(); room > 0; --room) {
-            const Job* best = nullptr;
-            int64_t be = -1;
-            int bs = -1;
-            for (const Job& jb : jobs) {
-                if (best != nullptr && jb.picks.size() <= best->picks.size()) continue;
-                const int s = slots->choose(donor_layer_, jb.expert);
-                if (s >= 0) { best = &jb; be = jb.expert; bs = s; }
-            }
-            if (best == nullptr) break;
-            slots->admit(bs, donor_layer_, be, best->blob, fmt.bytes);
-        }
-        slots->decay();
     }
     // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
     for (size_t c = 0; c < ej.size(); ++c) {
@@ -1147,9 +1149,11 @@ void DecodeRow::set_fired(bool fired, void* stream) {
 std::string DecodeRow::report() {
     if (const DonorSlots* sl = DonorSlots::get(); sl != nullptr && pool_) {
         const auto s = sl->stats();
-        std::fprintf(stderr, "strata qdh: donor slots: %d of %d filled, %llu picks on the card, %llu copies in, %llu evictions; "
+        std::fprintf(stderr, "strata qdh: donor slots: %d of %d filled, %llu picks on the card, %llu copies in, %llu evictions, "
+                             "%llu launches, %llu timeouts, %llu card picks lost; launch %.1f ms, wait %.1f ms; "
                              "host layer %lld: %llu picks on the CPU\n",
                      s.filled, s.slots, (unsigned long long) s.gpu_picks, (unsigned long long) s.copies, (unsigned long long) s.evictions,
+                     (unsigned long long) s.launches, (unsigned long long) s.timeouts, (unsigned long long) s.lost_picks, s.launch_ms, s.wait_ms,
                      (long long) host_layer_, (unsigned long long) hits_);
     }
     if (!open_ || counters_ == nullptr) return "";
