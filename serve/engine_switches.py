@@ -98,14 +98,14 @@ ROWS = [
     ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
      "Reads the DeltaNet part of the prompt in chunks. 0: off. 1: same math, last bits differ. 2: FP16 matrix products.",
      words("0", "1", "2")),
-    ("STRATA_QDH_DONOR_WHEN", "Use the donor", "words", "always",
+    ("STRATA_QDH_DONOR_WHEN", "Use the donor", "words", "looping",
      "always: donor experts join normal decoding. looping: only in the windows the loop detector fires on.",
      words("always", "looping")),
     ("STRATA_QDH_POOL_RAM_MIB", "Donor RAM store (MiB)", "number", None,
      "RAM the donor's experts may use; the rest of them are read from the SSD. The model's own experts stay all in RAM. "
      "Unset: the donor settings file's value.", num(1.0, True)),
-    ("STRATA_KV_HOST_FILE", "K/V on the SSD", "toggle", False,
-     "Keeps the full K/V copy in a file in the model's folder instead of locked RAM. Off: RAM.", env_on_off()),
+    ("STRATA_KV_HOST_FILE", "K/V on the SSD", "toggle", True,
+     "Keeps the full K/V copy in a file in the model's folder instead of locked RAM; RAM if the drive lacks room. Off: RAM.", env_on_off()),
     ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
      "A donor layer runs only if its forward map (the model's state into the donor) fits at least this well on held-out text. "
      "1 is perfect, 0 useless.", num()),

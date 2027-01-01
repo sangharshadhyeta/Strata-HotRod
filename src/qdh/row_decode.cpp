@@ -680,7 +680,7 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     standins_ = standin_exact_ = 0;
     {
         const char* w = std::getenv("STRATA_QDH_DONOR_WHEN");
-        only_looping_ = pool_ && s.share_conf != 0 && w != nullptr && std::strcmp(w, "looping") == 0;
+        only_looping_ = pool_ && s.share_conf != 0 && !(w != nullptr && std::strcmp(w, "always") == 0);   // default: looping
         idle_ = only_looping_;
     }
     {

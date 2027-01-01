@@ -7003,9 +7003,9 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             const char* hv = std::getenv("STRATA_KV_HOST_GROW");
             strata::qdh::DonorTier::set_ram_floor((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20);
 #ifndef _WIN32
-            // STRATA_KV_HOST_FILE=1 (the settings switch): the K/V file goes in the model's own folder, on the model drive;
+            // On unless STRATA_KV_HOST_FILE=0 (the settings switch): the K/V file goes in the model's own folder, on the model drive;
             // any other value is taken as the folder itself
-            if (const char* kf = std::getenv("STRATA_KV_HOST_FILE"); kf != nullptr && std::string(kf) == "1" && !o.native_preset.empty()) {
+            if (const char* kf = std::getenv("STRATA_KV_HOST_FILE"); (kf == nullptr || *kf == '\0' || std::string(kf) == "1") && !o.native_preset.empty()) {
                 const std::string dir = std::filesystem::path(o.native_preset).parent_path().string();
                 setenv("STRATA_KV_HOST_FILE", dir.empty() ? "." : dir.c_str(), 1);
             }

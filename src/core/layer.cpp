@@ -41,6 +41,7 @@
 #include <cstring>
 #include <limits>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -594,7 +595,7 @@ const char* kv_host_file_dir() {
     if (d == nullptr || *d == '\0' || std::string(d) == "0") return nullptr;
     int pageable = 0;
     if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0) != cudaSuccess || !pageable) {
-        std::fprintf(stderr, "strata: KV streaming: STRATA_KV_HOST_FILE ignored: this GPU cannot read unpinned memory\n");
+        std::fprintf(stderr, "strata: KV streaming: the K/V copy stays in RAM: this GPU cannot read unpinned memory\n");
         return nullptr;
     }
     return d;
@@ -664,7 +665,8 @@ HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_
         const int fd = mkstemp(path.data());
         if (fd >= 0) {
             unlink(path.c_str());
-            if (ftruncate(fd, (off_t) reserved) == 0) m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            // the room is taken now: a drive that filled up later would end the process on a write to the mapping
+            if (posix_fallocate(fd, 0, (off_t) reserved) == 0) m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             close(fd);
         }
         in_file = m != MAP_FAILED;
