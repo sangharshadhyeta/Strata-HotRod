@@ -292,6 +292,8 @@ int DonorSlots::choose(int64_t l, int64_t e) const {
     return best >= 0 && mine >= cold + S.min_gain ? best : -1;
 }
 
+bool DonorSlots::resident() const { return S.resident; }
+
 int DonorSlots::copies_free() {
     int busy = 0;
     for (Slot& s : S.slots) {

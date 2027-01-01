@@ -46,7 +46,7 @@ public:
     bool finish();
     /// Whether the card-resident mode is on (step 42): chunks of any window size take the card, and a slow
     /// window loses only its card picks instead of turning the whole path off.
-    bool resident() const { return S.resident; }
+    bool resident() const;
     /// One use of (donor layer, expert) by the router.
     void note(int64_t donor_layer, int64_t expert);
     /// Whether (donor layer, expert) is hot enough to take a slot now; if so the slot to copy into, else -1.
