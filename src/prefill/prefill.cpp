@@ -1161,7 +1161,9 @@ static int loop_ckpt_dev() {
     return la.loaded() ? (la.cd_omega != 0.0f ? 3 : 2) : 0;
 }
 // the checkpoints the layer-major host copies carry, n tokens each: R_anchor and R_mprev, and R_m0 with cd (the same list as loop_ckpt_dev)
-static int loop_ckpt_host() { return loop_ckpt_dev(); }
+// Loop Detection reads every prompt in one pass (loop_detector_shared: the plain schedule), so nothing of a later pass is ever read back:
+// no checkpoint copies and no pass-1 record in the pinned RAM.
+static int loop_ckpt_host() { return strata::kernels::loop_detector_shared() ? 0 : loop_ckpt_dev(); }
 
 // THE CHECKPOINT ALIAS.  R_mprev takes no loan bytes of its own: in a layer-major visit it is staged from the host at the visit's start
 // (read by the cross-pass mixer or the workspace entry) and written at the end of the visit's FFN half (loop_mat), then copied back to the
@@ -1190,7 +1192,7 @@ static int loop_ckpt_loan() { return loop_ckpt_dev() - (checkpoint_alias_on() ? 
 // (4, 6, 7).  The reuse map is not carried: a later pass writes it and reads it within its own visit (loop_reuse_mark, then the restore).
 static uint64_t loop_lm_rec_bytes_per_token() {
     const auto& la = strata::kernels::loop_adapter();
-    if (!la.loaded()) return 0;
+    if (!la.loaded() || strata::kernels::loop_detector_shared()) return 0;
     uint64_t b = (uint64_t) la.core_len() * ((uint64_t) la.k * sizeof(int32_t) + sizeof(uint16_t));
     if (strata::kernels::loop_keeps(strata::kernels::prefill_loop_type()))
         b += (uint64_t) strata::kernels::loop_record_per_token(la.core_len(), la.k, la.n_embd);
