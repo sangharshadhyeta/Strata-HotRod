@@ -14567,6 +14567,9 @@ int main(int argc, char** argv) {
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            std::shared_ptr<strata::core::StateGate> gate;   ///< Loop Detection: this chat's own detector
+            int64_t gate_row = 0;          ///< the committed rows it has been offered
+            bool hot = false;              ///< its verdict: this chat's windows take every pass
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -14882,7 +14885,17 @@ int main(int argc, char** argv) {
             }
         };
         auto batch_step = [&]() -> bool {
-            if (state_gate_on) sg_disable("more than one request decodes together (batch slots)");
+            // Loop Detection: each chat has its own detector, and a looping chat shares no window with one that is not - the two
+            // groups take turns.  (The control vector's rule is one per process: it still stops here.)
+            const bool det = state_gate_on && strata::core::Verifier::loop_detector_mode();
+            if (state_gate_on && !det) sg_disable("more than one request decodes together (batch slots)");
+            bool any_hot = false, any_cold = false;
+            if (det)
+                for (const BSlot& sl : bs)
+                    if (sl.active) (sl.hot ? any_hot : any_cold) = true;
+            static bool hot_turn = false;
+            if (any_hot && any_cold) hot_turn = !hot_turn;
+            const bool group_hot = any_hot && (!any_cold || hot_turn);
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -14893,7 +14906,7 @@ int main(int argc, char** argv) {
             int A = 0;
             for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxT; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
-                if (bs[(size_t) b].active) {
+                if (bs[(size_t) b].active && (!det || bs[(size_t) b].hot == group_hot)) {
                     first[A] = S;
                     active[A++] = b;
                     rows[S] = b;
@@ -14948,9 +14961,18 @@ int main(int argc, char** argv) {
             }
             const Clock::time_point w0 = Clock::now();
             ver.route_budget_window(false);   // STRATA_ROUTE_BUDGET_DYN: the batch windows are not the decode loop (static budget, else b_lo)
-            if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+            const bool solo_pass_loop = ver.pass_loop();
+            if (det) ver.set_pass_loop(group_hot);
+            const bool ran = ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err);
+            if (det) ver.set_pass_loop(solo_pass_loop);
+            if (!ran || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
+            }
+            std::vector<int32_t> bt_rt;   // Loop Detection: the window's router picks, [row][layer]
+            if (det) {
+                bt_rt.resize((size_t) S * (size_t) g.n_layers);
+                if (!ver.route_top1_last(S, bt_rt.data())) bt_rt.clear();
             }
             const Clock::time_point w1 = Clock::now();
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
@@ -15036,6 +15058,20 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (slot_draft_keep) slot_draft_log(b, ver.final_R_all(), first[t], pos[first[t]], outb[first[t]]);
+                if (!bt_rt.empty()) {   // this chat's committed rows into its own detector
+                    if (!sl.gate) {
+                        strata::core::StateGateConfig c = sg_cfg;
+                        c.latch = false;
+                        sl.gate = std::make_shared<strata::core::StateGate>(c, (int) g.n_layers);
+                    }
+                    for (int j = 0; j < keep[b]; ++j)
+                        sl.gate->offer(sl.gate_row++, bt_rt.data() + (size_t) (first[t] + j) * (size_t) g.n_layers);
+                    if (sl.gate->hot() != sl.hot) {
+                        sl.hot = sl.gate->hot();
+                        std::fprintf(stderr, "strata loop detector: slot %d %s after %lld of its rows here (mean %.4f, level %g)\n", b,
+                                     sl.hot ? "loops" : "stops looping", (long long) sl.gate_row, sl.gate->last_mean(), sg_cfg.level);
+                    }
+                }
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -15048,6 +15084,9 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         if (eos) len_ewma = len_ewma > 0 ? 0.8 * len_ewma + 0.2 * (double) sl.produced : (double) sl.produced;
+                        if (sl.gate)
+                            std::fprintf(stderr, "strata loop detector: slot %d reply done: %lld samples, peak mean %.4f, %s at the end\n", b,
+                                         (long long) sl.gate->samples(), sl.gate->peak(), sl.hot ? "looping" : "not looping");
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
