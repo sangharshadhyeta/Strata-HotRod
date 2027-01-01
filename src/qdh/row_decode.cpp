@@ -18,6 +18,7 @@
 #include "strata/qdh/engram_feed.hpp"
 #include <fcntl.h>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1000,7 +1001,8 @@ void DecodeRow::host_hop(int64_t tb, int n) {
         for (int32_t e : ahead_.observe(picked_now.data(), picked_now.size()))
             if (ahead_read_ && !(slots && slots->slot(donor_layer_, e) >= 0)) tier_->request(tier_row_, e, src_);
     }
-    // hits are computed now; a miss is not computed in this window: it is queued for the background read and its pick contributes nothing
+    // the host's tiers: a pick in a card slot runs on the card, one in RAM on the CPU, and one in neither is read now and computed
+    // in this window too.  Nothing is left out for being on the drive.
     struct Job {
         std::shared_ptr<const DonorBlob> blob;
         std::vector<PickRef> picks;
@@ -1026,39 +1028,63 @@ void DecodeRow::host_hop(int64_t tb, int n) {
                                                        hq_ + t0 * Q, n, gpu);
     if (!on_card)
         for (const auto& g : gpu_ref) by_e[g.first].push_back(g.second);
-    for (auto& kv : by_e) {
-        auto blob = tier_->get(tier_row_, kv.first);
-        if (!blob) {
-            misses_ += kv.second.size();
-            tier_->request(tier_row_, kv.first, src_);
-            continue;
-        }
-        hits_ += kv.second.size();
-        jobs.push_back(Job{blob, kv.second, kv.first});
-    }
-    // the CPU compute: each job's picks in chunks of at most MAXT tokens (one read of the blob per chunk), run in batches of the pool's cap
-    std::vector<ExpertJobMulti> ej;
-    std::vector<std::pair<size_t, size_t>> chunk_range;   // (job, first pick) per ej
-    for (size_t ji = 0; ji < jobs.size(); ++ji) {
-        const auto& pk = jobs[ji].picks;
-        for (size_t from = 0; from < pk.size(); from += strata::kernels::cpu::MAXT) {
-            const size_t cnt = std::min<size_t>(strata::kernels::cpu::MAXT, pk.size() - from);
-            ExpertJobMulti j;
-            j.blob = jobs[ji].blob->data;
-            j.nt = (int) cnt;
-            for (size_t i = 0; i < cnt; ++i) {
-                const PickRef& p = pk[from + i];
-                j.nact[i] = nact_.data() + (size_t) p.r * strata::kernels::cpu::kNativeActBytes;
-                j.out[i] = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
-            }
-            ej.push_back(j);
-            chunk_range.push_back({ji, from});
-        }
-    }
+    // the CPU experts in groups of at most the pool's cap: the group's missing blobs are read side by side, then computed and added
+    // into the rows' outputs, and let go (a large window never holds more than one group's blobs beyond the tier)
+    std::vector<std::pair<int64_t, const std::vector<PickRef>*>> todo;
+    for (const auto& kv : by_e) todo.push_back({kv.first, &kv.second});
     const size_t cap = (size_t) strata::kernels::cpu::ExpertPool::kMaxSplitMulti;   // a copy: the class constant is not defined out of line
-    for (size_t i0 = 0; i0 < ej.size(); i0 += cap) {
-        const int cnt = (int) std::min<size_t>(cap, ej.size() - i0);
-        pool->run_split_multi_native(fmt, ej.data() + i0, cnt);
+    for (size_t g0 = 0; g0 < todo.size(); g0 += cap) {
+        const size_t gn = std::min(cap, todo.size() - g0);
+        std::vector<std::shared_ptr<const DonorBlob>> blobs(gn);
+        std::vector<std::pair<size_t, std::future<std::shared_ptr<const DonorBlob>>>> reads;
+        for (size_t i = 0; i < gn; ++i) {
+            const int64_t e = todo[g0 + i].first;
+            const size_t np = todo[g0 + i].second->size();
+            if (tier_->resident(tier_row_, e)) {
+                blobs[i] = tier_->get(tier_row_, e);
+                if (blobs[i]) { hits_ += np; continue; }
+            }
+            misses_ += np;
+            reads.push_back({i, std::async(std::launch::async, [this, e] { return tier_->fetch(tier_row_, e, src_); })});
+        }
+        for (auto& rd : reads) blobs[rd.first] = rd.second.get();
+        std::vector<ExpertJobMulti> ej;
+        std::vector<std::pair<size_t, size_t>> chunk_range;   // (job, first pick) per ej
+        const size_t j0 = jobs.size();
+        for (size_t i = 0; i < gn; ++i)
+            if (blobs[i]) jobs.push_back(Job{blobs[i], *todo[g0 + i].second, todo[g0 + i].first});
+        for (size_t ji = j0; ji < jobs.size(); ++ji) {
+            const auto& pk = jobs[ji].picks;
+            for (size_t from = 0; from < pk.size(); from += strata::kernels::cpu::MAXT) {
+                const size_t cnt = std::min<size_t>(strata::kernels::cpu::MAXT, pk.size() - from);
+                ExpertJobMulti j;
+                j.blob = jobs[ji].blob->data;
+                j.nt = (int) cnt;
+                for (size_t i = 0; i < cnt; ++i) {
+                    const PickRef& p = pk[from + i];
+                    j.nact[i] = nact_.data() + (size_t) p.r * strata::kernels::cpu::kNativeActBytes;
+                    j.out[i] = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+                }
+                ej.push_back(j);
+                chunk_range.push_back({ji, from});
+            }
+        }
+        for (size_t i0 = 0; i0 < ej.size(); i0 += cap) {
+            const int cnt = (int) std::min<size_t>(cap, ej.size() - i0);
+            pool->run_split_multi_native(fmt, ej.data() + i0, cnt);
+        }
+        // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
+        for (size_t c = 0; c < ej.size(); ++c) {
+            const auto& pk = jobs[chunk_range[c].first].picks;
+            for (size_t i = 0; i < (size_t) ej[c].nt; ++i) {
+                const PickRef& p = pk[chunk_range[c].second + i];
+                const float* o = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
+                float* y = hye_ + (t0 + (size_t) p.r) * Q;
+                for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
+                done[(size_t) p.r] += p.w;
+            }
+        }
+        for (size_t ji = j0; ji < jobs.size(); ++ji) jobs[ji].blob.reset();   // the tier keeps what it has room for
     }
     // the card's picks (the CPU pool ran beside them); if they did not finish, those picks add nothing in this window
     if (on_card && slots->finish()) {
@@ -1079,23 +1105,12 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             for (const Job& jb : jobs) {
                 if (best != nullptr && jb.picks.size() <= best->picks.size()) continue;
                 const int s = slots->choose(donor_layer_, jb.expert);
-                if (s >= 0) { best = &jb; be = jb.expert; bs = s; }
+                if (s >= 0 && tier_->peek(tier_row_, jb.expert)) { best = &jb; be = jb.expert; bs = s; }
             }
             if (best == nullptr) break;
-            slots->admit(bs, donor_layer_, be, best->blob, fmt.bytes);
+            slots->admit(bs, donor_layer_, be, tier_->peek(tier_row_, be), fmt.bytes);
         }
         slots->decay();
-    }
-    // the weighted sum of the computed picks into the rows' outputs (each pick of each row is in exactly one chunk)
-    for (size_t c = 0; c < ej.size(); ++c) {
-        const auto& pk = jobs[chunk_range[c].first].picks;
-        for (size_t i = 0; i < (size_t) ej[c].nt; ++i) {
-            const PickRef& p = pk[chunk_range[c].second + i];
-            const float* o = tmp_.data() + ((size_t) p.r * K + (size_t) p.k) * Q;
-            float* y = hye_ + (t0 + (size_t) p.r) * Q;
-            for (size_t j = 0; j < Q; ++j) y[j] += p.w * o[j];
-            done[(size_t) p.r] += p.w;
-        }
     }
     if (share_conf_) {
         for (int r = 0; r < n; ++r) {

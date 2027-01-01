@@ -2,8 +2,8 @@
 //
 // The tier holds RAW NATIVE BLOBS of donor experts as the donor pack stores them (gate | up | down, quantised, the layout
 // native_expert_forward reads), keyed by (pool row, expert), under one byte budget (pool_ram_mib), least recently used out
-// first.  A pool row's pick is computed on the CPU only when its blob is here (get); a miss is queued for a read from the pack
-// (request), which one reader thread does in the background and inserts when it has the bytes.  Blobs are shared pointers, so an
+// first.  A pick whose blob is not here is read when it is needed (fetch, on the calling thread) and computed in the same window:
+// a donor expert is never left out for being on the drive.  request() is the read-ahead: one reader thread in the background.  Blobs are shared pointers, so an
 // eviction never frees a blob that a compute still reads.
 //
 // Thread safety: get / request / stats may be called from the host thread while the reader thread runs; all shared state is
@@ -42,6 +42,11 @@ public:
 
     /// The blob of (row, expert) when resident (and marks it most recently used), else null.  Counts a hit or a miss for the row.
     std::shared_ptr<const DonorBlob> get(int row, int64_t expert);
+    /// The blob of (row, expert): the resident one, else read from `src` on the calling thread (blocking) and inserted.  Null only
+    /// when the read fails.  The caller's pointer keeps the bytes alive whatever the budget evicts.  Safe from many threads at once.
+    std::shared_ptr<const DonorBlob> fetch(int row, int64_t expert, const std::shared_ptr<const QdhRow>& src);
+    /// The resident blob or null; counts nothing and does not touch the use order.
+    std::shared_ptr<const DonorBlob> peek(int row, int64_t expert) const;
     /// Queues a read of (row, expert) from `src` unless it is resident or already queued.  Never blocks on the disk.
     void request(int row, int64_t expert, std::shared_ptr<const QdhRow> src);
 
@@ -59,7 +64,10 @@ public:
     };
     RowStats stats(int row) const;
     uint64_t resident_bytes() const;
-    uint64_t budget_bytes() const { return budget_; }
+    uint64_t budget_bytes() const;
+    /// The conversation's K/V needs RAM: every tier drops its least recently used blobs until `bytes` are released (or none
+    /// is left) and keeps the smaller budget, so it does not grow back into that room.  Returns the bytes released.
+    static uint64_t give_back_all(uint64_t bytes);
     /// The number of blobs resident now.
     size_t resident_count() const;
 
@@ -76,9 +84,10 @@ private:
     };
     static uint64_t key_of(int row, int64_t expert) { return ((uint64_t) (uint32_t) row << 32) | (uint64_t) (uint32_t) expert; }
     void reader();
+    std::shared_ptr<DonorBlob> read(int row, int64_t expert, const QdhRow* src);   // the file read and its counters
     void insert_locked(uint64_t key, std::shared_ptr<const DonorBlob> blob);
 
-    const uint64_t budget_;
+    uint64_t budget_;   // shrinks when the K/V takes RAM back; under mu_
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::list<Entry> lru_;                                              // front: most recently used

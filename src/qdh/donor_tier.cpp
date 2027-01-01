@@ -4,16 +4,56 @@
 
 #include "strata/qdh/row.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <cstdio>
 
 namespace strata::qdh {
 
+namespace {
+std::mutex g_tiers_mu;
+std::vector<DonorTier*> g_tiers;   // the live tiers, for give_back_all
+}  // namespace
+
+uint64_t DonorTier::budget_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return budget_;
+}
+
+uint64_t DonorTier::give_back_all(uint64_t bytes) {
+    std::lock_guard<std::mutex> all(g_tiers_mu);
+    uint64_t got = 0;
+    for (DonorTier* t : g_tiers) {
+        std::lock_guard<std::mutex> lk(t->mu_);
+        while (got < bytes && !t->lru_.empty()) {
+            const uint64_t b = t->lru_.back().blob->bytes;
+            t->used_ -= b;
+            t->index_.erase(t->lru_.back().key);
+            t->lru_.pop_back();
+            got += b;
+            t->budget_ = t->used_;
+        }
+    }
+#ifdef __GLIBC__
+    if (got > 0) malloc_trim(0);   // the freed blobs go back to the system, not just to the allocator
+#endif
+    return got;
+}
+
 DonorTier::DonorTier(uint64_t budget_bytes, int n_rows) : budget_(budget_bytes), stats_((size_t) (n_rows > 0 ? n_rows : 1)) {
     thread_ = strata::core::spawn_in_engine(strata::core::t_engine, [this] { reader(); });
+    std::lock_guard<std::mutex> all(g_tiers_mu);
+    g_tiers.push_back(this);
 }
 
 DonorTier::~DonorTier() {
+    {
+        std::lock_guard<std::mutex> all(g_tiers_mu);
+        g_tiers.erase(std::remove(g_tiers.begin(), g_tiers.end(), this), g_tiers.end());
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
@@ -35,6 +75,49 @@ std::shared_ptr<const DonorBlob> DonorTier::get(int row, int64_t expert) {
     lru_.splice(lru_.begin(), lru_, it->second);   // most recently used
     if (ok_row) stats_[(size_t) row].hits++;
     return it->second->blob;
+}
+
+std::shared_ptr<const DonorBlob> DonorTier::peek(int row, int64_t expert) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = index_.find(key_of(row, expert));
+    return it == index_.end() ? nullptr : it->second->blob;
+}
+
+std::shared_ptr<const DonorBlob> DonorTier::fetch(int row, int64_t expert, const std::shared_ptr<const QdhRow>& src) {
+    if (auto have = get(row, expert)) return have;
+    std::shared_ptr<DonorBlob> blob = read(row, expert, src.get());
+    if (!blob) return nullptr;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (blob->bytes <= budget_) insert_locked(key_of(row, expert), blob);
+    return blob;
+}
+
+std::shared_ptr<DonorBlob> DonorTier::read(int row, int64_t expert, const QdhRow* src) {
+    // the read itself, outside the lock: a file read of one expert's three slices
+    auto blob = std::make_shared<DonorBlob>();
+    std::string err;
+    bool ok = src != nullptr;
+    if (ok) {
+        const size_t bytes = src->native_format().bytes;
+        blob->bytes = bytes;
+        blob->raw.assign(bytes + 64, 0);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(blob->raw.data());
+        blob->data = blob->raw.data() + ((64 - (p & 63)) & 63);
+        ok = src->read_blob(expert, blob->data, err);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool ok_row = row >= 0 && (size_t) row < stats_.size();
+    if (!ok) {
+        if (ok_row) stats_[(size_t) row].read_fails++;
+        if (ok_row && stats_[(size_t) row].read_fails == 1)
+            std::fprintf(stderr, "strata qdh: donor pool read failed (%s)\n", err.c_str());
+        return nullptr;
+    }
+    if (ok_row) {
+        stats_[(size_t) row].ssd_reads++;
+        stats_[(size_t) row].bytes_read += blob->bytes;
+    }
+    return blob;
 }
 
 bool DonorTier::resident(int row, int64_t expert) const {
@@ -108,33 +191,12 @@ void DonorTier::reader() {
             t = std::move(queue_.front());
             queue_.pop_front();
         }
-        // the read itself, outside the lock: a file read of one expert's three slices
-        auto blob = std::make_shared<DonorBlob>();
-        std::string err;
-        bool ok = t.src != nullptr;
-        if (ok) {
-            const size_t bytes = t.src->native_format().bytes;
-            blob->bytes = bytes;
-            blob->raw.assign(bytes + 64, 0);
-            const uintptr_t p = reinterpret_cast<uintptr_t>(blob->raw.data());
-            blob->data = blob->raw.data() + ((64 - (p & 63)) & 63);
-            ok = t.src->read_blob(t.expert, blob->data, err);
-        }
+        auto blob = read(t.row, t.expert, t.src.get());
         std::lock_guard<std::mutex> lk(mu_);
         inflight_.erase(t.key);
-        const bool ok_row = t.row >= 0 && (size_t) t.row < stats_.size();
-        if (!ok) {
-            if (ok_row) stats_[(size_t) t.row].read_fails++;
-            if (ok_row && stats_[(size_t) t.row].read_fails == 1)
-                std::fprintf(stderr, "strata qdh: donor pool read failed (%s); that pick stays a miss\n", err.c_str());
-            continue;
-        }
-        if (ok_row) {
-            stats_[(size_t) t.row].ssd_reads++;
-            stats_[(size_t) t.row].bytes_read += blob->bytes;
-        }
+        if (!blob) continue;
         if (blob->bytes > budget_) {
-            if (ok_row) stats_[(size_t) t.row].dropped++;
+            if (t.row >= 0 && (size_t) t.row < stats_.size()) stats_[(size_t) t.row].dropped++;
             continue;
         }
         insert_locked(t.key, std::move(blob));

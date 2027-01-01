@@ -421,6 +421,8 @@ bool parse_row(const std::map<std::string, std::string>& kv, const std::string& 
             return false;
         }
     }
+    // the settings page's "Donor RAM store": the donor tier's budget for every pool row, over the spec's (the host is not tiered by it)
+    if (const char* e = std::getenv("STRATA_QDH_POOL_RAM_MIB"); e != nullptr && std::atoll(e) > 0 && pool) r.pool_ram_mib = std::atoll(e);
     // the settings page's switch (off when unset): donor stand-ins on a pool row whose spec does not set them
     if (const char* e = std::getenv("STRATA_QDH_STANDIN"); e != nullptr && *e != '\0' && pool) r.standin = std::atoi(e) != 0 ? 1 : 0;
     if ((r.standin != 0 && r.standin != 1) || (r.standin == 1 && !pool) || r.standin_floor < 0) {

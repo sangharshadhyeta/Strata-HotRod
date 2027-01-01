@@ -101,6 +101,9 @@ ROWS = [
     ("STRATA_QDH_DONOR_WHEN", "Use the donor", "words", "always",
      "always: donor experts join normal decoding. looping: only in the windows the loop detector fires on.",
      words("always", "looping")),
+    ("STRATA_QDH_POOL_RAM_MIB", "Donor RAM store (MiB)", "number", None,
+     "RAM the donor's experts may use; the rest of them are read from the SSD. The model's own experts stay all in RAM. "
+     "Unset: the donor settings file's value.", num(1.0, True)),
     ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
      "A donor layer runs only if its forward map (the model's state into the donor) fits at least this well on held-out text. "
      "1 is perfect, 0 useless.", num()),

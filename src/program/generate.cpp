@@ -1,5 +1,6 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
+#include "strata/qdh/donor_tier.hpp"
 #include "strata/qdh/row.hpp"
 #include "strata/core/io_channel.hpp"
 #include "strata/core/engine_fatal.hpp"
@@ -10294,6 +10295,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             mem = strata::core::sample_host_memory();
             can_give = src.can_give_back();
             if (got == 0) break;
+        }
+        // the donor experts' RAM tier gives way too: the conversation comes before experts that can be read again
+        if (mem && !strata::core::conversation_memory_admit(mem->available, need, floor_b)) {
+            const uint64_t target = floor_b + need + headroom;
+            const uint64_t got = strata::qdh::DonorTier::give_back_all(target > mem->available ? target - mem->available : need);
+            mem = strata::core::sample_host_memory();
+            if (got > 0) std::fprintf(stderr, "strata qdh: the donor's RAM store gave %.2f GiB to the K/V\n", (double) got / 1073741824.0);
         }
         if (!mem || !strata::core::conversation_memory_admit(mem->available, need, floor_b)) {
             std::fprintf(stderr, "strata: the K/V host copy cannot grow to %lld cells: it needs %.2f GiB of RAM, %.2f GiB "
