@@ -1084,7 +1084,16 @@ void DecodeRow::host_hop(int64_t tb, int n) {
                 done[(size_t) p.r] += p.w;
             }
         }
-        for (size_t ji = j0; ji < jobs.size(); ++ji) jobs[ji].blob.reset();   // the tier keeps what it has room for
+        // the blobs the card slots could take stay (as many as can be copied this window, the most picked first); the tier
+        // keeps what it has room for of the rest
+        const size_t room = slots ? (size_t) std::max(0, slots->copies_free()) : 0;
+        std::vector<size_t> held;
+        for (size_t ji = 0; ji < jobs.size(); ++ji)
+            if (jobs[ji].blob && room > 0 && slots->choose(donor_layer_, jobs[ji].expert) >= 0) held.push_back(ji);
+        std::stable_sort(held.begin(), held.end(), [&jobs](size_t a, size_t b) { return jobs[a].picks.size() > jobs[b].picks.size(); });
+        if (held.size() > room) held.resize(room);
+        for (size_t ji = 0; ji < jobs.size(); ++ji)
+            if (std::find(held.begin(), held.end(), ji) == held.end()) jobs[ji].blob.reset();
     }
     // the card's picks (the CPU pool ran beside them); if they did not finish, those picks add nothing in this window
     if (on_card && slots->finish()) {
@@ -1105,10 +1114,10 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             for (const Job& jb : jobs) {
                 if (best != nullptr && jb.picks.size() <= best->picks.size()) continue;
                 const int s = slots->choose(donor_layer_, jb.expert);
-                if (s >= 0 && tier_->peek(tier_row_, jb.expert)) { best = &jb; be = jb.expert; bs = s; }
+                if (s >= 0 && jb.blob) { best = &jb; be = jb.expert; bs = s; }
             }
             if (best == nullptr) break;
-            slots->admit(bs, donor_layer_, be, tier_->peek(tier_row_, be), fmt.bytes);
+            slots->admit(bs, donor_layer_, be, best->blob, fmt.bytes);
         }
         slots->decay();
     }
