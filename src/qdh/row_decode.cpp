@@ -469,7 +469,10 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     // table-value dump.  The attention weights are shared by the rows of one donor layer (one upload per partner layer);
     // the table-value dump and its device buffer are shared by all the rows (one mapping, one buffer - every row reads the
     // same positions of the same stream).
-    if (!s.fwd_ple_W.empty()) {
+    // The single-pass rows (attn_dir) take the table through the per-position dump (pleW_ + ple_map_ below).  A row with the
+    // table input but no attention (the live share rows) takes it through fwd_ple_dev_ (uploaded above from the row's own map)
+    // and the window's live table values; it must NOT become sp_ or it would open the empty ple_file ("cannot open ;").
+    if (!s.fwd_ple_W.empty() && !s.attn_dir.empty()) {
         std::vector<float> W, mean;
         if (!load_npy_f32(s.fwd_ple_W, 2048 * Q, W, err) || !load_npy_f32(s.fwd_ple_mean, 2048, mean, err)) return false;
         if (!upload_half(&pleW_, W, "the table input's map", err)) return false;

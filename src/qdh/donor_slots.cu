@@ -38,6 +38,10 @@ struct Slot {
     uint64_t key = 0;
     bool full = false;
     cudaEvent_t landed = nullptr;
+    uint8_t* stage = nullptr;                 ///< the slot's pinned staging buffer: admit copies the blob here (a plain
+                                              ///< host memcpy) and the DMA runs from here, so the copy never goes through
+                                              ///< the driver's pageable staging pool (step 40: a burst of admits blocked
+                                              ///< the window thread in cudaMemcpyAsync while the card ran the windows)
     std::shared_ptr<const DonorBlob> pending;   // the copy's source, held until it has landed
 };
 
@@ -106,8 +110,13 @@ bool donor_slots_reserve(int n_slots, size_t blob_bytes) {
         return false;
     }
     S.slots.resize((size_t) n_slots);
-    for (Slot& s : S.slots)
+    for (Slot& s : S.slots) {
         if (cudaEventCreateWithFlags(&s.landed, cudaEventDisableTiming) != cudaSuccess) return false;
+        if (cudaHostAlloc((void**) &s.stage, S.stride, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            s.stage = nullptr;
+        }
+    }
     if (cudaStreamCreateWithFlags(&S.run, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&S.copy, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&S.done, cudaEventDisableTiming) != cudaSuccess)
@@ -245,7 +254,12 @@ void DonorSlots::admit(int i, int64_t l, int64_t e, std::shared_ptr<const DonorB
     if (s.full) { S.where.erase(s.key); ++S.st.evictions; }
     s.full = false;
     s.key = key_of(l, e);
-    if (cudaMemcpyAsync(S.base + (size_t) i * S.stride, blob->data, bytes, cudaMemcpyHostToDevice, S.copy) != cudaSuccess ||
+    const uint8_t* src = blob->data;
+    if (s.stage != nullptr) {
+        std::memcpy(s.stage, blob->data, bytes);   // the blob into the slot's pinned staging; the DMA below runs from there
+        src = s.stage;
+    }
+    if (cudaMemcpyAsync(S.base + (size_t) i * S.stride, src, bytes, cudaMemcpyHostToDevice, S.copy) != cudaSuccess ||
         cudaEventRecord(s.landed, S.copy) != cudaSuccess) { off("a copy into a slot failed"); return; }
     s.pending = std::move(blob);
     S.where[s.key] = i;
