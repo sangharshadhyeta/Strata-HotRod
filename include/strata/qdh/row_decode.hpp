@@ -30,6 +30,7 @@
 
 #include "strata/kernels/qdh_row_apply.hpp"
 #include "strata/qdh/demand_gate.hpp"
+#include "strata/qdh/donor_readahead.hpp"
 #include "strata/qdh/donor_tier.hpp"
 #include "strata/qdh/row.hpp"
 
@@ -196,6 +197,10 @@ private:
     float standin_edge_ = 1.0f, standin_budget_ = 0.1f, standin_wmax_ = 0.0f;
     float* hlog_ = nullptr;               ///< stand-ins: the donor router's logits of the window's rows (pinned)
     uint64_t standins_ = 0, standin_exact_ = 0;   ///< missed picks replaced / left out because the rule keeps them exact
+    /// STRATA_QDH_READAHEAD (opt-in): 1 learns the next window's donor experts and reads them into the RAM tier, log learns and
+    /// scores only, unset or 0 does neither.
+    DonorReadahead ahead_;
+    bool ahead_on_ = false, ahead_read_ = false;
     float* share_ = nullptr;
     int32_t *crank_ = nullptr, *hcrank_ = nullptr;   ///< the donor picks' rank in the combined list (device, pinned) [max_t][K]
     float *cweight_ = nullptr, *hcweight_ = nullptr;   ///< their weight in it

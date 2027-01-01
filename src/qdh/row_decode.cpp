@@ -677,6 +677,12 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     standin_budget_ = (float) s.standin_budget;
     standin_wmax_ = (float) s.standin_wmax;
     standins_ = standin_exact_ = 0;
+    {
+        const char* e = std::getenv("STRATA_QDH_READAHEAD");
+        ahead_on_ = pool_ && e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "log") == 0);
+        ahead_read_ = ahead_on_ && std::strcmp(e, "1") == 0;
+        if (ahead_on_) ahead_.configure((int) NE_);
+    }
     if (standin_ && !alloc_pinned(reinterpret_cast<void**>(&hlog_), T * (size_t) NE * 4, "the donor router logits (host)", err)) return false;
     share_conf_ = s.share_conf == 1;
     min_donor_ = (int) s.min_donor;
@@ -920,6 +926,7 @@ void DecodeRow::pool_fail(const char* why) {
 }
 
 void DecodeRow::host_hop(int64_t tb, int n) {
+    std::vector<int32_t> picked_now;
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
     if (gated_ && !demand_gate_.on()) return;   // demand gate off: no CPU compute, no SSD read (g is 0, so the device side adds nothing)
     strata::kernels::cpu::ExpertPool* pool = g_host_pool;
@@ -955,6 +962,7 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             if (w == 0.0f || e < 0 || e >= NE_) continue;
             ++picks_host_;
             if (slots) slots->note(donor_layer_, e);
+            if (ahead_on_) picked_now.push_back((int32_t) e);   // the router's own pick, before any stand-in
             if (standin_ && !tier_->resident(tier_row_, e) && !(slots && slots->slot(donor_layer_, e) >= 0)) {   // the k-th strongest pick (k from 0) is not in RAM
                 tier_->request(tier_row_, e, src_);             // it is still read for later windows
                 const float* score = hlog_ + t * (size_t) NE_;
@@ -978,6 +986,10 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             }
             by_e[e].push_back(PickRef{r, (int) k, w});
         }
+    }
+    if (ahead_on_) {   // learn this window's picks; read the predicted next ones (the tier ignores what it already has or is reading)
+        for (int32_t e : ahead_.observe(picked_now.data(), picked_now.size()))
+            if (ahead_read_ && !(slots && slots->slot(donor_layer_, e) >= 0)) tier_->request(tier_row_, e, src_);
     }
     // hits are computed now; a miss is not computed in this window: it is queued for the background read and its pick contributes nothing
     struct Job {
@@ -1120,14 +1132,17 @@ void DecodeRow::poll_dump() {
         if (now - live_at_ >= 5.0 && cudaMemcpy(tr, trace_, sizeof tr, cudaMemcpyDeviceToHost) == cudaSuccess) {
             unsigned long long rows = 0, picks = 0;
             for (int i = 0; i <= 8; ++i) { rows += tr[i] - llast_[i]; picks += (unsigned long long) (tr[i] - llast_[i]) * i; }
-            // the host picks kept at each donor count (k_share's table for 8 host and 6 donor picks)
-            static const int kKept[9] = {8, 8, 7, 5, 4, 2, 1, 1, 1};
-            double kept = 0.0;
-            for (int i = 0; i <= 8; ++i) kept += (double) (tr[i] - llast_[i]) * kKept[i];
+            const double kept = (double) (tr[15] - llast_[15]);   // the host experts that ran (all of them, except on hand-off)
             if (rows > 0)
                 std::fprintf(stderr, "strata qdh live: layer %lld experts per token: DeepSeek %.2f, Qwen %.2f (DeepSeek %.0f%% of them), weight share %.1f%%, up %u down %u, detector rows %u, stand-ins %llu (left out %llu)\n",
                              (long long) host_layer_, (double) picks / (double) rows, kept / (double) rows, 100.0 * (double) picks / ((double) picks + kept),
                              (tr[14] - llast_[14]) / 100.0 / (double) rows, tr[9] - llast_[9], tr[10] - llast_[10], tr[13] - llast_[13], (unsigned long long) standins_, (unsigned long long) standin_exact_);
+            if (ahead_on_ && rows > 0) {
+                const DonorReadahead::Counters& ac = ahead_.counters();
+                std::fprintf(stderr, "strata qdh readahead: layer %lld picked %llu, predicted %llu, new %llu, of those predicted %llu, guesses %llu\n",
+                             (long long) host_layer_, (unsigned long long) ac.picked, (unsigned long long) ac.predicted,
+                             (unsigned long long) ac.fresh, (unsigned long long) ac.fresh_hit, (unsigned long long) ac.guesses);
+            }
             for (int i = 0; i < 16; ++i) llast_[i] = tr[i];
             live_at_ = now;
         }
@@ -1207,6 +1222,15 @@ std::string DecodeRow::report() {
                       (unsigned long long) gc.n_on, gc.n_off ? gc.sum_off / (double) gc.n_off : 0.0, (unsigned long long) gc.n_off,
                       demand_gate_.on() ? "on" : "off");
         out += gb;
+    }
+    if (ahead_on_) {   // the donor read-ahead's held-out score (each prediction was made before the window that scores it)
+        const DonorReadahead::Counters& ac = ahead_.counters();
+        char rb[320];
+        std::snprintf(rb, sizeof rb,
+                      "strata qdh readahead: layer %lld (%s) windows %llu, picked %llu, predicted %llu, new since last window %llu, of those predicted %llu, guesses %llu\n",
+                      (long long) host_layer_, ahead_read_ ? "reading" : "log only", (unsigned long long) ac.windows, (unsigned long long) ac.picked,
+                      (unsigned long long) ac.predicted, (unsigned long long) ac.fresh, (unsigned long long) ac.fresh_hit, (unsigned long long) ac.guesses);
+        out += rb;
     }
     if (!pool_) return out;
     // pool: the cumulative host counters and the tier's (since open)

@@ -109,7 +109,7 @@ struct QdhRowArgs {
     // share_conf (all null / 0 when off): the number of donor picks and the row's share are decided per token by router confidence
     const float* host_w = nullptr;   ///< [n][KH] the host router's weights of the same rows (device)
     int KH = 0;                      ///< the host's picks per token
-    float* share = nullptr;          ///< [n] the share of the row: the host weight that the winning donor picks displace
+    float* share = nullptr;          ///< [n] the donor's share of the row's mix (k_share)
     int32_t* crank = nullptr;        ///< [n][K] each winning donor pick's rank among all experts that run on the row (host kept + donor)
     float* cweight = nullptr;        ///< [n][K] its weight in that combined mix
     float* usual = nullptr;          ///< [33]: per rank the sums of the host weights [0..15] and donor weights [16..31], [32] rows (live)
