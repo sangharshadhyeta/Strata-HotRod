@@ -69,8 +69,10 @@ except ImportError:
     from prompt_cache import PromptCache
 try:   # serve/capture.py: the capture record (docs/SPEC-capture.md; STRATA_CAPTURE=1 or "capture": true)
     from . import capture as capture_mod
+    from . import qdh_fit
 except ImportError:
     import capture as capture_mod
+    import qdh_fit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -3674,6 +3676,7 @@ def child_env(cfg: dict) -> dict:
             env.pop(str(k), None)
             continue
         env[str(k)] = str(v)
+    env = qdh_fit.apply(env)                          # the donor rows whose maps fit too poorly are left out (About page)
     cap_cfg = capture_mod.settings(cfg, env)         # the capture record on (STRATA_CAPTURE=1 or "capture": true): the engine's D records
     if cap_cfg is not None:                          # go to the same ring folder, under this build's fingerprint (src/core/capture_writer.cpp)
         env["STRATA_CAPTURE"] = "1"

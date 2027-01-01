@@ -98,6 +98,12 @@ ROWS = [
     ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
      "Reads the DeltaNet part of the prompt in chunks. 0: off. 1: same math, last bits differ. 2: FP16 matrix products.",
      words("0", "1", "2")),
+    ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
+     "A donor layer runs only if its forward map (the model's state into the donor) fits at least this well on held-out text. "
+     "1 is perfect, 0 useless.", num()),
+    ("STRATA_QDH_MIN_RET_FIT", "Donor layer cutoff: return fit", "number", 0.15,
+     "A donor layer runs only if its return map (the donor's output back into the model) fits at least this well on held-out text. "
+     "1 is perfect, 0 useless.", num()),
     ("STRATA_ROUTE_RESIDENT", "Stand-in margin", "number", 0.0,
      "How far an expert already on the card may stand in for a missing one; 0 turns stand-ins off.", num()),
     ("STRATA_ROUTE_RESIDENT_RANKS", "Stand-in ranks", "text", "6-9",
