@@ -678,6 +678,11 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     standin_wmax_ = (float) s.standin_wmax;
     standins_ = standin_exact_ = 0;
     {
+        const char* w = std::getenv("STRATA_QDH_DONOR_WHEN");
+        only_looping_ = pool_ && s.share_conf != 0 && w != nullptr && std::strcmp(w, "looping") == 0;
+        idle_ = only_looping_;
+    }
+    {
         const char* e = std::getenv("STRATA_QDH_READAHEAD");
         ahead_on_ = pool_ && e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "log") == 0);
         ahead_read_ = ahead_on_ && std::strcmp(e, "1") == 0;
@@ -835,6 +840,7 @@ bool DecodeRow::set_weights(const std::vector<float>& g, std::string& err) {
 }
 
 void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, void* stream, const float* host_w, int KH, const float* ple_tb) {
+    if (idle_) return;   // donor only while looping, and the detector is quiet
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t Q = (size_t) Q_, K = (size_t) K_, N = (size_t) n, t0 = (size_t) tb;
@@ -903,7 +909,7 @@ void DecodeRow::pre_launch(int64_t tb, int n, const float* x_tb, int64_t pos0, v
 }
 
 void DecodeRow::post_launch(int64_t tb, int n, const float* x_tb, float* bo_tb, const float* routed_tb, void* stream) {
-    if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    if (!open_ || !pool_ || pool_off_ || idle_ || n <= 0) return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const size_t Q = (size_t) Q_, N = (size_t) n, t0 = (size_t) tb;
     (void) cudaMemcpyAsync(ye_ + t0 * Q, hye_ + t0 * Q, N * Q * 4, cudaMemcpyHostToDevice, st);
@@ -930,6 +936,7 @@ void DecodeRow::pool_fail(const char* why) {
 void DecodeRow::host_hop(int64_t tb, int n) {
     std::vector<int32_t> picked_now;
     if (!open_ || !pool_ || pool_off_ || n <= 0) return;
+    if (idle_) return;
     if (gated_ && !demand_gate_.on()) return;   // demand gate off: no CPU compute, no SSD read (g is 0, so the device side adds nothing)
     strata::kernels::cpu::ExpertPool* pool = g_host_pool;
     if (pool == nullptr) {
@@ -1160,6 +1167,7 @@ void DecodeRow::poll_dump() {
 }
 
 void DecodeRow::set_fired(bool fired, void* stream) {
+    idle_ = only_looping_ && !fired;
     if (open_ && share_conf_) (void) cudaMemsetAsync(force_, fired ? 1 : 0, 4, static_cast<cudaStream_t>(stream));
 }
 

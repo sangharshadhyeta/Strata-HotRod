@@ -201,6 +201,8 @@ private:
     /// scores only, unset or 0 does neither.
     DonorReadahead ahead_;
     bool ahead_on_ = false, ahead_read_ = false;
+    /// STRATA_QDH_DONOR_WHEN=looping: the whole row (maps, donor router, experts, reads) is skipped until the detector fires.
+    bool only_looping_ = false, idle_ = false;
     float* share_ = nullptr;
     int32_t *crank_ = nullptr, *hcrank_ = nullptr;   ///< the donor picks' rank in the combined list (device, pinned) [max_t][K]
     float *cweight_ = nullptr, *hcweight_ = nullptr;   ///< their weight in it
