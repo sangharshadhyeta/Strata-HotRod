@@ -144,7 +144,7 @@ __global__ void k_topk(const float* logits, int NE, int K, int renorm, const int
 // The host picks left out get weight 0 in host_w BEFORE the host computes them; the kept ones are scaled to the row's old weight sum.
 // Grid n, one thread.
 __global__ void k_share(float* host_w, int KH, int K, float* wpick, const float* g, float* share, float* usual, int32_t* nbuf,
-                        const int32_t* force, int32_t* crank, float* cweight, float map_score, int min_donor, uint32_t* tr) {
+                        const int32_t* force, int32_t* crank, float* cweight, float map_score, int min_donor, uint32_t* tr, int loop_only) {
     const int t = (int) blockIdx.x;
     if (g[t] == 0.0f) { nbuf[t] = -1; share[t] = 0.0f; return; }
     float q[16];
@@ -182,6 +182,8 @@ __global__ void k_share(float* host_w, int KH, int K, float* wpick, const float*
         const int nd = (hk * top * 2 + KH) / (2 * KH);   // 0 .. top for hk = 0 .. KH
         for (int i = top - nd; i < top; ++i) u += dsum > 0.0f ? d[i] / dsum : 0.0f;
         take = 1.0f / (1.0f + u);
+    } else if (loop_only != 0) {   // the donor sits out until the detector fires
+        m = 0;
     } else if (cnt > 0.0f) {
         for (int i = m; i < top; ++i) {
             const int j = i == 0 ? KH - 1 : bar(i + 1);
@@ -803,7 +805,7 @@ void qdh_row_pre(const QdhRowArgs& a, void* stream) {
     k_topk<<<(unsigned) n, 128, (size_t) a.NE * sizeof(float), st>>>(a.logits, a.NE, a.K, a.renorm, a.slot_of, a.pick, a.wpick, a.counters,
                                                                     a.g, a.min_prob, a.skip, a.hist);
     if (a.share != nullptr && a.host_w != nullptr && a.KH > 0 && a.KH <= 16 && a.K <= 16) {
-        k_share<<<(unsigned) n, 1, 0, st>>>(const_cast<float*>(a.host_w), a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force, a.crank, a.cweight, a.map_score, a.min_donor, a.trace);
+        k_share<<<(unsigned) n, 1, 0, st>>>(const_cast<float*>(a.host_w), a.KH, a.K, a.wpick, a.g, a.share, a.usual, a.nbuf, a.force, a.crank, a.cweight, a.map_score, a.min_donor, a.trace, a.loop_only);
         k_share_trace<<<1, 1, 0, st>>>(a.nbuf, a.share, n, a.trace, a.force);
     }
 }

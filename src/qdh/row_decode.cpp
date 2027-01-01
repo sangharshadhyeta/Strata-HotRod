@@ -800,6 +800,8 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
         a.trace = trace_;
         a.force = force_;
         a.min_donor = min_donor_;
+        const char* lo = std::getenv("STRATA_QDH_DONOR_WHEN");
+        a.loop_only = lo != nullptr && std::strcmp(lo, "looping") == 0;
     }
     a.ring = ring_;
     a.ring_at = ring_at_;
@@ -987,7 +989,7 @@ void DecodeRow::host_hop(int64_t tb, int n) {
             by_e[e].push_back(PickRef{r, (int) k, w});
         }
     }
-    if (ahead_on_) {   // learn this window's picks; read the predicted next ones (the tier ignores what it already has or is reading)
+    if (ahead_on_ && !picked_now.empty()) {   // learn this window's picks and read the predicted next ones; no donor picks, no reads
         for (int32_t e : ahead_.observe(picked_now.data(), picked_now.size()))
             if (ahead_read_ && !(slots && slots->slot(donor_layer_, e) >= 0)) tier_->request(tier_row_, e, src_);
     }

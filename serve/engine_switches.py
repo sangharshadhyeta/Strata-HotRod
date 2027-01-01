@@ -98,6 +98,9 @@ ROWS = [
     ("STRATA_GDN_CHUNKED", "Chunked DeltaNet prompt scan", "words", "0",
      "Reads the DeltaNet part of the prompt in chunks. 0: off. 1: same math, last bits differ. 2: FP16 matrix products.",
      words("0", "1", "2")),
+    ("STRATA_QDH_DONOR_WHEN", "Use the donor", "words", "always",
+     "always: donor experts join normal decoding. looping: only in the windows the loop detector fires on.",
+     words("always", "looping")),
     ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
      "A donor layer runs only if its forward map (the model's state into the donor) fits at least this well on held-out text. "
      "1 is perfect, 0 useless.", num()),

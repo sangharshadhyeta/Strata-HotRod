@@ -117,6 +117,7 @@ struct QdhRowArgs {
     uint32_t* trace = nullptr;       ///< [16]: [0..8] rows by picks won, [9] up, [10] down, [11] same, [12] last+1, [13] detector rows, [14] share sum (1e-4)
     const int32_t* force = nullptr;  ///< [1] nonzero: the loop detector fired on this window, every donor pick wins
     int min_donor = 0;               ///< donor picks that always enter
+    int loop_only = 0;               ///< 1: the donor takes part only while the detector's flag is set (STRATA_QDH_DONOR_WHEN=looping)
     // the shuffled control (null / 0 when off): the row adds the donor output of `lag` tokens back
     float* ring = nullptr;           ///< [2 lag][H]
     int32_t* ring_at = nullptr;      ///< [1] tokens seen

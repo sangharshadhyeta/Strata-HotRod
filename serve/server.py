@@ -7687,7 +7687,7 @@ def make_handler(svc: Service):
             self.sse_started = True                         # an error from here on ends the stream (_json), not a new response
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", "no-cache, no-transform")   # no-transform: a compressing proxy (code-server /proxy/) would hold the stream back
             self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
             self._cors()
             self.end_headers()
