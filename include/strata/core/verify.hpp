@@ -720,9 +720,12 @@ private:
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     uint64_t batch_graph_floor_ = 0;       ///< set_batch_graph_floor
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
+    bool bm_loop_ = false;                 ///< Loop Detection: the batch window being recorded or run takes every pass
+    std::map<int, int64_t> slot_loop_pos_; ///< per slot: the position of its last looped window (-1 or absent: its last window was plain)
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+        k.push_back(bm_loop_ ? 1 : 0);   // Loop Detection: a looped batch window has its own graphs
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {

@@ -4928,7 +4928,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // execution schedule (0..n_layers-1 when the loop adapter is off; expands the core passes when on): each step's
     // state ordinals (gdn_slot / qsa_slot) are the layer's own, as the old per-layer index tables were
     const bool shared = strata::kernels::loop_detector_shared() && loop_adapter().loaded();
-    const bool plain = plain_rec_ || (batch_rec_ && shared);
+    const bool plain = plain_rec_ || (batch_rec_ && shared && !bm_loop_);
     const auto loop_plan = cyc ? cvis->steps : build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_, plain);
     const bool loop_on = loop_adapter().loaded() && !plain;
     // --loop-adapter, loop types 1-4 (STRATA_LOOP_TYPE, read once): the pass-1 record is the route's K picks per window row (max_t rows)
@@ -4936,7 +4936,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // Later-pass device plan (loop_dplan_, see init) for this window.  Off where the host must see each step: the adaptive gate (it holds a
     // layer's plan for the adaptive copies), a chain or a cyclic split, the remote helpers, the PCIe balance, the spec split, the layer-major
     // latent branch and the profiler.  Off, a later pass waits on the host as before.
-    const bool dpl = loop_dplan_ && loop_on && adapt_gate_ == nullptr && next_ == nullptr && !cyc && !split_ && remote_opt_ == nullptr &&
+    const bool dpl = loop_dplan_ && loop_on && !(batch_rec_ && bm_loop_) && adapt_gate_ == nullptr && next_ == nullptr && !cyc && !split_ && remote_opt_ == nullptr &&
                      m_bal_ == nullptr && !ar_on() && !latent_ && !prof_on_ && skip_ != nullptr;
     if (loop_on && (!strata::kernels::loop_records_k_supported(K) || lp_orig_ == nullptr || (int64_t) T > lp_rows_)) {
         err = "verify: --loop-adapter's pass-1 record needs a top-k the route kernels have an instance for and a window within max_t";
@@ -11039,7 +11039,37 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     qdh_between_windows();   // QDH M5: the dump slots taken by the last window
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (lb_ == 0) router_trace_tokens(tokens, S);   // STRATA_ROUTER_TRACE (measurement)
+    // Loop Detection: the serve loop puts only chats with the same verdict in one window (set_pass_loop), so the window runs
+    // one pass or every pass as a whole
+    const bool det = loop_detector_mode() && strata::kernels::loop_detector_shared() && loop_adapter().loaded();
+    bm_loop_ = det && seg_det_loop_;
+    rt_last_ok_ = false;
     if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
+    if (det) {
+        for (int t = 0; t < S; ++t) {
+            if (t > 0 && rows[t] == rows[t - 1]) continue;   // (a slot's rows are contiguous: its first position)
+            int64_t& looped = slot_loop_pos_.try_emplace(rows[t], -1).first->second;
+            if (!bm_loop_) { looped = -1; continue; }
+            if (!(looped >= 0 && pos[t] > looped && pos[t] - looped <= kVerifyMaxT)) {
+                // the slot comes from a plain window: its later passes' GDN states start from the layer's own (as the solo window's)
+                SessionState& sx = *slots_[(size_t) rows[t]];
+                const size_t bytes = ((size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                      (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * sizeof(float);
+                for (const LoopStep& stp : sched_) {
+                    if (stp.pass == 0 || is_qsa_layer(g, stp.layer)) continue;
+                    for (const LoopStep& b : plain_sched_)
+                        if (b.layer == stp.layer &&
+                            cudaMemcpyAsync(sx.gdn_state + (size_t) (stp.gdn_slot - sx.gdn_ord0) * (bytes / sizeof(float)),
+                                            sx.gdn_state + (size_t) (b.gdn_slot - sx.gdn_ord0) * (bytes / sizeof(float)), bytes,
+                                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                            err = "verify batch: the loop's state copy failed";
+                            return false;
+                        }
+                }
+            }
+            looped = pos[t];
+        }
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -11047,7 +11077,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     volatile uint32_t* const flag = h_flag_;
     // E6: one handshake per step of the window's schedule (the record walks sched_ on the device): a loop has more steps than layers, and
     // each step's layer and visit come from the schedule (without a loop: the layers lb_ .. le_ - 1, one step each, as before)
-    const std::vector<strata::kernels::LoopStep>& bsched = strata::kernels::loop_detector_shared() ? plain_sched_ : sched_;
+    const std::vector<strata::kernels::LoopStep>& bsched = strata::kernels::loop_detector_shared() && !bm_loop_ ? plain_sched_ : sched_;
     const int64_t steps = (int64_t) bsched.size();
     // #646: a stage whose every expert is resident plans on the device and raises no host doorbells, so the
     // per-layer spin below has nothing to wait for: without the PLE flag the graph finishes with the ring silent
@@ -11069,6 +11099,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        rt_last_ok_ = true;
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
@@ -11144,6 +11175,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+    rt_last_ok_ = true;
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
