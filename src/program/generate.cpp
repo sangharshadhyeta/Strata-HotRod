@@ -8215,9 +8215,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
-    // donor experts on the tiers: VRAM slots per donor pool row, taken before the host's cache is sized, so the cache gets
-    // that much smaller (donor_slots.hpp).  STRATA_QDH_DONOR_SLOTS_PER_ROW raises the step-40 default of 7; the
-    // step-42 card-resident mode keeps the slots and the card path alive across a slow window.
+    // donor experts on the tiers: 7 VRAM slots per donor pool row, taken before the host's cache is sized, so the cache gets
+    // that much smaller (donor_slots.hpp)
     if (const char* sp = std::getenv("STRATA_QDH_ROW"); sp != nullptr && sp[0] != '\0') {
         std::vector<strata::qdh::RowSpec> rows;
         std::string qerr;
@@ -8229,22 +8228,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             if (!r.pool) continue;
             if (donor.open(r, g.n_embd, qerr)) {
                 const size_t blob = donor.native_format().bytes;
-                int slots_per_row = strata::qdh::kDonorSlotsPerRow;
-                if (const char* v = std::getenv("STRATA_QDH_DONOR_SLOTS_PER_ROW")) {
-                    const long long n = std::atoll(v);
-                    if (n > 0) slots_per_row = (int) n;
-                }
-                const bool card_resident = [] {
-                    const char* v = std::getenv("STRATA_QDH_CARD_RESIDENT");
-                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-                }();
-                const int n_slots = n_pool * slots_per_row;
+                const int n_slots = n_pool * strata::qdh::kDonorSlotsPerRow;
                 strata::qdh::donor_slots_set_rule(o.adapt_decay, o.adapt_min_gain);
-                strata::qdh::donor_slots_set_resident(card_resident);
                 if (strata::qdh::donor_slots_reserve(n_slots, blob))
-                    std::fprintf(stderr, "strata generate: donor experts: %d VRAM slots (%.0f MiB, %d per pool row, card-resident %s) "
-                                 "taken from the expert cache's room\n",
-                                 n_slots, (double) n_slots * (double) blob / 1048576.0, slots_per_row, card_resident ? "on" : "off");
+                    std::fprintf(stderr, "strata generate: donor experts: %d VRAM slots (%.0f MiB) taken from the expert cache's room\n",
+                                 n_slots, (double) n_slots * (double) blob / 1048576.0);
                 else
                     std::fprintf(stderr, "strata generate: donor experts: no VRAM for %d slots; they run on the CPU\n", n_slots);
             }

@@ -47,7 +47,6 @@ struct Slot {
 
 struct State {
     bool on = false;
-    bool resident = false;   ///< step 42: a timeout costs only that window's card picks; the slots stay resident
     size_t stride = 0, blob = 0;
     uint8_t* base = nullptr;
     std::vector<Slot> slots;
@@ -133,12 +132,6 @@ void donor_slots_set_rule(float decay, float min_gain) {
     S.min_gain = min_gain;
 }
 
-void donor_slots_set_resident(bool on) {
-    S.resident = on;
-    if (on && S.on)
-        std::fprintf(stderr, "strata qdh: donor slots are card-resident: a slow window loses only its card picks; the slots stay on the card\n");
-}
-
 DonorSlots* DonorSlots::get() {
     static DonorSlots d;
     return S.on ? &d : nullptr;
@@ -158,7 +151,6 @@ bool DonorSlots::prepare(int n_embd, int n_ff) {
 
 bool DonorSlots::launch(int gu_type, int d_type, size_t up_off, size_t down_off, int n_embd, int n_ff, const float* x, int n_rows,
                         const std::vector<DonorGpuPick>& picks) {
-    const auto t_launch = std::chrono::steady_clock::now();
     S.picks.clear();
     if (!S.on || picks.empty() || !iq::supported(gu_type) || !iq::supported(d_type)) return false;
     for (const DonorGpuPick& p : picks)
@@ -228,8 +220,6 @@ bool DonorSlots::launch(int gu_type, int d_type, size_t up_off, size_t down_off,
     }
     if (cudaEventRecord(S.done, s) != cudaSuccess || cudaGetLastError() != cudaSuccess) { off("a launch failed"); return false; }
     S.picks = picks;
-    S.st.launches++;
-    S.st.launch_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_launch).count();
     return true;
 }
 
@@ -246,22 +236,7 @@ bool DonorSlots::finish() {
     while ((q = cudaEventQuery(S.done)) == cudaErrorNotReady)
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) break;
     (void) cudaGetLastError();
-    const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    S.st.wait_ms += waited;
-    if (q != cudaSuccess) {
-        if (q == cudaErrorNotReady && S.resident) {
-            // Step 42: the card-resident tier keeps its slots and its stream.  This window's card picks are lost
-            // (the CPU pool did not take them), but the next window starts from the same resident set instead of
-            // falling back to CPU-only for the rest of the run.
-            S.st.timeouts++;
-            S.st.lost_picks += S.picks.size();
-            S.picks.clear();
-            return false;
-        }
-        off("its kernels did not finish beside the window's wait");
-        S.picks.clear();
-        return false;
-    }
+    if (q != cudaSuccess) { off("its kernels did not finish beside the window's wait"); S.picks.clear(); return false; }
     for (const DonorGpuPick& p : S.picks) {
         const size_t off = ((size_t) (p.row / kDonorRows) * (kDonorRows * kDonorK) + (size_t) (p.row % kDonorRows) * kDonorK + (size_t) p.k) *
                            (size_t) S.n_embd;
@@ -292,7 +267,6 @@ int DonorSlots::choose(int64_t l, int64_t e) const {
     return best >= 0 && mine >= cold + S.min_gain ? best : -1;
 }
 
-bool DonorSlots::resident() const { return S.resident; }
 
 int DonorSlots::copies_free() {
     int busy = 0;

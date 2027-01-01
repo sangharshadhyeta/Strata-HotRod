@@ -13,18 +13,16 @@ namespace strata::qdh {
 
 struct DonorBlob;
 
-constexpr int kDonorSlotsPerRow = 7;   ///< 6 run + 1 spare (the owner's rule; the step-40 default)
+constexpr int kDonorSlotsPerRow = 7;   ///< 6 run + 1 spare (the owner's rule)
 constexpr int kDonorK = 8;             ///< entries per row in the scratch buffers (the donor runs up to 6)
-constexpr int kDonorRows = 16;         ///< window rows one card launch takes; a larger window runs as chunks of 16
+constexpr int kDonorRows = 16;         ///< window rows the card path takes per chunk; a larger window is computed on the CPU
+                                       ///< (step 41: the card kernels crawl while the window's main stream waits on the host
+                                       ///< - the 10 s bounded wait of a big window's chunked launch burned every window)
 
 /// Allocates `n_slots` slots of blob_bytes.  false (nothing kept): no device memory.  Called once, before the cache sizing.
 bool donor_slots_reserve(int n_slots, size_t blob_bytes);
 /// The usage rule's two values: the host cache's --adapt-decay and --adapt-min-gain.
 void donor_slots_set_rule(float decay, float min_gain);
-/// Step 42's card-resident mode: a launch that misses its bounded wait loses only that window's card picks; the
-/// slots and the card path stay on for later windows.  Off (the step-40/41 default): the first timeout turns the
-/// whole card path off and the rest of the run is CPU-only.
-void donor_slots_set_resident(bool on);
 
 struct DonorGpuPick {
     int slot = -1, row = 0, k = 0;
@@ -44,9 +42,6 @@ public:
                 const std::vector<DonorGpuPick>& picks);
     /// Waits for the launched work and writes each pick's output.  false: it did not finish; the card path is off from now.
     bool finish();
-    /// Whether the card-resident mode is on (step 42): chunks of any window size take the card, and a slow
-    /// window loses only its card picks instead of turning the whole path off.
-    bool resident() const;
     /// One use of (donor layer, expert) by the router.
     void note(int64_t donor_layer, int64_t expert);
     /// Whether (donor layer, expert) is hot enough to take a slot now; if so the slot to copy into, else -1.
@@ -57,11 +52,7 @@ public:
     int copies_free();
     void decay();
 
-    struct Stats {
-        uint64_t gpu_picks = 0, copies = 0, evictions = 0, timeouts = 0, lost_picks = 0, launches = 0;
-        double launch_ms = 0.0, wait_ms = 0.0;
-        int slots = 0, filled = 0;
-    };
+    struct Stats { uint64_t gpu_picks = 0, copies = 0, evictions = 0; int slots = 0, filled = 0; };
     Stats stats() const;
 };
 
