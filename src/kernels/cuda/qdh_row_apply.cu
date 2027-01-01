@@ -5,6 +5,7 @@
 
 #include "strata/kernels/f16_bits.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace strata::kernels {
@@ -415,184 +416,296 @@ __device__ float qdh_block_sum(float v, float* red, int tid) {
     return r;
 }
 
-// q[t][o] += (ple[t] - ple_mean) @ pleW.  Grid (ceil(Q / kThreads), n).
+// q[t][o] += (ple[t] - ple_mean) @ pleW.  Grid (ceil(Q / 256), n), each thread two adjacent outputs (a half2 of the
+// weight row per k: step 41's dequant-once read, the fp16 weights converted in pairs).
 __global__ void k_ple(float* q, const float* ple, const uint16_t* pleW, int Ple, int Q, const float* ple_mean, const float* g) {
     const int t = (int) blockIdx.y;
     if (g[t] == 0.0f) return;
-    const int o = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+    const int o = (int) blockIdx.x * (2 * kThreads) + (int) threadIdx.x * 2;
     if (o >= Q) return;
     const float* p = ple + (size_t) t * Ple;
-    float acc = 0.0f;
-    for (int k = 0; k < Ple; ++k) acc += (p[k] - ple_mean[k]) * f32_from_f16(pleW[(size_t) k * Q + o]);
-    q[(size_t) t * Q + o] += acc;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int k = 0; k < Ple; ++k) {
+        const float pm = p[k] - ple_mean[k];
+        const float2 w = __half22float2(*reinterpret_cast<const __half2*>(pleW + (size_t) k * Q + o));
+        a0 += pm * w.x;
+        a1 += pm * w.y;
+    }
+    q[(size_t) t * Q + o] += a0;
+    q[(size_t) t * Q + o + 1] += a1;
 }
 
-// Per row (one block, 256 threads): xn = rmsnorm(q, attn_norm); u = xn @ q_a; un = rmsnorm(u, q_a_norm); qq = un @ q_b with the
-// rope on the last 64 dims of each 512-head at the row's absolute position, into the translated-state ring; kk = rmsnorm(xn @ kv,
-// kv_a_norm) with the same rope, into the kv ring.  Shared: xn [Q], u [1280], the reduction.
-__global__ void k_attn_pre(const float* q, int Q, uint16_t* qring, uint16_t* kring, int64_t pos0, const uint16_t* q_a, const uint16_t* q_b,
-                           const uint16_t* kvw, const float* attn_norm, const float* q_a_norm, const float* kv_a_norm, const float* freqs,
-                           const float* g) {
-    const int t = (int) blockIdx.x;
-    if (g[t] == 0.0f) return;
-    const int tid = (int) threadIdx.x, nt = (int) blockDim.x;
-    extern __shared__ float sm[];
-    float* xn = sm;            // [Q]
-    float* u = sm + Q;         // [1280]
-    float* red = u + 1280;     // [8]
-    float* kk = red + 8;       // [512]
-    const float* qt = q + (size_t) t * Q;
+// ---- baby step 41's single pass: row-tiled kernels ----------------------------------------------
+//
+// The step-37 kernels ran one row per 256-thread block with a scalar fp16 dequant per MAC: k_attn_pre's q_b
+// projection alone was 1280 x 32768 = 42M of them per row, k_attn_wo another 75M, and k_attn_win ran its 64
+// heads on 64 of its 256 threads.  These are row-tiled GEMMs instead: a block computes a 64x64 tile of
+// C = A(fp32 [M][lda]) @ B(fp16 [K][ldb], n contiguous), the weights are read once per tile as half2 and
+// converted to fp32 in shared memory, the sums are fp32 - the same arithmetic as the scalar kernels, only the
+// summation order differs.  The chunk geometry is unchanged (128 rows at a time, the 256-slot ring holding a
+// chunk's rows and the 127 positions before them).
+
+constexpr int kSpTM = 64, kSpTN = 64, kSpTK = 32;
+
+// The A tile [64][32] (fp32) and the B tile [32][64] (fp16 -> fp32).  256 threads.
+__device__ inline void sp_load_tiles(const float* A, int lda, const uint16_t* B, int ldb, int M, int m0, int n0, int k0,
+                                     float As[][kSpTK + 1], float Bs[][kSpTN + 1]) {
+    const int tid = threadIdx.x;
+    for (int i = tid; i < (kSpTM * kSpTK) / 4; i += 256) {
+        const int m = i >> 3, f = (i & 7) * 4;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (m0 + m < M) v = *reinterpret_cast<const float4*>(A + (size_t) (m0 + m) * lda + k0 + f);
+        As[m][f] = v.x; As[m][f + 1] = v.y; As[m][f + 2] = v.z; As[m][f + 3] = v.w;
+    }
+    for (int i = tid; i < (kSpTK * kSpTN) / 2; i += 256) {
+        const int k = i >> 5, n2 = (i & 31) * 2;
+        const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(B + (size_t) (k0 + k) * ldb + n0 + n2));
+        Bs[k][n2] = wf.x; Bs[k][n2 + 1] = wf.y;
+    }
+}
+
+// The block's 32-k accumulation into each thread's 4x4 tile (threads 16x16).
+__device__ inline void sp_mac(const float As[][kSpTK + 1], const float Bs[][kSpTN + 1], float acc[4][4]) {
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+#pragma unroll
+    for (int kk = 0; kk < kSpTK; ++kk) {
+        float af[4], bf[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) af[i] = As[ty * 4 + i][kk];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) bf[j] = Bs[kk][tx * 4 + j];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += af[i] * bf[j];
+    }
+}
+
+// xn[m] = rmsnorm(q[m]) * attn_norm; a row with g == 0 is zeroed.  Grid (M), 256 threads.
+__global__ void k_sp_norm(const float* q, float* xn, int Q, const float* attn_norm, const float* g) {
+    const int m = (int) blockIdx.x, tid = threadIdx.x, nt = (int) blockDim.x;
+    const float* qt = q + (size_t) m * Q;
+    float* xt = xn + (size_t) m * Q;
+    if (g[m] == 0.0f) {
+        for (int i = tid; i < Q; i += nt) xt[i] = 0.0f;
+        return;
+    }
     float ss = 0.0f;
     for (int i = tid; i < Q; i += nt) ss += qt[i] * qt[i];
-    const float inv = rsqrtf(qdh_block_sum(ss, red, tid) / Q + 1e-6f);
-    for (int i = tid; i < Q; i += nt) xn[i] = qt[i] * inv * attn_norm[i];
-    __syncthreads();
-    for (int o = tid; o < 1280; o += nt) {
-        float acc = 0.0f;
-        for (int i = 0; i < Q; ++i) acc += xn[i] * f32_from_f16(q_a[(size_t) i * 1280 + o]);
-        u[o] = acc;
+    const float inv = rsqrtf(qdh_block_sum(ss, xn + (size_t) m * Q + 8, tid) / Q + 1e-6f);
+    for (int i = tid; i < Q; i += nt) xt[i] = qt[i] * inv * attn_norm[i];
+}
+
+// C[M][N] = A[M][K] (fp32, lda) @ B[K][N] (fp16, ldb), C's rows strided by ldb.  Grid (N/64, ceil(M/64)).
+// Used for u = xn @ q_a (N 1280, K 5120) and kk = xn @ kv (N 512, K 5120).
+__global__ void k_sp_qa(const float* A, int lda, const uint16_t* B, int ldb, float* C, int M, int K) {
+    const int m0 = (int) blockIdx.y * kSpTM, n0 = (int) blockIdx.x * kSpTN;
+    __shared__ float As[kSpTM][kSpTK + 1];
+    __shared__ float Bs[kSpTK][kSpTN + 1];
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += kSpTK) {
+        sp_load_tiles(A, lda, B, ldb, M, m0, n0, k0, As, Bs);
+        __syncthreads();
+        sp_mac(As, Bs, acc);
+        __syncthreads();
     }
-    __syncthreads();
-    ss = 0.0f;
-    for (int i = tid; i < 1280; i += nt) ss += u[i] * u[i];
-    const float inv2 = rsqrtf(qdh_block_sum(ss, red, tid) / 1280.0f + 1e-6f);
-    for (int i = tid; i < 1280; i += nt) u[i] = u[i] * inv2 * q_a_norm[i];
-    __syncthreads();
-    const int64_t p = pos0 + t;
-    uint16_t* qr = qring + (size_t) (p & 255) * 32768;
-    uint16_t* kr = kring + (size_t) (p & 255) * 512;
-    for (int o = tid; o < 32768; o += nt) {
-        const int w = o & 511;
-        if (w < 448) {
-            float acc = 0.0f;
-            for (int i = 0; i < 1280; ++i) acc += u[i] * f32_from_f16(q_b[(size_t) i * 32768 + o]);
-            qr[o] = f16_from_f32(acc);
-        } else if ((w & 1) == 0) {
-            const int k = (w - 448) >> 1;
-            const float fr = freqs[k];
-            const float ang = (float) p * fr;
-            const float c = cosf(ang), s = sinf(ang);
-            float aa = 0.0f, ab = 0.0f;
-            for (int i = 0; i < 1280; ++i) {
-                const float ui = u[i];
-                aa += ui * f32_from_f16(q_b[(size_t) i * 32768 + o]);
-                ab += ui * f32_from_f16(q_b[(size_t) i * 32768 + o + 1]);
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) break;
+        for (int j = 0; j < 4; ++j) C[(size_t) m * ldb + n0 + tx * 4 + j] = acc[i][j];
+    }
+}
+
+// u[m] = rmsnorm(u[m]) * q_a_norm, in place.  Grid (M), 256 threads.
+__global__ void k_sp_unorm(float* u, const float* qanorm) {
+    const int m = (int) blockIdx.x, tid = threadIdx.x, nt = (int) blockDim.x;
+    float* ut = u + (size_t) m * 1280;
+    float ss = 0.0f;
+    for (int i = tid; i < 1280; i += nt) ss += ut[i] * ut[i];
+    __shared__ float red[8];
+    const float inv = rsqrtf(qdh_block_sum(ss, red, tid) / 1280.0f + 1e-6f);
+    for (int i = tid; i < 1280; i += nt) ut[i] *= inv * qanorm[i];
+}
+
+// qring[p][o] = f16((u_n @ q_b)[o]) with the rope on the last 64 dims of each 512-head at the row's absolute
+// position.  N = 32768, K = 1280.  Grid (512, ceil(M/64)).
+__global__ void k_sp_qb(const float* A, int lda, const uint16_t* B, int ldb, uint16_t* qring, int64_t pos0, const float* freqs,
+                        int M, int K) {
+    const int m0 = (int) blockIdx.y * kSpTM, n0 = (int) blockIdx.x * kSpTN;
+    __shared__ float As[kSpTM][kSpTK + 1];
+    __shared__ float Bs[kSpTK][kSpTN + 1];
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += kSpTK) {
+        sp_load_tiles(A, lda, B, ldb, M, m0, n0, k0, As, Bs);
+        __syncthreads();
+        sp_mac(As, Bs, acc);
+        __syncthreads();
+    }
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) break;
+        const int64_t p = pos0 + m;
+        uint16_t* qr = qring + (size_t) (p & 255) * 32768;
+        for (int j = 0; j < 4; j += 2) {
+            const int o = n0 + tx * 4 + j;   // n0 and tx*4 are multiples of 4: the pairs (o, o+1) stay in one head
+            const int w = o & 511;
+            const float a = acc[i][j], b = acc[i][j + 1];
+            if (w >= 448) {
+                const int k = (w - 448) >> 1;
+                const float ang = (float) p * freqs[k];
+                const float c = cosf(ang), s = sinf(ang);
+                qr[o] = f16_from_f32(a * c - b * s);
+                qr[o + 1] = f16_from_f32(b * c + a * s);
+            } else {
+                qr[o] = f16_from_f32(a);
+                qr[o + 1] = f16_from_f32(b);
             }
-            qr[o] = f16_from_f32(aa * c - ab * s);
-            qr[o + 1] = f16_from_f32(ab * c + aa * s);
-        }
-    }
-    for (int o = tid; o < 512; o += nt) {
-        const int w = o & 511;
-        if (w < 448) {
-            float acc = 0.0f;
-            for (int i = 0; i < Q; ++i) acc += xn[i] * f32_from_f16(kvw[(size_t) i * 512 + o]);
-            kk[o] = acc;
-        } else if ((w & 1) == 0) {
-            const int k = (w - 448) >> 1;
-            const float fr = freqs[k];
-            const float ang = (float) p * fr;
-            const float c = cosf(ang), s = sinf(ang);
-            float aa = 0.0f, ab = 0.0f;
-            for (int i = 0; i < Q; ++i) {
-                const float xi = xn[i];
-                aa += xi * f32_from_f16(kvw[(size_t) i * 512 + o]);
-                ab += xi * f32_from_f16(kvw[(size_t) i * 512 + o + 1]);
-            }
-            kk[o] = aa; kk[o + 1] = ab;
-        }
-    }
-    // the kv row's norm (the harness applies kv_a_norm to the raw kv projection), then the rope on the last 64 dims
-    __syncthreads();
-    ss = 0.0f;
-    for (int i = tid; i < 512; i += nt) ss += kk[i] * kk[i];
-    const float invk = rsqrtf(qdh_block_sum(ss, red, tid) / 512.0f + 1e-6f);
-    for (int o = tid; o < 512; o += nt) {
-        const int w = o & 511;
-        if (w < 448) {
-            kr[o] = f16_from_f32(kk[o] * invk * kv_a_norm[o]);
-        } else if ((w & 1) == 0) {
-            const int k = (w - 448) >> 1;
-            const float fr = freqs[k];
-            const float ang = (float) p * fr;
-            const float c = cosf(ang), s = sinf(ang);
-            const float a = kk[o] * invk * kv_a_norm[o], b = kk[o + 1] * invk * kv_a_norm[o + 1];
-            kr[o] = f16_from_f32(a * c - b * s);
-            kr[o + 1] = f16_from_f32(b * c + a * s);
         }
     }
 }
 
-// Per row: the donor's attention over the translated past.  The row's own translated state is in the ring (k_attn_pre wrote
-// it); the window is the 128 positions ending at the row's.  The scores are masked where the position is before the stream's
-// start; the sink adds exp(sinks[h] - max) to the denominator with no value.  The output's rope is rotated back and the result
-// goes to the scratch (fp16, [n][32768]).  One block per row, 256 threads; shared: the row's state [5120].
-__global__ void k_attn_win(const uint16_t* qring, const uint16_t* kring, const float* sinks, const float* freqs, float* attn_o, int64_t pos0,
-                           const float* g) {
-    const int t = (int) blockIdx.x;
-    if (g[t] == 0.0f) return;
-    const int tid = (int) threadIdx.x, nt = (int) blockDim.x;
-    const int64_t p = pos0 + t;
-    const uint16_t* qr = qring + (size_t) (p & 255) * 32768;
+// kring[p][o] = f16(rmsnorm(kk[m])[o] * kv_a_norm[o]) with the same rope on the last 64 dims.  Grid (M), 256 threads.
+__global__ void k_sp_kvnorm(const float* kk, uint16_t* kring, const float* kvnorm, int64_t pos0, const float* freqs) {
+    const int m = (int) blockIdx.x, tid = threadIdx.x, nt = (int) blockDim.x;
+    const float* k = kk + (size_t) m * 512;
+    uint16_t* kr = kring + (size_t) ((pos0 + m) & 255) * 512;
+    float ss = 0.0f;
+    for (int i = tid; i < 512; i += nt) ss += k[i] * k[i];
+    __shared__ float red[8];
+    const float inv = rsqrtf(qdh_block_sum(ss, red, tid) / 512.0f + 1e-6f);
+    for (int o = tid; o < 448; o += nt) kr[o] = f16_from_f32(k[o] * inv * kvnorm[o]);
+    for (int pi = tid; pi < 32; pi += nt) {
+        const int w = 448 + 2 * pi;
+        const int k2 = pi;
+        const float ang = (float) (pos0 + m) * freqs[k2];
+        const float c = cosf(ang), s = sinf(ang);
+        const float a = k[w] * inv * kvnorm[w], b = k[w + 1] * inv * kvnorm[w + 1];
+        kr[w] = f16_from_f32(a * c - b * s);
+        kr[w + 1] = f16_from_f32(b * c + a * s);
+    }
+}
+
+// Per (row, head): the donor's attention over the translated past.  One block of 128 threads per (row, head):
+// thread j owns score j (the 128-position window ending at the row's) and, for the values, dims 4*j..4*j+3.
+// The scores read the kv ring as half2 pairs; the sink adds exp(sinks[h] - max) to the denominator with no
+// value; the output's rope is rotated back.  Grid (M, 64).
+__global__ void k_sp_attn(const uint16_t* qring, const uint16_t* kring, const float* sinks, const float* freqs, float* attn_o,
+                          int64_t pos0, const float* g) {
+    const int m = (int) blockIdx.x, h = (int) blockIdx.y;
+    if (g[m] == 0.0f) return;
+    const int tid = threadIdx.x;
+    const int64_t p = pos0 + m;
+    __shared__ __align__(4) uint16_t qhs[512];
+    __shared__ float sc[128];
+    __shared__ float red[4];
+    for (int i = tid; i < 512; i += 128) qhs[i] = qring[(size_t) (p & 255) * 32768 + h * 512 + i];
+    __syncthreads();
     const float scale = 1.0f / sqrtf(512.0f);
-    float* o = attn_o + (size_t) t * 32768;
-    for (int h = tid; h < 64; h += nt) {
-        const uint16_t* qh = qr + h * 512;
-        float sc[128];
-        float mx = -1e30f;
-        for (int j = 0; j < 128; ++j) {
-            const int64_t pj = p - 127 + j;
-            if (pj < 0) { sc[j] = -1e30f; continue; }
-            const uint16_t* kj = kring + (size_t) (pj & 255) * 512;
-            float d = 0.0f;
-            for (int d2 = 0; d2 < 512; ++d2) d += f32_from_f16(qh[d2]) * f32_from_f16(kj[d2]);
-            sc[j] = d * scale;
-            if (sc[j] > mx) mx = sc[j];
+    const int64_t pj = p - 127 + tid;
+    float s = -1e30f;
+    if (pj >= 0) {
+        const uint16_t* kj = kring + (size_t) (pj & 255) * 512;
+        float d = 0.0f;
+        for (int d2 = 0; d2 < 256; ++d2) {
+            const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&qhs[d2 * 2]));
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(kj + d2 * 2));
+            d += a.x * b.x + a.y * b.y;
         }
-        float den = expf(sinks[h] - mx);
-        for (int j = 0; j < 128; ++j) { sc[j] = expf(sc[j] - mx); den += sc[j]; }
-        for (int d2 = 0; d2 < 512; ++d2) {
-            float acc = 0.0f;
-            for (int j = 0; j < 128; ++j) {
-                const int64_t pj = p - 127 + j;
-                if (pj < 0) continue;
-                acc += sc[j] * f32_from_f16(kring[(size_t) (pj & 255) * 512 + d2]);
-            }
-            o[h * 512 + d2] = acc / den;
-        }
-        // the rope rotated back on the last 64 dims of the head
-        for (int k = 0; k < 32; ++k) {   // this thread owns head h: all of its pairs
-            const int w = 448 + 2 * k;
-            const float a = o[h * 512 + w], b = o[h * 512 + w + 1];
+        s = d * scale;
+    }
+    float mx = s;
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    const float e = expf(s - mx);
+    sc[tid] = e;
+    float sm = e;
+    for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = sm;
+    __syncthreads();
+    const float den = expf(sinks[h] - mx) + red[0] + red[1] + red[2] + red[3];
+    float o4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j = 0; j < 128; ++j) {
+        const int64_t q = p - 127 + j;
+        if (q < 0) continue;
+        const float w = sc[j];
+        const uint16_t* kj = kring + (size_t) (q & 255) * 512 + tid * 4;
+        const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(kj));
+        const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(kj + 2));
+        o4[0] += w * v0.x; o4[1] += w * v0.y; o4[2] += w * v1.x; o4[3] += w * v1.y;
+    }
+    if (tid >= 112) {   // the head's last 64 dims: this thread's four, as two rope pairs rotated back
+        for (int pi = 0; pi < 2; ++pi) {
+            const int k = (tid - 112) * 2 + pi;
             const float ang = (float) p * freqs[k];
-            const float c = cosf(ang), s = sinf(ang);
-            o[h * 512 + w] = a * c + b * s;
-            o[h * 512 + w + 1] = b * c - a * s;
+            const float c = cosf(ang), s2 = sinf(ang);
+            const float a = o4[pi * 2], b = o4[pi * 2 + 1];
+            o4[pi * 2] = a * c + b * s2;
+            o4[pi * 2 + 1] = b * c - a * s2;
         }
+    }
+    float* o = attn_o + (size_t) m * 32768 + h * 512;
+    for (int i = 0; i < 4; ++i) o[tid * 4 + i] = o4[i] / den;
+}
+
+// The grouped wo_a: oa[m][gi*1024 + c] = sum_d attn_o[m][gi*4096 + d] * wo_a[(gi*512 + c/2)*8192 + (c&1)*4096 + d].
+// The B tile reads the wo_a rows as half2 pairs along d (contiguous in the pack's layout).  Grid (128, ceil(M/64)):
+// blockIdx.x = gi*16 + the group's n-tile.  K = 4096.
+__global__ void k_sp_g1(const float* A, int lda, const uint16_t* wo_a, float* oa, int M) {
+    const int gi = (int) blockIdx.x >> 4, nt = (int) blockIdx.x & 15;
+    const int m0 = (int) blockIdx.y * kSpTM, cg = nt * kSpTN;
+    __shared__ float As[kSpTM][kSpTK + 1];
+    __shared__ float Bs[kSpTK][kSpTN + 1];
+    const int tid = threadIdx.x;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < 4096; k0 += kSpTK) {
+        for (int i = tid; i < (kSpTM * kSpTK) / 4; i += 256) {
+            const int m = i >> 3, f = (i & 7) * 4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (m0 + m < M) v = *reinterpret_cast<const float4*>(A + (size_t) (m0 + m) * lda + gi * 4096 + k0 + f);
+            As[m][f] = v.x; As[m][f + 1] = v.y; As[m][f + 2] = v.z; As[m][f + 3] = v.w;
+        }
+        for (int i = tid; i < (kSpTK * kSpTN) / 2; i += 256) {
+            const int k2 = i & 15, c = i >> 4;
+            const int cglob = cg + c;
+            const uint16_t* wp = wo_a + ((size_t) (gi * 512 + (cglob >> 1)) * 8192) + ((cglob & 1) << 12) + k0 + k2 * 2;
+            const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(wp));
+            Bs[k2 * 2][c] = wf.x;
+            Bs[k2 * 2 + 1][c] = wf.y;
+        }
+        __syncthreads();
+        sp_mac(As, Bs, acc);
+        __syncthreads();
+    }
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M) break;
+        for (int j = 0; j < 4; ++j) oa[(size_t) m * 8192 + gi * 1024 + cg + tx * 4 + j] = acc[i][j];
     }
 }
 
-// Per row: the grouped wo_a and the wo_b, added to q.  Shared: oa [8192].
-__global__ void k_attn_wo(const float* attn_o, float* q, int Q, const uint16_t* wo_a, const uint16_t* wo_b, const float* g) {
-    const int t = (int) blockIdx.x;
-    if (g[t] == 0.0f) return;
-    const int tid = (int) threadIdx.x, nt = (int) blockDim.x;
-    extern __shared__ float oa[];   // [8192]
-    const float* o = attn_o + (size_t) t * 32768;
-    for (int i = tid; i < 8192; i += nt) {
-        const int gi = i >> 10, c = i & 1023;
-        float acc = 0.0f;
-        for (int d = 0; d < 4096; ++d) {
-            const int flat = c * 4096 + d;
-            acc += o[gi * 4096 + d] * f32_from_f16(wo_a[(size_t) (gi * 512 + (flat >> 13)) * 8192 + (flat & 8191)]);
-        }
-        oa[i] = acc;
+// q[m][o] += (oa @ wo_b)[o]:  A = oa [M][8192] (fp32), B = wo_b [8192][5120] (fp16).  Grid (80, ceil(M/64)).
+__global__ void k_sp_g2(const float* A, const uint16_t* B, float* q, const float* g, int M) {
+    const int m0 = (int) blockIdx.y * kSpTM, n0 = (int) blockIdx.x * kSpTN;
+    __shared__ float As[kSpTM][kSpTK + 1];
+    __shared__ float Bs[kSpTK][kSpTN + 1];
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < 8192; k0 += kSpTK) {
+        sp_load_tiles(A, 8192, B, 5120, M, m0, n0, k0, As, Bs);
+        __syncthreads();
+        sp_mac(As, Bs, acc);
+        __syncthreads();
     }
-    __syncthreads();
-    for (int oo = tid; oo < Q; oo += nt) {
-        float acc = 0.0f;
-        for (int i = 0; i < 8192; ++i) acc += oa[i] * f32_from_f16(wo_b[(size_t) i * Q + oo]);
-        q[(size_t) t * Q + oo] += acc;
+    const int ty = threadIdx.x >> 4, tx = threadIdx.x & 15;
+    for (int i = 0; i < 4; ++i) {
+        const int m = m0 + ty * 4 + i;
+        if (m >= M || g[m] == 0.0f) continue;
+        for (int j = 0; j < 4; ++j) q[(size_t) m * 5120 + n0 + tx * 4 + j] += acc[i][j];
     }
 }
 
@@ -601,20 +714,25 @@ static void launch_single_pass(const QdhRowArgs& a, void* stream) {
     if (a.pleW == nullptr || a.qring == nullptr || a.kring == nullptr || a.attn_o == nullptr || a.attn.q_a == nullptr)
         return;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const int n = a.n;
-    k_ple<<<dim3((unsigned) ((a.Q + kThreads - 1) / kThreads), (unsigned) n), kThreads, 0, st>>>(a.q, a.ple, a.pleW, 2048, a.Q,
-                                                                                                 a.ple_mean, a.g);
+    const int n = a.n, Q = a.Q;
+    float* const xn = a.attn.xn, *const u = a.attn.u, *const kk = a.attn.kk, *const oa = a.attn.oa;
+    if (xn == nullptr || u == nullptr || kk == nullptr || oa == nullptr) return;
+    k_ple<<<dim3((unsigned) ((Q + 2 * kThreads - 1) / (2 * kThreads)), (unsigned) n), kThreads, 0, st>>>(
+        a.q, a.ple, a.pleW, 2048, Q, a.ple_mean, a.g);
     // 128 rows at a time: the 256-slot ring holds a chunk's rows and the 127 positions before the first of them
     for (int c0 = 0; c0 < n; c0 += 128) {
         const int nc = n - c0 < 128 ? n - c0 : 128;
         const int64_t pos0 = a.pos0 + c0;
-        k_attn_pre<<<(unsigned) nc, 256, ((size_t) a.Q + 1280 + 8 + 512) * sizeof(float), st>>>(
-            a.q + (size_t) c0 * a.Q, a.Q, const_cast<uint16_t*>(a.qring), const_cast<uint16_t*>(a.kring), pos0, a.attn.q_a, a.attn.q_b,
-            a.attn.kv, a.attn.attn_norm, a.attn.q_a_norm, a.attn.kv_a_norm, a.freqs, a.g + c0);
-        k_attn_win<<<(unsigned) nc, 256, 0, st>>>(a.qring, a.kring, a.attn.sinks, a.freqs, a.attn_o,
-                                                                     pos0, a.g + c0);
-        k_attn_wo<<<(unsigned) nc, 256, 8192 * sizeof(float), st>>>(a.attn_o, a.q + (size_t) c0 * a.Q, a.Q,
-                                                                    a.attn.wo_a, a.attn.wo_b, a.g + c0);
+        const int mt = (unsigned) ((nc + kSpTM - 1) / kSpTM);
+        k_sp_norm<<<(unsigned) nc, 256, 0, st>>>(a.q + (size_t) c0 * Q, xn, Q, a.attn.attn_norm, a.g + c0);
+        k_sp_qa<<<dim3(20, mt), 256, 0, st>>>(xn, Q, a.attn.q_a, 1280, u, nc, Q);
+        k_sp_unorm<<<(unsigned) nc, 256, 0, st>>>(u, a.attn.q_a_norm);
+        k_sp_qb<<<dim3(512, mt), 256, 0, st>>>(u, 1280, a.attn.q_b, 32768, const_cast<uint16_t*>(a.qring), pos0, a.freqs, nc, 1280);
+        k_sp_qa<<<dim3(8, mt), 256, 0, st>>>(xn, Q, a.attn.kv, 512, kk, nc, Q);
+        k_sp_kvnorm<<<(unsigned) nc, 256, 0, st>>>(kk, const_cast<uint16_t*>(a.kring), a.attn.kv_a_norm, pos0, a.freqs);
+        k_sp_attn<<<dim3((unsigned) nc, 64), 128, 0, st>>>(a.qring, a.kring, a.attn.sinks, a.freqs, a.attn_o, pos0, a.g + c0);
+        k_sp_g1<<<dim3(128, mt), 256, 0, st>>>(a.attn_o, 32768, a.attn.wo_a, oa, nc);
+        k_sp_g2<<<dim3(80, mt), 256, 0, st>>>(oa, a.attn.wo_b, a.q + (size_t) c0 * Q, a.g + c0, nc);
     }
 }
 

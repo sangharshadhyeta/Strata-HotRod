@@ -63,6 +63,8 @@ struct State {
     // host mirrors of the uploads (pinned): inputs, the group lists, the outputs
     int8_t* h_xq = nullptr;
     float *h_xd = nullptr, *h_part = nullptr;
+    float* h_part_big = nullptr;   ///< step 41: the growable pinned output staging (one [128][Q] chunk per 16-row chunk)
+    size_t h_part_cap = 0;
     unsigned long long* h_blob = nullptr;
     int *h_start = nullptr, *h_ent = nullptr, *h_n = nullptr, *h_rows = nullptr;
     std::vector<DonorGpuPick> picks;
@@ -150,54 +152,73 @@ bool DonorSlots::prepare(int n_embd, int n_ff) {
 bool DonorSlots::launch(int gu_type, int d_type, size_t up_off, size_t down_off, int n_embd, int n_ff, const float* x, int n_rows,
                         const std::vector<DonorGpuPick>& picks) {
     S.picks.clear();
-    if (!S.on || picks.empty() || n_rows > kDonorRows || !iq::supported(gu_type) || !iq::supported(d_type)) return false;
+    if (!S.on || picks.empty() || !iq::supported(gu_type) || !iq::supported(d_type)) return false;
     for (const DonorGpuPick& p : picks)
         if (p.k >= kDonorK) return false;
     if (!scratch(n_embd, n_ff)) { off("no device memory for the scratch buffers"); return false; }
     const size_t Q = (size_t) n_embd;
-    for (int r = 0; r < n_rows; ++r)
-        for (size_t b = 0; b < Q / 32; ++b) {
-            const float* v = x + (size_t) r * Q + b * 32;
-            float am = 0.0f;
-            for (int i = 0; i < 32; ++i) am = std::fmax(am, std::fabs(v[i]));
-            const float d = am / 127.0f;
-            S.h_xd[(size_t) r * (Q / 32) + b] = d;
-            for (int i = 0; i < 32; ++i) S.h_xq[(size_t) r * Q + b * 32 + i] = (int8_t) (am > 0.0f ? std::lrintf(v[i] / d) : 0);
+    // step 41: windows larger than the scratch's 16 rows run as chunks of 16 (the single pass's windows are up to 512 rows)
+    const size_t chunks = ((size_t) n_rows + kDonorRows - 1) / kDonorRows;
+    const size_t need = chunks * (size_t) kDonorRows * kDonorK * Q;
+    if (need > S.h_part_cap) {
+        if (S.h_part_big != nullptr) (void) cudaFreeHost(S.h_part_big);
+        S.h_part_big = nullptr;
+        if (cudaHostAlloc((void**) &S.h_part_big, need * 4, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            off("no pinned memory for the card path's outputs");
+            return false;
         }
-    // one group per slot: its expert's blob and the entries (row * 8 + pick) that run it
-    std::map<int, std::vector<int>> by_slot;
-    for (const DonorGpuPick& p : picks) by_slot[p.slot].push_back(p.row * kDonorK + p.k);
-    int g = 0, m = 0, ne_max = 0;
-    for (const auto& kv : by_slot) {
-        S.h_blob[g] = (unsigned long long) (S.base + (size_t) kv.first * S.stride);
-        S.h_start[g] = m;
-        for (int ent : kv.second) { S.h_rows[m] = ent; S.h_ent[m++] = ent; }
-        ne_max = std::max(ne_max, (int) kv.second.size());
-        ++g;
+        S.h_part_cap = need;
     }
-    S.h_start[g] = m;
-    S.h_n[0] = g;
     const cudaStream_t s = S.run;
     auto up = [&](void* d, const void* h, size_t n) { return cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, s) == cudaSuccess; };
-    if (!up(S.xq, S.h_xq, (size_t) n_rows * Q) || !up(S.xd, S.h_xd, (size_t) n_rows * Q / 8) || !up(S.d_blob, S.h_blob, (size_t) g * 8) ||
-        !up(S.d_start, S.h_start, (size_t) (g + 1) * 4) || !up(S.d_ent, S.h_ent, (size_t) m * 4) || !up(S.d_n, S.h_n, 4) ||
-        !up(S.d_rows, S.h_rows, (size_t) m * 4)) { off("an upload failed"); return false; }
-    iq::Args a{};
-    a.grp_ptr = S.d_blob;
-    a.grp_start = S.d_start;
-    a.grp_ent = S.d_ent;
-    a.n_groups = S.d_n;
-    a.tr[0] = 0; a.tr[1] = up_off; a.tr[2] = down_off;
-    a.n_embd = n_embd; a.n_ff = n_ff;
-    a.limit = 0.0f;   // as the CPU pool computes these blobs
-    a.xq = S.xq; a.xd = S.xd; a.hq = S.hq; a.hd = S.hd; a.h = S.h; a.part = S.part;
-    a.tg = gu_type; a.td = d_type;
-    if (!iq::gate_up(a, g, ne_max, s)) { off("the gate/up kernel refused the format"); return false; }
-    donor_q8_kernel<<<dim3((unsigned) ((n_ff / 32 + 7) / 8), (unsigned) m), 256, 0, s>>>(S.h, n_ff, S.d_rows, S.hq, S.hd);
-    if (!iq::down(a, g, ne_max, s)) { off("the down kernel refused the format"); return false; }
-    const size_t span = (size_t) n_rows * kDonorK * Q;
-    if (cudaMemcpyAsync(S.h_part, S.part, span * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaEventRecord(S.done, s) != cudaSuccess || cudaGetLastError() != cudaSuccess) { off("a launch failed"); return false; }
+    for (int r0 = 0; r0 < n_rows; r0 += kDonorRows) {
+        const int nc = std::min(kDonorRows, n_rows - r0);
+        for (int r = 0; r < nc; ++r)
+            for (size_t b = 0; b < Q / 32; ++b) {
+                const float* v = x + (size_t) (r0 + r) * Q + b * 32;
+                float am = 0.0f;
+                for (int i = 0; i < 32; ++i) am = std::fmax(am, std::fabs(v[i]));
+                const float d = am / 127.0f;
+                S.h_xd[(size_t) r * (Q / 32) + b] = d;
+                for (int i = 0; i < 32; ++i) S.h_xq[(size_t) r * Q + b * 32 + i] = (int8_t) (am > 0.0f ? std::lrintf(v[i] / d) : 0);
+            }
+        // one group per slot: its expert's blob and the entries (chunk-local row * 8 + pick) that run it
+        std::map<int, std::vector<int>> by_slot;
+        for (const DonorGpuPick& p : picks)
+            if (p.row >= r0 && p.row < r0 + nc) by_slot[p.slot].push_back((p.row - r0) * kDonorK + p.k);
+        int g = 0, m = 0, ne_max = 0;
+        for (const auto& kv : by_slot) {
+            S.h_blob[g] = (unsigned long long) (S.base + (size_t) kv.first * S.stride);
+            S.h_start[g] = m;
+            for (int ent : kv.second) { S.h_rows[m] = ent; S.h_ent[m++] = ent; }
+            ne_max = std::max(ne_max, (int) kv.second.size());
+            ++g;
+        }
+        S.h_start[g] = m;
+        S.h_n[0] = g;
+        if (!up(S.xq, S.h_xq, (size_t) nc * Q) || !up(S.xd, S.h_xd, (size_t) nc * Q / 8) || !up(S.d_blob, S.h_blob, (size_t) g * 8) ||
+            !up(S.d_start, S.h_start, (size_t) (g + 1) * 4) || !up(S.d_ent, S.h_ent, (size_t) m * 4) || !up(S.d_n, S.h_n, 4) ||
+            !up(S.d_rows, S.h_rows, (size_t) m * 4)) { off("an upload failed"); return false; }
+        iq::Args a{};
+        a.grp_ptr = S.d_blob;
+        a.grp_start = S.d_start;
+        a.grp_ent = S.d_ent;
+        a.n_groups = S.d_n;
+        a.tr[0] = 0; a.tr[1] = up_off; a.tr[2] = down_off;
+        a.n_embd = n_embd; a.n_ff = n_ff;
+        a.limit = 0.0f;   // as the CPU pool computes these blobs
+        a.xq = S.xq; a.xd = S.xd; a.hq = S.hq; a.hd = S.hd; a.h = S.h; a.part = S.part;
+        a.tg = gu_type; a.td = d_type;
+        if (!iq::gate_up(a, g, ne_max, s)) { off("the gate/up kernel refused the format"); return false; }
+        donor_q8_kernel<<<dim3((unsigned) ((n_ff / 32 + 7) / 8), (unsigned) m), 256, 0, s>>>(S.h, n_ff, S.d_rows, S.hq, S.hd);
+        if (!iq::down(a, g, ne_max, s)) { off("the down kernel refused the format"); return false; }
+        const size_t span = (size_t) kDonorRows * kDonorK * Q;
+        if (cudaMemcpyAsync(S.h_part_big + (size_t) ((size_t) r0 / kDonorRows) * span, S.part, span * 4, cudaMemcpyDeviceToHost, s) !=
+                cudaSuccess ||
+            cudaGetLastError() != cudaSuccess) { off("a launch failed"); return false; }
+    }
+    if (cudaEventRecord(S.done, s) != cudaSuccess || cudaGetLastError() != cudaSuccess) { off("a launch failed"); return false; }
     S.picks = picks;
     return true;
 }
@@ -205,15 +226,22 @@ bool DonorSlots::launch(int gu_type, int d_type, size_t up_off, size_t down_off,
 bool DonorSlots::finish() {
     if (S.picks.empty()) return true;
     // a bounded wait: the window's main stream is waiting for the host here, and if the card could not run these kernels
-    // beside that wait, waiting for them without a limit would hang the engine
+    // beside that wait, waiting for them without a limit would hang the engine.  Step 41 kept step 40's 2 s limit and
+    // its permanent off: in the single pass the card kernels crawl while the engine's windows saturate the card, the
+    // first launch times out, the slots turn off, and the rest of the run computes on the CPU (as step 40 did).  A
+    // longer limit only made every window of the single pass wait the full limit (step 41 window 3: 1723 s for 511
+    // positions instead of 74 s).
     const auto t0 = std::chrono::steady_clock::now();
     cudaError_t q;
     while ((q = cudaEventQuery(S.done)) == cudaErrorNotReady)
         if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) break;
     (void) cudaGetLastError();
     if (q != cudaSuccess) { off("its kernels did not finish beside the window's wait"); S.picks.clear(); return false; }
-    for (const DonorGpuPick& p : S.picks)
-        std::memcpy(p.out, S.h_part + (size_t) (p.row * kDonorK + p.k) * (size_t) S.n_embd, (size_t) S.n_embd * 4);
+    for (const DonorGpuPick& p : S.picks) {
+        const size_t off = ((size_t) (p.row / kDonorRows) * (kDonorRows * kDonorK) + (size_t) (p.row % kDonorRows) * kDonorK + (size_t) p.k) *
+                           (size_t) S.n_embd;
+        std::memcpy(p.out, S.h_part_big + off, (size_t) S.n_embd * 4);
+    }
     S.st.gpu_picks += S.picks.size();
     S.picks.clear();
     return true;

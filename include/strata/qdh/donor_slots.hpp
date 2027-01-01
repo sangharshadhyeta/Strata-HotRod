@@ -15,7 +15,9 @@ struct DonorBlob;
 
 constexpr int kDonorSlotsPerRow = 7;   ///< 6 run + 1 spare (the owner's rule)
 constexpr int kDonorK = 8;             ///< entries per row in the scratch buffers (the donor runs up to 6)
-constexpr int kDonorRows = 16;         ///< window rows the card path takes; a larger window is computed on the CPU
+constexpr int kDonorRows = 16;         ///< window rows the card path takes per chunk; a larger window is computed on the CPU
+                                       ///< (step 41: the card kernels crawl while the window's main stream waits on the host
+                                       ///< - the 10 s bounded wait of a big window's chunked launch burned every window)
 
 /// Allocates `n_slots` slots of blob_bytes.  false (nothing kept): no device memory.  Called once, before the cache sizing.
 bool donor_slots_reserve(int n_slots, size_t blob_bytes);

@@ -86,6 +86,11 @@ struct QdhRowArgs {
         const float* q_a_norm = nullptr;    ///< [1280]
         const float* kv_a_norm = nullptr;   ///< [512]
         const float* sinks = nullptr;       ///< [64]
+        // step 41's single-pass scratch (device, one chunk of 128 rows at a time)
+        float* xn = nullptr;                ///< [128][5120] the rmsnormed states
+        float* u = nullptr;                 ///< [128][1280] the q_a projection (rmsnormed in place)
+        float* kk = nullptr;                ///< [128][512] the raw kv projection
+        float* oa = nullptr;                ///< [128][8192] the grouped wo_a output
     } attn;
     int64_t pos0 = 0;                 ///< the window's first absolute position (the rings are indexed by position)
     const uint16_t* qring = nullptr;  ///< [256][5120] the translated-state ring (device, this row's own)

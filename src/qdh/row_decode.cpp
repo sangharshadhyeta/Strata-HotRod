@@ -119,6 +119,7 @@ void DecodeRow::release() {
     anorm_ = qanorm_ = kvnorm_ = sinks_ = freqs_ = nullptr;
     qring_ = kring_ = nullptr;
     attn_o_ = nullptr;
+    sp_xn_ = sp_u_ = sp_kk_ = sp_oa_ = nullptr;
     fwd_dev_ = kernels::QdhMapDev{};
     fwd_ple_dev_ = kernels::QdhMapDev{};
     fwd_eng_dev_ = kernels::QdhMapDev{};
@@ -553,9 +554,13 @@ bool DecodeRow::open(const RowSpec& s, int64_t host_n_embd, int64_t host_n_layer
     if (sp_) {
         if (!alloc_zero((void**) &qring_, 256 * (size_t) 32768 * 2, "the translated-state ring", err) ||
             !alloc_zero((void**) &kring_, 256 * 512 * 2, "the kv ring", err) ||
-            !alloc_zero((void**) &attn_o_, (size_t) std::min<int64_t>(T, 512) * 32768 * 4, "the attention output scratch", err))
+            !alloc_zero((void**) &attn_o_, (size_t) std::min<int64_t>(T, 512) * 32768 * 4, "the attention output scratch", err) ||
+            !alloc_zero((void**) &sp_xn_, 128 * (size_t) 5120 * 4, "the single-pass xn scratch", err) ||
+            !alloc_zero((void**) &sp_u_, 128 * 1280 * 4, "the single-pass u scratch", err) ||
+            !alloc_zero((void**) &sp_kk_, 128 * 512 * 4, "the single-pass kk scratch", err) ||
+            !alloc_zero((void**) &sp_oa_, 128 * 8192 * 4, "the single-pass oa scratch", err))
             return false;
-        count(256 * 32768 * 2 + 256 * 512 * 2 + (size_t) std::min<int64_t>(T, 512) * 32768 * 4, 1);
+        count(256 * 32768 * 2 + 256 * 512 * 2 + (size_t) std::min<int64_t>(T, 512) * 32768 * 4 + 128 * (5120 + 1280 + 512 + 8192) * 4, 1);
         // the table-value dump: one mapping and one device buffer for all the rows (they read the same positions)
         if (!ple_map_) {
             static std::mutex pm_mtx;
@@ -802,6 +807,7 @@ kernels::QdhRowArgs DecodeRow::args(const float* x_tb, float* bo_tb, const float
         a.attn.attn_norm = anorm_; a.attn.q_a_norm = qanorm_; a.attn.kv_a_norm = kvnorm_; a.attn.sinks = sinks_;
         a.qring = qring_; a.kring = kring_; a.freqs = freqs_;
         a.attn_o = attn_o_;   // chunk-local scratch (launch_single_pass chunks the window at 512 rows)
+        a.attn.xn = sp_xn_; a.attn.u = sp_u_; a.attn.kk = sp_kk_; a.attn.oa = sp_oa_;   // step 41's chunk-local scratch
     }
     return a;
 }
@@ -982,7 +988,7 @@ void DecodeRow::host_hop(int64_t tb, int n) {
     std::vector<Job> jobs;
     std::vector<DonorGpuPick> gpu;
     std::vector<std::pair<int64_t, PickRef>> gpu_ref;   // the card's picks: their expert, row and rank
-    if (slots && n <= kDonorRows)
+    if (slots && n <= kDonorRows)   // the card path takes the small (live) windows; a larger window is computed on the CPU
         for (auto it = by_e.begin(); it != by_e.end();) {
             const int s = slots->slot(donor_layer_, it->first);
             if (s < 0 || std::any_of(it->second.begin(), it->second.end(), [](const PickRef& p) { return p.k >= kDonorK; })) {

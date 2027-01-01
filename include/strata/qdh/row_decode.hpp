@@ -159,6 +159,7 @@ private:
     float *anorm_ = nullptr, *qanorm_ = nullptr, *kvnorm_ = nullptr, *sinks_ = nullptr, *freqs_ = nullptr;
     uint16_t *qring_ = nullptr, *kring_ = nullptr;   ///< [256][Q] the translated states, [256][512] the roped kv rows (per row)
     float *attn_o_ = nullptr;                ///< [min(max_t,1024)][32768]: the attention output scratch (per row)
+    float *sp_xn_ = nullptr, *sp_u_ = nullptr, *sp_kk_ = nullptr, *sp_oa_ = nullptr;   ///< step 41's single-pass scratch: [128][5120], [128][1280], [128][512], [128][8192]
     size_t device_bytes_ = 0, host_bytes_ = 0;
     int renorm_ = 0;
     float min_prob_ = 0.0f;
