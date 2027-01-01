@@ -104,6 +104,8 @@ ROWS = [
     ("STRATA_QDH_POOL_RAM_MIB", "Donor RAM store (MiB)", "number", None,
      "RAM the donor's experts may use; the rest of them are read from the SSD. The model's own experts stay all in RAM. "
      "Unset: the donor settings file's value.", num(1.0, True)),
+    ("STRATA_KV_HOST_FILE", "K/V on the SSD", "toggle", False,
+     "Keeps the full K/V copy in a file in the model's folder instead of locked RAM. Off: RAM.", env_on_off()),
     ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
      "A donor layer runs only if its forward map (the model's state into the donor) fits at least this well on held-out text. "
      "1 is perfect, 0 useless.", num()),

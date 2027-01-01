@@ -26,9 +26,15 @@ class QdhRow;
 
 /// One expert's raw blob: `data` points 64-byte aligned into `raw`; `bytes` long.
 struct DonorBlob {
-    std::vector<uint8_t> raw;
     uint8_t* data = nullptr;
     size_t bytes = 0;
+    DonorBlob() = default;
+    DonorBlob(const DonorBlob&) = delete;
+    DonorBlob& operator=(const DonorBlob&) = delete;
+    ~DonorBlob();
+    /// Room for `n` bytes, mapped on its own: dropping the blob returns the memory to the system at once (the allocator
+    /// keeps freed multi-megabyte blocks in per-thread arenas).  False when the system refuses it.
+    bool alloc(size_t n);
 };
 
 class DonorTier {
@@ -68,6 +74,8 @@ public:
     /// The conversation's K/V needs RAM: every tier drops its least recently used blobs until `bytes` are released (or none
     /// is left) and keeps the smaller budget, so it does not grow back into that room.  Returns the bytes released.
     static uint64_t give_back_all(uint64_t bytes);
+    /// The engine's free-memory floor: a tier stops growing (and shrinks) when keeping one more blob would go below it.
+    static void set_ram_floor(uint64_t bytes);
     /// The number of blobs resident now.
     size_t resident_count() const;
 

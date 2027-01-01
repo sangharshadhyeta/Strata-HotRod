@@ -585,7 +585,20 @@ struct HostPool {
     int64_t blocks = 0;                    // blocks the pinned chunks cover
     std::vector<uint64_t> off, per_block;  // each array of the carve: its offset in the range, bytes per block
     std::vector<char> pinned;              // per chunk
+    bool file = false;                     // backed by a file (STRATA_KV_HOST_FILE): nothing is pinned
 };
+/// The folder the K/V host copy is kept in as a file (STRATA_KV_HOST_FILE), or null.  Only where the GPU reads and writes
+/// unpinned memory itself: the streaming kernels touch the copy directly, and a file mapping cannot be pinned.
+const char* kv_host_file_dir() {
+    const char* d = std::getenv("STRATA_KV_HOST_FILE");
+    if (d == nullptr || *d == '\0' || std::string(d) == "0") return nullptr;
+    int pageable = 0;
+    if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0) != cudaSuccess || !pageable) {
+        std::fprintf(stderr, "strata: KV streaming: STRATA_KV_HOST_FILE ignored: this GPU cannot read unpinned memory\n");
+        return nullptr;
+    }
+    return d;
+}
 std::vector<std::unique_ptr<HostPool>> g_host_pools;
 
 int64_t host_blocks(const HostPool& p, int64_t cells) {
@@ -643,9 +656,25 @@ HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_
         used = align_up16(used + (uint64_t) pages * b);
     }
     const uint64_t reserved = (used + chunk - 1) / chunk * chunk;
-    void* m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void* m = MAP_FAILED;
+    bool in_file = false;
+    if (const char* dir = kv_host_file_dir()) {
+        // a file of the folder, unlinked at once (it goes with the process); only the pages written take room on the drive
+        std::string path = std::string(dir) + "/strata-kv-XXXXXX";
+        const int fd = mkstemp(path.data());
+        if (fd >= 0) {
+            unlink(path.c_str());
+            if (ftruncate(fd, (off_t) reserved) == 0) m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            close(fd);
+        }
+        in_file = m != MAP_FAILED;
+        if (!in_file) std::fprintf(stderr, "strata: KV streaming: no K/V file in %s: the copy stays in RAM\n", dir);
+    }
+    if (m == MAP_FAILED)
+        m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) return nullptr;
     auto p = std::make_unique<HostPool>();
+    p->file = in_file;
     p->base = (uint8_t*) m;
     p->reserved = reserved;
     p->chunk = chunk;
@@ -654,7 +683,14 @@ HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_
     p->per_block = per;
     p->off = off;
     p->pinned.assign((size_t) (reserved / chunk), 0);
-    if (!host_pin(*p, 0)) {
+    if (in_file) {
+        std::fill(p->pinned.begin(), p->pinned.end(), (char) 1);   // nothing is left to pin, ever
+        p->blocks = pages;
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "strata: KV streaming: the host K/V copy is a file in %s, not pinned RAM\n",
+                                std::getenv("STRATA_KV_HOST_FILE"));
+        told = true;
+    } else if (!host_pin(*p, 0)) {
         munmap(m, (size_t) reserved);
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned whole at start (the driver does not pin a "

@@ -1,10 +1,15 @@
 // src/qdh/donor_tier.cpp - QDH phase 2, donor pool (v3): the host RAM tier and its reader thread (see include/strata/qdh/donor_tier.hpp).
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/engine_scope.hpp"
 #include "strata/qdh/donor_tier.hpp"
 
 #include "strata/qdh/row.hpp"
 
 #include <algorithm>
+#include <atomic>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <cstdint>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -16,7 +21,29 @@ namespace strata::qdh {
 namespace {
 std::mutex g_tiers_mu;
 std::vector<DonorTier*> g_tiers;   // the live tiers, for give_back_all
+std::atomic<uint64_t> g_floor{0};  // free RAM to leave (0: not set, the budget alone bounds a tier)
 }  // namespace
+
+void DonorTier::set_ram_floor(uint64_t bytes) { g_floor.store(bytes); }
+
+bool DonorBlob::alloc(size_t n) {
+#ifdef _WIN32
+    data = static_cast<uint8_t*>(_aligned_malloc(n, 64));
+#else
+    void* m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    data = m == MAP_FAILED ? nullptr : static_cast<uint8_t*>(m);   // page aligned
+#endif
+    bytes = data != nullptr ? n : 0;
+    return data != nullptr;
+}
+
+DonorBlob::~DonorBlob() {
+#ifdef _WIN32
+    _aligned_free(data);
+#else
+    if (data != nullptr) munmap(data, bytes);
+#endif
+}
 
 uint64_t DonorTier::budget_bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -99,11 +126,9 @@ std::shared_ptr<DonorBlob> DonorTier::read(int row, int64_t expert, const QdhRow
     bool ok = src != nullptr;
     if (ok) {
         const size_t bytes = src->native_format().bytes;
-        blob->bytes = bytes;
-        blob->raw.assign(bytes + 64, 0);
-        const uintptr_t p = reinterpret_cast<uintptr_t>(blob->raw.data());
-        blob->data = blob->raw.data() + ((64 - (p & 63)) & 63);
-        ok = src->read_blob(expert, blob->data, err);
+        ok = blob->alloc(bytes);
+        if (!ok) err = "no memory for the expert";
+        ok = ok && src->read_blob(expert, blob->data, err);
     }
     std::lock_guard<std::mutex> lk(mu_);
     const bool ok_row = row >= 0 && (size_t) row < stats_.size();
@@ -170,6 +195,15 @@ size_t DonorTier::resident_count() const {
 void DonorTier::insert_locked(uint64_t key, std::shared_ptr<const DonorBlob> blob) {
     const uint64_t bytes = blob->bytes;
     if (index_.count(key) != 0) return;
+    // the free-memory floor: this blob is already allocated, so less than the floor free means the tier may not grow by it;
+    // it keeps at most what it holds now less the shortfall, for good (the budget only shrinks, as with give_back_all)
+    if (const uint64_t floor = g_floor.load(); floor > 0) {
+        const auto mem = strata::core::sample_host_memory();
+        if (mem && mem->available < floor) {
+            const uint64_t short_by = floor - mem->available;
+            budget_ = std::min(budget_, used_ > short_by ? used_ - short_by : 0);
+        }
+    }
     while (used_ + bytes > budget_ && !lru_.empty()) {
         used_ -= lru_.back().blob->bytes;
         index_.erase(lru_.back().key);
