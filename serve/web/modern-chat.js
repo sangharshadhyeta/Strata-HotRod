@@ -182,8 +182,9 @@ export function setChatEffort(value) {
 }
 
 function effort() {
-  // Read order, API values and translations directly from the sampling drawer.
-  const stops = Array.from($("s-thinking").children);
+  // Read order, API values and translations directly from the sampling drawer.  The drawer's buttons are rebuilt
+  // from the server's /health "efforts" (the levels the model's chat template takes), so read them on every sync.
+  const stops = () => Array.from($("s-thinking").children);
   const pill = node("button","effort");
   pill.id = "effort-button";
   $("stop-btn").before(pill);
@@ -202,16 +203,24 @@ function effort() {
   const slider = node("input");
   slider.type = "range";
   slider.min = "0";
-  slider.max = String(stops.length - 1);
   slider.step = "1";
-  for (const stop of stops) track.append(node("i"));
   track.append(slider);
   box.append(fast,level,reset,model,track);
   popover(pill,box,true);
-
+  let ticks = -1;
+  function syncTicks(n) {
+    if (n === ticks) return;
+    ticks = n;
+    for (const tick of track.querySelectorAll("i")) tick.remove();
+    for (let i = 0; i < n; i++) track.insertBefore(node("i"), slider);
+    slider.max = String(Math.max(0, n - 1));
+  }
   function sync() {
-    const selected = stops.find(b => b.dataset.v === settings.thinking) || stops.at(-1);
-    slider.value = stops.indexOf(selected);
+    const list = stops();
+    if (!list.length) return;
+    syncTicks(list.length);
+    const selected = list.find(b => b.dataset.v === settings.thinking) || list.at(-1);
+    slider.value = String(list.indexOf(selected));
     slider.setAttribute("aria-label",$("s-thinking").getAttribute("aria-label"));
     slider.setAttribute("aria-valuetext",selected.textContent);
     level.textContent = selected.textContent;
@@ -219,7 +228,7 @@ function effort() {
     pill.dir = "auto";
     pill.title = slider.getAttribute("aria-label");
     pill.setAttribute("aria-label",pill.title + " · " + selected.textContent);
-    fast.title = stops[0].textContent;
+    fast.title = list[0].textContent;
     reset.title = $("s-reset").textContent;
     for (const btn of [fast,reset]) btn.setAttribute("aria-label",btn.title);
     model.textContent = model.title = health.model;
@@ -229,9 +238,9 @@ function effort() {
     setChatEffort(value);
     sync();
   }
-  slider.oninput = () => apply(stops[slider.valueAsNumber].dataset.v);
-  fast.onclick = () => apply(stops[0].dataset.v);
-  reset.onclick = () => apply(DEFAULTS.thinking);
+  slider.oninput = () => { const list = stops(); const b = list[slider.valueAsNumber]; if (b) apply(b.dataset.v); };
+  fast.onclick = () => { const list = stops(); if (list.length) apply(list[0].dataset.v); };
+  reset.onclick = () => { const list = stops(); const d = list.find(b => b.dataset.v === DEFAULTS.thinking) || list.at(-1); if (d) apply(d.dataset.v); };
   box.addEventListener("beforetoggle",sync);
   document.addEventListener("strata:health",sync);
   box.addEventListener("toggle", () => { if (box.matches(":popover-open")) slider.focus({preventScroll:true}); });

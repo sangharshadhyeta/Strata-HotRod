@@ -57,7 +57,7 @@ class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
 class ChatTemplate:
     """The model's chat template, rendered with the same Jinja settings as transformers' apply_chat_template."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, special: dict | None = None):
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -68,9 +68,27 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        # the reasoning markers the template writes: [THINK]/[/THINK] (Mistral/Tekken v15) or the plain-text
+        #  thinking/ pair; the parser closes the reasoning at think_end and drops a leading think_start
+        if "[/THINK]" in self.source:
+            self.think_start, self.think_end = "[THINK]", "[/THINK]"
+        else:
+            self.think_start, self.think_end = "", "</think>"
+        # the tool-call syntax the template writes: [TOOL_CALLS]name[ARGS]{json} (Mistral/Tekken v15) or the XML
+        # <tool_call><function=NAME>...</function></tool_call>; a template reading tool.function.* wants the
+        # OpenAI-shaped tool definitions, a flat one tool.name
+        if "[TOOL_CALLS]" in self.source:
+            self.call_style, self.call_start = "mistral", "[TOOL_CALLS]"
+        else:
+            self.call_style, self.call_start = "xml", CALL_START
+        self.tools_wrapped = "tool.function" in self.source
         self.template = env.from_string(self.source)
+        # the tokenizer's own special-token strings (bos_token / eos_token / unk_token): a template that names
+        # them (Mistral/Tekken templates start with {{ bos_token }}) gets the real strings instead of ""
+        self.special = dict(special or {})
         self.caps = self._detect_caps()
         self.efforts = self._detect_efforts()
+        self.thinking_off = self._detect_thinking_off()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
@@ -81,18 +99,28 @@ class ChatTemplate:
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
         level = kwargs.get("reasoning_effort")
-        if level is not None and self.efforts and level not in self.efforts:
+        if kwargs.get("enable_thinking") is False and not level:
+            if "none" in self.efforts:
+                # a template whose only way to turn thinking off is reasoning_effort="none" (Mistral's v15 style)
+                kwargs["reasoning_effort"] = "none"
+            elif not self.thinking_off and self.efforts:
+                # the template only takes low/high/max: the lowest level it takes is the closest thing
+                kwargs["reasoning_effort"] = self._lowest_effort()
+        elif level is not None and self.efforts and level not in self.efforts:
             # The template does not take this level (a model card may ship xhigh/high/low/off with no medium):
             # render with the closest level it does take, rather than failing the request.
             kwargs["reasoning_effort"] = self._nearest_effort(level)
+        if tools and self.tools_wrapped:
+            tools = [t if (isinstance(t, dict) and t.get("type") == "function" and isinstance(t.get("function"), dict))
+                     else {"type": "function", "function": t} for t in tools]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+                                    **{**self.special, **kwargs})
 
     def _detect_efforts(self) -> set[str]:
         """The reasoning-effort levels this template renders without raising, probed at load like the caps."""
         user = {"role": "user", "content": "strata_effort_probe"}
         accepted = set()
-        for level in EFFORT_ORDER:
+        for level in (*EFFORT_ORDER, "none"):
             try:
                 self.template.render(messages=[user], tools=None, add_generation_prompt=True, reasoning_effort=level)
             except Exception:                # noqa: BLE001 - a hint only: a template may reject any level
@@ -102,10 +130,43 @@ class ChatTemplate:
 
     def _nearest_effort(self, level: str) -> str:
         """The accepted level closest to the requested one; a tie goes to the higher (medium wants more thinking
-        than low, so on a template without medium it becomes high)."""
+        than low, so on a template without medium it becomes high).  "none" is not a thinking level to fall back to."""
         want = EFFORT_ORDER.index(level) if level in EFFORT_ORDER else len(EFFORT_ORDER) - 1
-        ranked = sorted(self.efforts, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
-        return ranked[0] if ranked else level
+        levels = [e for e in self.efforts if e in EFFORT_ORDER] or sorted(self.efforts)
+        if not levels:
+            return level
+        ranked = sorted(levels, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), -EFFORT_ORDER.index(e)))
+        return ranked[0]
+
+    def _lowest_effort(self) -> str:
+        """The accepted thinking level with the least thinking (for a template that cannot turn thinking off)."""
+        levels = [e for e in self.efforts if e in EFFORT_ORDER]
+        return min(levels, key=EFFORT_ORDER.index) if levels else "low"
+
+    def _detect_thinking_off(self) -> bool:
+        """Whether enable_thinking=False changes the rendered prompt: a template that only takes low/high/max
+        (NemoChonk) cannot turn thinking off."""
+        user = {"role": "user", "content": "strata_effort_probe"}
+        try:
+            base = self.template.render(messages=[user], tools=None, add_generation_prompt=True)
+            off = self.template.render(messages=[user], tools=None, add_generation_prompt=True, enable_thinking=False)
+        except Exception:                # noqa: BLE001
+            return True
+        return off != base
+
+    def client_levels(self) -> list[str]:
+        """The thinking levels a client (the web page) offers for this template: "none" (off) when the template
+        can turn thinking off, plus each accepted effort under its client name (xhigh shows as high, max as max),
+        in ascending order."""
+        names = ["none"] if self.thinking_off else []
+        for lv in ("low", "medium", "high", "xhigh", "max"):
+            if lv in self.efforts:
+                c = "high" if lv == "xhigh" else lv
+                if c not in names:
+                    names.append(c)
+        if len(names) <= 1:                # a template without reasoning_effort: the fixed set as before
+            return (["none"] if self.thinking_off else []) + ["low", "medium", "high"]
+        return names
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -135,10 +196,14 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
-            bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
-                                prompt, re.S)
             try:
-                parsed = [parse_tool_call(body) for body in bodies]
+                if self.call_style == "mistral":
+                    found = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^}]*\})", prompt)
+                    parsed = [ToolCall(name=nm, arguments=json.loads(js)) for nm, js in found]
+                else:
+                    bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
+                                        prompt, re.S)
+                    parsed = [parse_tool_call(body) for body in bodies]
             except ValueError:
                 return False
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
@@ -146,8 +211,9 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
+        tool_markers = ("[AVAILABLE_TOOLS]",) if self.call_style == "mistral" else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description") + tool_markers),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -174,11 +240,11 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max", "maximum": "max"}
 # The levels in ascending order of thinking.  Templates disagree on which they take (Strata's own take
-# xhigh/medium/low; some model cards ship xhigh/high/low/off with no medium), so ChatTemplate probes the
-# template at load and a level it does not take falls back to the closest one it does (_nearest_effort).
-EFFORT_ORDER = ("off", "low", "medium", "high", "xhigh")
+# xhigh/medium/low with high as xhigh; NemoChonk's take low/high/max), so ChatTemplate probes the template at
+# load and a level it does not take falls back to the closest one it does (_nearest_effort).
+EFFORT_ORDER = ("off", "low", "medium", "high", "xhigh", "max")
 
 
 def effort_kwargs(value) -> dict:
@@ -299,15 +365,20 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+THINK_EXTRA_MARK0 = 0xF0E0B  # a template's own reasoning markers ([THINK], [/THINK])
 
 
-def literal_tags(controls) -> dict[str, str]:
+def literal_tags(controls, extra=()) -> dict[str, str]:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
-    <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
-    written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
-    first, as the tokenizer matches them: a literal inside a longer one is not marked before it."""
+    <|im_start|>, <|im_end|>, <|endoftext|>, ...) and for a template's own reasoning markers (`extra`).  The
+    rendered prompt is encoded with those literals parsed, so one written inside a message - a file an agent reads,
+    a pasted chat template - opened or ended a turn there.  Longest first, as the tokenizer matches them: a literal
+    inside a longer one is not marked before it."""
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
                                                                                 if c not in LITERAL_TAGS)}}
+    for k, t in enumerate(extra):
+        if t and t not in tags:
+            tags[t] = chr(THINK_EXTRA_MARK0 + k)
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
@@ -470,6 +541,20 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
+def _normalize_history(messages: list[dict], native_mistral: bool = False) -> list[dict]:
+    # Native Mistral accepts a single leading system message. Preserve the
+    # authority of consecutive system/developer instructions rather than
+    # turning the second one into a user turn.
+    if native_mistral:
+        n = 0
+        while n < len(messages) and messages[n].get("role") == "system":
+            n += 1
+        if n > 1:
+            messages = [dict(messages[0], content="\n\n".join(
+                _text_of(m.get("content")) for m in messages[:n]))] + messages[n:]
+    return _env_to_user(_late_system_to_user(messages))
+
+
 def _object_list(value, name: str) -> list[dict]:
     """#460: a request's "messages" (or a message's "tool_calls") as a list of objects.  Some clients send the array
     double-encoded, as a JSON string, which used to be iterated character by character and crashed on m.get: such a
@@ -564,9 +649,10 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, preserve_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
+    names = {}
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if role == "developer":
@@ -584,8 +670,19 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                call = {"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}}
+                if preserve_tool_ids and c.get("id"):
+                    call.update(id=c["id"], type="function")
+                    names[c["id"]] = fn.get("name")
+                calls.append(call)
             out["tool_calls"] = calls
+        if preserve_tool_ids and role == "tool":
+            tid = m.get("tool_call_id")
+            if tid:
+                out["tool_call_id"] = tid
+            name = m.get("name") or names.get(tid)
+            if name:
+                out["name"] = name
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
@@ -601,7 +698,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             kwargs = {"enable_thinking": False}
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _normalize_history(messages, native_mistral=preserve_tool_ids), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -658,14 +755,16 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, preserve_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
     declared = _tool_list(req.get("tools"), None)
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
+    loaded = set()
     messages = []
+    names = {}
     system = req.get("system")
     if system:
         messages.append({"role": "system",
@@ -690,13 +789,32 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}}
+                if preserve_tool_ids and block.get("id"):
+                    call.update(id=block["id"], type="function")
+                    names[block["id"]] = block.get("name")
+                calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
+                result = block.get("content")
+                if preserve_tool_ids and isinstance(result, list):
+                    # Mistral encodes schemas in AVAILABLE_TOOLS, not Qwen's
+                    # XML tool-definition snippet inside a result.
+                    loaded.update(p.get("tool_name") for p in result
+                                  if isinstance(p, dict) and p.get("type") == "tool_reference"
+                                  and p.get("tool_name") in deferred)
+                    result = [{"type": "text", "text": "Tool available: " + p["tool_name"]}
+                              if isinstance(p, dict) and p.get("type") == "tool_reference"
+                              and p.get("tool_name") in deferred else p for p in result]
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    _tool_references(block.get("content"), deferred),
+                    _tool_references(result, deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
+                if preserve_tool_ids and block.get("tool_use_id"):
+                    tid = block["tool_use_id"]
+                    messages[-1]["tool_call_id"] = tid
+                    if names.get(tid):
+                        messages[-1]["name"] = names[tid]
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -705,7 +823,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
-    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
+    tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred or t["name"] in loaded] or None
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
     # "output_config": {"effort": "low" | "medium" | "high"}
@@ -730,7 +848,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
-    return _env_to_user(_late_system_to_user(messages)), tools, kwargs
+    return _normalize_history(messages, native_mistral=preserve_tool_ids), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -832,28 +950,82 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
-def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
+def forced_call(tool_choice, tools: list[dict] | None, style: str = "xml") -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  A value it cannot honour (an
     unknown shape, a name that is not one of the tools, "required" with no tools) is logged and acts as "auto",
-    not a 400: a client's odd choice must not stop its request.  "none" is handled by the caller (no tools)."""
+    not a 400: a client's odd choice must not stop its request.  "none" is handled by the caller (no tools).
+    `style`: "xml" (`<tool_call><function=NAME>`) or "mistral" (`[TOOL_CALLS]NAME[ARGS]`)."""
     kind, name = tool_choice_of(tool_choice)
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):
         return None
     if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
         kind, name = "named", next(iter(names))
-    if kind == "required" and names:
-        return CALL_START + "\n<function="
-    if kind == "named" and name in names:
-        return CALL_START + f"\n<function={name}>\n"
+    if style == "mistral":
+        if kind == "required" and names:
+            return "[TOOL_CALLS]"
+        if kind == "named" and name in names:
+            return f"[TOOL_CALLS]{name}{MISTRAL_ARGS}"
+    else:
+        if kind == "required" and names:
+            return CALL_START + "\n<function="
+        if kind == "named" and name in names:
+            return CALL_START + f"\n<function={name}>\n"
     print(f"[strata] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
     return None
 
 
 PARAM_START = "<parameter="
+MISTRAL_ARGS = "[ARGS]"
+
+
+def _json_value_end(text: str) -> tuple[int, object]:
+    """(end, value) of the JSON value at the start of `text` (leading whitespace skipped): `end` is just past it,
+    or -1 while the value is not complete yet.  Objects/arrays/strings are scanned with string and escape state;
+    a bare scalar ends at the first whitespace or comma."""
+    s = text.lstrip()
+    start = len(text) - len(s)
+    if not s:
+        return -1, None
+    if s[0] == '"':
+        try:
+            value, end = json.JSONDecoder().raw_decode(s)
+            return start + end, value
+        except ValueError:
+            return -1, None
+    if s[0] in "{[":
+        depth, instr, esc = 0, False, False
+        for k, ch in enumerate(s):
+            if instr:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
+                continue
+            if ch == '"':
+                instr = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return start + k + 1, json.loads(s[:k + 1])
+                    except ValueError:
+                        return start + k + 1, None
+        return -1, None
+    m = re.match(r"[^\s,\]}]+", s)
+    if not m:
+        return -1, None
+    try:
+        return start + m.end(), json.loads(m.group(0))
+    except ValueError:
+        return start + m.end(), None
 
 
 def function_end(text: str) -> int:
@@ -954,10 +1126,18 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False):
+                 recover: bool = False, think_start: str = "", think_end: str = THINK_END,
+                 call_start: str = CALL_START):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
+        # the model's reasoning markers (the template's own: ` thinking`/``, or `[THINK]`/`[/THINK]` on the
+        # Tekken v15 templates): think_end closes the reasoning, a leading think_start is dropped from it
+        self.think_start = think_start
+        self.think_end = think_end
+        self.seen_think_start = not think_start
+        # the tool-call opener: [TOOL_CALLS]name[ARGS]{json} (Mistral/Tekken v15) or <tool_call> (XML)
+        self.call_start = call_start
         self.schemas = {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
@@ -1094,10 +1274,12 @@ class OutputParser:
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
         or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
         tag has not arrived."""
+        if self.think_end != THINK_END:          # the quoting rule is for Qwen's plain-text tag
+            return False
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
-        after = self.buf[i + len(THINK_END):]
+        after = self.buf[i + len(self.think_end):]
         if not after:
             return None
         return after[0] not in "\r\n"
@@ -1268,8 +1450,32 @@ class OutputParser:
             if self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
+                if self.call_start != CALL_START:
+                    cs = self.call_start
+                    body = self.buf[len(cs):]
+                    ai = body.find(MISTRAL_ARGS)
+                    think = body.find(self.think_end)
+                    end, value = (-1, None) if ai < 0 else _json_value_end(body[ai + len(MISTRAL_ARGS):])
+                    if end >= 0:
+                        end += ai + len(MISTRAL_ARGS)
+                    if end >= 0 and (think < 0 or think >= end):
+                        raw = cs + body[:end]
+                        call = self._mistral_call(body[:ai].strip(), value)
+                        if call is not None or self.pending:
+                            self.pending.append([raw, call])
+                        else:
+                            out.append(Event("reasoning", self._track(raw)))
+                        self.buf, self.state = body[end:], "reasoning"
+                    elif think >= 0 or len(body) > RCALL_MAX:
+                        out += self._release(False)
+                        n = think if think >= 0 else len(body)
+                        out.append(Event("reasoning", self._track(cs + body[:n])))
+                        self.buf, self.state = body[n:], "reasoning"
+                    else:
+                        return out
+                    continue
                 body = self.buf[len(CALL_START):]
-                end, think = call_end(body), body.find(THINK_END)
+                end, think = call_end(body), body.find(self.think_end)
                 if end >= 0 and (think < 0 or think >= end):
                     call = None
                     try:
@@ -1298,6 +1504,14 @@ class OutputParser:
                 else:
                     return out
             elif self.state == "reasoning":
+                if not self.seen_think_start:            # a template whose model opens with its own `[THINK]`
+                    if self.buf.startswith(self.think_start):
+                        self.buf = self.buf[len(self.think_start):]
+                        self.seen_think_start = True
+                    elif self.think_start.startswith(self.buf):
+                        return out
+                    else:
+                        self.seen_think_start = True
                 if self.pending:
                     # calls wait for what follows: more calls or whitespace keep them, `</think>` makes them acts,
                     # any other text means they were quoted
@@ -1307,17 +1521,17 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
-                    if self.buf.startswith(CALL_START):
+                    if self.buf.startswith(self.call_start):
                         self.state = "rcall"
-                    elif self.buf.startswith(THINK_END):
+                    elif self.buf.startswith(self.think_end):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                    elif self.call_start.startswith(self.buf) or self.think_end.startswith(self.buf):
                         return out
                     else:
                         out += self._release(False)
                     continue
-                i = self.buf.find(THINK_END)
-                tool = self.buf.find(CALL_START) if self.schemas else -1
+                i = self.buf.find(self.think_end)
+                tool = self.buf.find(self.call_start) if self.schemas else -1
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
@@ -1325,11 +1539,11 @@ class OutputParser:
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
-                        out.append(Event("reasoning", self._track(CALL_START)))
-                        self.buf = self.buf[tool + len(CALL_START):]
+                        out.append(Event("reasoning", self._track(self.call_start)))
+                        self.buf = self.buf[tool + len(self.call_start):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.schemas else (THINK_END,))
+                    keep = self._hold(self.buf, (self.think_end, self.call_start) if self.schemas else (self.think_end,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1341,15 +1555,21 @@ class OutputParser:
                         self.buf = self.buf[i:]
                     return out
                 if quoted:                           # #537: a quoted `</think>` is reasoning text
-                    out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
-                    self.buf = self.buf[i + len(THINK_END):]
+                    out.append(Event("reasoning", self._track(self.buf[:i + len(self.think_end)])))
+                    self.buf = self.buf[i + len(self.think_end):]
                     continue
                 if i:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
-                self.buf = self.buf[i + len(THINK_END):]
+                self.buf = self.buf[i + len(self.think_end):]
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+            elif self.state == "mcall":
+                out += self._mistral_content()
+                return out
             elif self.state == "content":
+                if self.call_start != CALL_START:
+                    out += self._mistral_content()
+                    return out
                 if self.lead:                                   # newlines right after </think> or a call
                     stripped = self.buf.lstrip("\n")
                     if not stripped:
@@ -1483,12 +1703,78 @@ class OutputParser:
                 if batch and out[-1].kind == "tool_call":
                     self.state, self.lead = "call", False
 
+    def _mistral_call(self, name, value):
+        # The wire contract is a JSON object, not a stringified object or fake
+        # {"raw": ...}. Decode once; never manufacture missing tool inputs.
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return None
+        if not isinstance(value, dict) or name not in self.schemas:
+            return None
+        return ToolCall(name=name, arguments=value)
+
+    def _mistral_content(self) -> list[Event]:
+        """The content state for the Mistral/Tekken v15 tool-call syntax: `[TOOL_CALLS]name[ARGS]{json}` (one or
+        more calls back to back, the arguments a JSON object or string).  Holds a partial marker, the name until
+        [ARGS], and the JSON until it closes."""
+        out: list[Event] = []
+        cs = self.call_start
+        while True:
+            if self.lead:
+                stripped = self.buf.lstrip("\n")
+                if not stripped:
+                    self.buf = ""
+                    return out
+                self.buf, self.lead = stripped, False
+            if self.state == "mcall":
+                ai = self.buf.find(MISTRAL_ARGS)
+                if ai < 0:
+                    if len(self.buf) > 128:          # not a call after all: back to content
+                        out.append(Event("content", self._track(cs + self.buf)))
+                        self.buf = ""
+                        self.state = "content"
+                    return out
+                name = self.buf[:ai].strip()
+                rest = self.buf[ai + len(MISTRAL_ARGS):]
+                end, value = _json_value_end(rest)
+                if end < 0:
+                    return out
+                call = self._mistral_call(name, value)
+                if call is None:
+                    out.append(Event("content", self._track(cs + self.buf[:ai + len(MISTRAL_ARGS)] + rest[:end])))
+                else:
+                    out.append(Event("tool_call", call=call))
+                self.buf = rest[end:]
+                self.state = "content"
+                continue
+            i = self.buf.find(cs)
+            if i < 0:
+                j = len(self.buf) - self._hold(self.buf, (cs,))
+                if j > 0:
+                    out.append(Event("content", self._track(self.buf[:j])))
+                    self.buf = self.buf[j:]
+                return out
+            if i > 0:
+                out.append(Event("content", self._track(self.buf[:i])))
+            if self._in_code():
+                out.append(Event("content", self._track(cs)))
+                self.buf = self.buf[i + len(cs):]
+                continue
+            self.buf = self.buf[i + len(cs):]
+            self.state = "mcall"
+
     def finish(self, reason: str | None = None) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
         how the turn ended: calls waiting from the reasoning become real calls only on a natural stop (None = stop);
         a turn cut by max tokens (or cancelled, or failed) keeps them as reasoning text (#1058)."""
         out = []
+        if self.state == "mcall":               # a Mistral call cut off before its JSON closed: text, not a call
+            out.append(Event("content", self._track(self.call_start + self.buf)))
+            self.buf = ""
+            self.state = "content"
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
@@ -1506,7 +1792,7 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
+        if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call

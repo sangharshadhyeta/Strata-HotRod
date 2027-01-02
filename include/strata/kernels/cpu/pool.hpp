@@ -32,6 +32,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <chrono>
 #include <condition_variable>
@@ -175,6 +176,9 @@ public:
     /// Publish `n` jobs, then block until every one has been claimed AND every worker has parked.
     /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
     void run(ExpertJob* jobs, int n);
+    /// Generic model-specific row jobs, dispatched through the same pinned worker/epoch protocol.
+    /// Callback must not throw; one caller at a time, and all jobs finish before returning.
+    void run_indexed(int n, const std::function<void(int)>& task, int active_workers = -1);
 
     /// Plan v0.3 P4: the same outputs as `run`, bitwise, with every expert split by rows across all threads
     /// (gate/up rows, then the intermediate's quantization, then down rows).  With fewer experts than threads -
@@ -283,6 +287,8 @@ private:
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
     int mode_ = 0;
+    const std::function<void(int)>* indexed_task_ = nullptr;
+    std::atomic<int> indexed_workers_{-1};
     int parts_a_ = 1, parts_b_ = 1;
     struct SplitBuf {
         alignas(64) float ff[FF];

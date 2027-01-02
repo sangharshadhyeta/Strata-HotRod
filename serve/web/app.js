@@ -121,6 +121,8 @@ function renderEmptyChat() {
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    applySamplingFamily(health.arch);
+    applyThinkingLevels(health.efforts);
     document.dispatchEvent(new Event("strata:health"));
     renderEmptyChat();
     $("tab-btn-images").hidden = !health.image_generation;
@@ -446,18 +448,42 @@ function renderConvCache(c) {
 // The layers and experts counts come from the data (DeepSeek: 40 x 384, Qwen: 48 x 512), so nothing here is a constant.
 function renderResidency(r) {
   const card = $("res-card");
-  card.hidden = !r || !r.rows.length;
+  card.hidden = !r || !Array.isArray(r.rows) || !r.rows.length;
   if (card.hidden) return;                         // an older engine, no swap round yet, or a stale file
-  const canvas = $("res-canvas"), n = r.experts, rows = r.rows, L = rows.length;
+  const routed = Array.isArray(r.routed_layers) ? r.routed_layers.filter(l => Number.isInteger(l) && l >= 0 && l < r.rows.length) : null;
+  const layerIds = routed && routed.length ? routed : r.rows.map((_, i) => i);
+  const canvas = $("res-canvas"), n = r.experts, rows = layerIds.map(l => r.rows[l]), L = rows.length;
   // one layer = a block of bw x bh cells (512 experts: 32 x 16), the blocks tiled bcols across with a 1-cell gap: every expert is a square
   const bw = n % 32 === 0 ? 32 : Math.ceil(Math.sqrt(n)), bh = Math.ceil(n / bw);
-  const bcols = Math.min(L, 8), brows = Math.ceil(L / bcols);
+  const bcols = routed && L === 28 ? 7 : Math.min(L, 8), brows = Math.ceil(L / bcols);
   const cw = bcols * bw + (bcols - 1), ch = brows * bh + (brows - 1);
   if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-  const total = r.layers * r.experts;
-  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}`;
+  const total = routed ? L * n : r.layers * r.experts;
+  const capacity = Array.isArray(r.slots) ? layerIds.reduce((sum, l) => sum + (+r.slots[l] || 0), 0) : 0;
+  $("res-sum").textContent = `${fmt(r.resident)} of ${fmt(total)} experts · ${fmt(r.swaps)} swaps in ${fmt(r.round)} rounds${r.quality_swaps ? ` (${fmt(r.quality_swaps)} for quality)` : ""}` +
+    (routed ? ` · ${L} MoE layers${capacity ? ` · ${fmt(r.resident)}/${fmt(capacity)} slots filled` : ""}` : "");
+  const note = $("res-card").querySelector(".res-note");
+  if (note) {
+    if (routed) {
+      if (!note._standardText) note._standardText = note.textContent;
+      note.textContent = `Only routed MoE layers are shown (${r.rows.length - L} non-MoE layers omitted). Colors reflect actual GPU selections since the previous snapshot; hover for layer and expert IDs.`;
+    } else if (note._standardText) {
+      note.textContent = note._standardText;
+      delete note._standardText;
+    }
+  }
+  if (!routed) canvas.title = "";
+  canvas.onmousemove = routed ? (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor((ev.clientX - rect.left) * cw / rect.width), y = Math.floor((ev.clientY - rect.top) * ch / rect.height);
+    const l = Math.floor(y / (bh + 1)) * bcols + Math.floor(x / (bw + 1));
+    const ex = (y % (bh + 1)) * bw + x % (bw + 1);
+    if (l >= L || x % (bw + 1) >= bw || y % (bh + 1) >= bh || ex >= n) { canvas.title = ""; return; }
+    const code = rows[l][ex], state = ({"0":"not in VRAM","1":"resident, idle","2":"resident, used","3":"resident, hot","8":"RAM"})[code] || "VRAM";
+    canvas.title = `Layer ${layerIds[l]} · expert ${ex} · ${state}`;
+  } : null;
   const root = document.documentElement;
-  const signature = [root.dataset.theme, root.dataset.palette, n, ...rows].join("|");
+  const signature = [root.dataset.theme, root.dataset.palette, n, ...layerIds, ...rows].join("|");
   if (canvas._signature === signature) return;
   canvas._signature = signature;
   const css = getComputedStyle(root);
@@ -1149,7 +1175,7 @@ $("browser-mcp-card").addEventListener("close", () => {
 $("browser-mcp-enabled").onchange = () => {
   if (busy) { renderBrowserMcp(); return; }
   settings.mcp = $("browser-mcp-enabled").checked;
-  store.set("sampling", settings);
+  persistSettings();
   $("s-mcp").setAttribute("aria-checked", String(settings.mcp));
   cancelWarm();
   loadMcp();
@@ -1801,13 +1827,46 @@ function markdown(text) {
 // values untouched counts as "not set" too.
 const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
                   chatList: false, chatEdit: false, chatAutoName: false, whileBusy: "wait"};
+const NEMO_DEFAULTS = {...DEFAULTS, temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.005};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
+const UI_PREF_KEYS = ["show", "esp", "mcp", "math", "chatList", "chatEdit", "chatAutoName", "whileBusy"];
+let samplingKey = "sampling";
+let activeSamplingDefaults = DEFAULTS;
 function samplingUntouched(s) {
-  const t = +s.temperature;
-  return (t === DEFAULTS.temperature || t === OLD_DEFAULT_TEMPERATURE) && +s.top_p === DEFAULTS.top_p && +s.top_k === DEFAULTS.top_k;
+  const t = +s.temperature, d = activeSamplingDefaults;
+  return (t === d.temperature || (d === DEFAULTS && t === OLD_DEFAULT_TEMPERATURE)) &&
+    +s.top_p === d.top_p && +s.top_k === d.top_k && (d !== NEMO_DEFAULTS || +s.min_p === d.min_p);
 }
-let settings = {...DEFAULTS, ...store.get("sampling", {})};
+let settings = {...DEFAULTS, ...store.get(samplingKey, {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+function applySamplingFamily(arch) {
+  const nemo = arch === "nemochonk";
+  const key = nemo ? "sampling:nemochonk" : "sampling";
+  if (key === samplingKey) return;
+  // Sampling is model-specific; the presentation and chat controls are not.
+  const common = Object.fromEntries(UI_PREF_KEYS.map(k => [k, settings[k]]));
+  samplingKey = key;
+  activeSamplingDefaults = nemo ? NEMO_DEFAULTS : DEFAULTS;
+  settings = {...activeSamplingDefaults, ...store.get(samplingKey, {}), ...common};
+  const k = $("s-topk");
+  k.type = nemo ? "number" : "range";
+  k.min = nemo ? "0" : "1"; k.max = nemo ? "262144" : "64"; k.required = nemo;
+  k.className = nemo ? "st-input" : "st-slider";
+  $("s-temp").max = nemo ? "2" : "1.5";
+  $("s-minp-row").hidden = !nemo;
+  loadDrawer();
+}
+function persistSettings() {
+  store.set(samplingKey, settings);
+  if (samplingKey !== "sampling") {
+    const common = Object.fromEntries(UI_PREF_KEYS.map(k => [k, settings[k]]));
+    store.set("sampling", {...store.get("sampling", {}), ...common});
+  }
+}
+function samplingFields(s) {
+  return {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k,
+          ...(activeSamplingDefaults === NEMO_DEFAULTS ? {min_p: +s.min_p} : {})};
+}
 let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
 let busy = null;                      // {controller, msg, cut, cutAfterTool}
@@ -2306,7 +2365,7 @@ function requestBody(draft) {
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
-    Object.assign(body, {temperature: +settings.temperature, top_p: +settings.top_p, top_k: +settings.top_k});
+    Object.assign(body, samplingFields(settings));
   }
   if (settings.seed) body.seed = +settings.seed;
   if (settings.max) body.max_tokens = +settings.max;
@@ -2692,6 +2751,7 @@ const segValue = (id) => { const b = [...$(id).children].find((x) => x.getAttrib
 function loadDrawer(s = settings) {
   for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === s.thinking));
   $("s-temp").value = s.temperature; $("s-topp").value = s.top_p; $("s-topk").value = s.top_k;
+  $("s-minp").value = s.min_p ?? 0;
   $("s-max").value = s.max; $("s-seed").value = s.seed;
   $("s-math").setAttribute("aria-checked", String(!!s.math));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
@@ -2717,7 +2777,7 @@ async function loadShared() {
 function sharedDefaults(s) {
   const d = {reasoning_effort: s.thinking};
   if (!(+s.temperature > 0)) d.temperature = 0;
-  else if (!samplingUntouched(s)) Object.assign(d, {temperature: +s.temperature, top_p: +s.top_p, top_k: +s.top_k});
+  else if (!samplingUntouched(s)) Object.assign(d, samplingFields(s));
   if (s.seed) d.seed = +s.seed;
   if (s.max) d.max_tokens = +s.max;
   if (projectionLoaded()) d.experimental_speed_projection = s.esp !== false;
@@ -2742,47 +2802,80 @@ function outputs() {
   const t = +$("s-temp").value;
   $("o-temp").textContent = t === 0 ? tr("drawer.greedy", "0 · greedy") : t.toFixed(2);
   $("o-topp").textContent = (+$("s-topp").value).toFixed(2);
-  $("o-topk").textContent = $("s-topk").value;
+  $("o-topk").textContent = activeSamplingDefaults === NEMO_DEFAULTS && +$("s-topk").value === 0 ? "0 · off" : $("s-topk").value;
   const sel = segValue("s-thinking");
   $("o-thinking").textContent = sel ? {none: tr("drawer.thinkNone", "answers right away"), low: tr("drawer.thinkLow", "short"),
-    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)")}[sel] : "";
+    medium: tr("drawer.thinkMedium", "medium"), high: tr("drawer.thinkHigh", "thorough (default)"), max: "maximum"}[sel] : "";
   const busyMode = segValue("s-busy");
   $("o-busy").textContent = {wait: tr("drawer.busyWaitNote", "Send is off until the answer is done, as before."),
     queue: tr("drawer.busyQueueNote", "Your message waits and goes as soon as the answer is done."),
     interject: tr("drawer.busyInterjectNote", "The answer stops where it is (what is written stays) and your message goes at once. A tool that is running finishes first.")}[busyMode] || "";
-  for (const id of ["s-topp", "s-topk"]) $(id).disabled = t === 0;
+  for (const id of ["s-topp", "s-topk", "s-minp"]) $(id).disabled = t === 0;
 }
 // Thinking applies on the click, the way the modern effort pill does: closing the drawer without Apply used to
 // drop the choice silently (the pill and the next request kept the old level), so the slider was the only
 // control that worked.  The warm prompt carries the level, so a change re-reads the draft.
-for (const b of $("s-thinking").children) b.onclick = () => {
-  for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
-  if (settings.thinking !== b.dataset.v) {
-    settings.thinking = b.dataset.v;
-    store.set("sampling", settings);
-    cancelWarm();
-    warmKey = null;
-    if ($("input").value.trim()) scheduleWarm(300);
+function wireThinking() {
+  for (const b of $("s-thinking").children) b.onclick = () => {
+    for (const x of $("s-thinking").children) x.setAttribute("aria-checked", String(x === b));
+    if (settings.thinking !== b.dataset.v) {
+      settings.thinking = b.dataset.v;
+      persistSettings();
+      cancelWarm();
+      warmKey = null;
+      if ($("input").value.trim()) scheduleWarm(300);
+    }
+    outputs();
+  };
+}
+// The levels the model's chat template takes (GET /health "efforts": none, low, medium, high or max): rebuild
+// the buttons when the server names another set (NemoChonk: off/low/high/max; Qwen: off/low/medium/high).
+function applyThinkingLevels(levels) {
+  if (!Array.isArray(levels) || !levels.length) return;
+  const box = $("s-thinking");
+  if (!box || box.dataset.levels === levels.join(",")) return;
+  box.dataset.levels = levels.join(",");
+  const label = {none: tr("drawer.off", "Off"), low: tr("drawer.low", "Low"), medium: tr("drawer.medium", "Medium"),
+                 high: tr("drawer.high", "High"), max: "Max"};
+  box.replaceChildren(...levels.map((v) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.setAttribute("role", "radio"); b.dataset.v = v;
+    b.textContent = label[v] || (v.charAt(0).toUpperCase() + v.slice(1));
+    return b;
+  }));
+  if (!levels.includes(settings.thinking)) {
+    settings.thinking = levels.includes("high") ? "high" : levels[levels.length - 1];
+    persistSettings();
   }
+  wireThinking();
+  for (const b of box.children) b.setAttribute("aria-checked", String(b.dataset.v === settings.thinking));
   outputs();
-};
+}
+wireThinking();
 for (const b of $("s-busy").children) b.onclick = () => { for (const x of $("s-busy").children) x.setAttribute("aria-checked", String(x === b)); outputs(); };
-for (const id of ["s-temp", "s-topp", "s-topk"]) $(id).oninput = outputs;
+for (const id of ["s-temp", "s-topp", "s-topk", "s-minp"]) $(id).oninput = outputs;
 for (const id of ["s-math", "s-show", "s-esp", "s-mcp", "s-share", "s-list", "s-edit", "s-autoname"]) {
   $(id).onclick = () => $(id).setAttribute("aria-checked", String($(id).getAttribute("aria-checked") !== "true"));
 }
-$("s-reset").onclick = () => loadDrawer(DEFAULTS);
+$("s-reset").onclick = () => loadDrawer(activeSamplingDefaults);
 $("s-apply").onclick = async () => {
   const prev = settings;
+  if (activeSamplingDefaults === NEMO_DEFAULTS &&
+      (!$("s-topk").checkValidity() || !$("s-minp").checkValidity())) {
+    toast("error", "Invalid sampling settings", "Top-k: 0–262144; min-p: 0–1.");
+    return;
+  }
   // the list and the edit controls change the messages on the screen: not while an answer is written or something is open
   const locked = !!busy || !!panel;
   settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
-              top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
+              top_k: +$("s-topk").value,
+              ...(activeSamplingDefaults === NEMO_DEFAULTS ? {min_p: +$("s-minp").value} : {}),
+              max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
               math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               chatAutoName: checked("s-autoname"),
               whileBusy: segValue("s-busy") || "wait"};
-  store.set("sampling", settings);
+  persistSettings();
   renderBrowserMcp();
   StrataMath.reset();                                  // math on or off: every answer is drawn again
   if (settings.chatList !== !!prev.chatList) await setChatList(settings.chatList, true);

@@ -62,9 +62,9 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages, anthropic_tools,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            tool_choice_of, unmark_think_literals)
+from serve.frontend import (CALL_START, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+                            anthropic_tools, forced_call, images_of, literal_tags, mark_think_literals,
+                            openai_to_messages, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
@@ -1298,7 +1298,7 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, arch=None) -> str:
         keys = ""
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
@@ -1307,9 +1307,12 @@ class StrataEngine:
         if isinstance(tp, (int, float)) and float(tp) < 1.0:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+        if isinstance(tk, int) and not isinstance(tk, bool):
+            if arch == "nemochonk":
+                # 0 / -1 disable top-k. A wide list is not the old 64-candidate sampler.
+                keys += f" top_k={0 if tk == -1 else tk}"
+            elif tk >= 0:
+                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1328,7 +1331,8 @@ class StrataEngine:
         if rp_on or pf_on or pp_on:
             # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
+            if isinstance(pln, int) and not isinstance(pln, bool) and (pln > 0 or
+                    (arch == "nemochonk" and pln in (-1, 0))):
                 keys += f" penalty_last_n={pln}"
             else:
                 keys += " penalty_last_n=64"
@@ -1772,7 +1776,7 @@ class StrataEngine:
         self._pp_reset()
         self.rb = None
         born = self.gen                                 # the engine process this request is sent to
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -2202,8 +2206,8 @@ class StrataEngine:
         # (the thinking budget's wrap-up) takes them, so its next prompt is exactly what the engine holds and is reused
         self.tail_ids = []
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, getattr(self, 'info', {}).get('arch'))}"
         try:
             self._write_line(f"{head} {','.join(str(int(t)) for t in ids)}")
         except OSError:                                  # the pipe is gone: the engine died (not the client)
@@ -2909,6 +2913,10 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
     if pos == "start":
         return None
+    if cfg.get("arch") == "nemochonk":
+        print("[strata] NemoChonk does not support tail-role checkpoints: reasoning effort stays at the start",
+              flush=True)
+        return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
             known = b"--tail-role-token" in f.read()
@@ -3135,6 +3143,9 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
               flush=True)
         return []
     if n <= 1:
+        return []
+    if cfg.get("arch") == "nemochonk":
+        print("[strata] NemoChonk currently runs one request at a time; parallel requests are queued", flush=True)
         return []
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("STRATA_BATCH_MTP", "0") in ("", "0"):
         print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
@@ -3687,7 +3698,10 @@ def end_token_ids(tokenizer) -> set[int]:
     of the first "|", ">", "end", "of", "text" or "im" it wrote, so "Nerazim" came out as "Neraz" (#4576, and a table's first
     "|" in #4137).  Those ids are left out, and the end token the tokenizer names (special_ids "eos") ends the reply instead."""
     ids: set[int] = set()
-    for marker in (IM_END, "<|endoftext|>", "<|content_model_end_sampling|>"):
+    markers = [IM_END, "<|endoftext|>", "<|content_model_end_sampling|>"]
+    if str(getattr(tokenizer, "pre", "")).startswith(("tekken", "nemochonk")):
+        markers.append("</s>")            # Mistral's Tekken (NemoChonk) ends a reply with </s>
+    for marker in markers:
         got = tokenizer.encode(marker, parse_special=True)
         if len(got) == 1:
             ids.add(int(got[0]))
@@ -3833,7 +3847,16 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
+        # texts that stay text inside a message (the control tokens and the template's own reasoning markers)
+        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()),
+                                     extra=(getattr(template, "think_start", ""), getattr(template, "think_end", "")))
+        if getattr(template, "call_style", "xml") == "mistral":
+            # [THINK]...[/THINK]answer: the close is the tag alone and the answer follows it directly
+            self.reasoning_close = getattr(template, "think_end", THINK_END) or THINK_END
+            self.reasoning_wrap_up = "\nI have thought about this long enough; time to give my answer." + self.reasoning_close
+        else:
+            self.reasoning_close = "\n" + (getattr(template, "think_end", THINK_END) or THINK_END) + "\n\n"
+            self.reasoning_wrap_up = REASONING_WRAP_UP
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -4424,7 +4447,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, self.model_arch)
         if self.shared_path:
             try:
                 if self.shared:
@@ -4979,7 +5002,8 @@ class Service:
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        thinking = kwargs.get("enable_thinking", True) is not False or not getattr(self.template, "thinking_off", True)
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -5126,6 +5150,10 @@ class Service:
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
         defaults = {**model_card_sampling(self.model_arch, thinking), **self.sampling_defaults, **self.shared}
+        if self.model_arch == "nemochonk" and isinstance(sampling, dict) and sampling.get("penalty_last_n") is None:
+            rl = sampling.get("repeat_last_n")
+            if isinstance(rl, int) and not isinstance(rl, bool) and rl in (-1, 0):
+                sampling = {**sampling, "penalty_last_n": rl}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -5148,7 +5176,10 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery)
+        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
+                              think_start=getattr(self.template, "think_start", ""),
+                              think_end=getattr(self.template, "think_end", "") or THINK_END,
+                              call_start=getattr(self.template, "call_start", CALL_START))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -5332,7 +5363,7 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
+                                    if force and parser.state == "reasoning" and parser.buf == parser.think_end:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
@@ -5373,6 +5404,20 @@ class Service:
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
                                             looped = True        # #728: end the reply here, as for a repeated token
+                                            break
+                                        if self.model_arch == "nemochonk":
+                                            # Mistral-style template: the Qwen-specific system
+                                            # message splice cannot work. Reuse the current state
+                                            # and use the template's own end-of-thinking marker.
+                                            recovery_count += 1
+                                            wrap = True
+                                            with self.status_lock:
+                                                st["reasoning_recoveries"] = recovery_count
+                                            if trace is not None:
+                                                trace["reasoning_recoveries"] = recovery_count
+                                                trace["reasoning_repeat_coverage"] = round(repeat_coverage, 3)
+                                            print(f"[strata] NemoChonk repeated reasoning at {n} tokens; closing thinking",
+                                                  flush=True)
                                             break
                                         if not emb:              # "recover": not for a request with pictures
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
@@ -5486,12 +5531,12 @@ class Service:
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and parser.buf != parser.think_end  # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(self.reasoning_close, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -5521,9 +5566,10 @@ class Service:
                         # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = (force or "") if closed_itself else REASONING_WRAP_UP + (force or "")
+                            text = (force or "") if closed_itself else self.reasoning_wrap_up + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = force if getattr(self.template, "call_style", "xml") == "mistral" else \
+                                "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
@@ -6609,7 +6655,9 @@ def make_handler(svc: Service):
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key),
+                                 "arch": svc.model_arch,
                                  "image_generation": svc.images is not None,
+                                 "efforts": svc.template.client_levels(),
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
@@ -7184,11 +7232,11 @@ def make_handler(svc: Service):
                 return self._json(200, {"object": "prefill", "skipped": True, "reason": "disabled"})
             req = svc.with_shared(req, "openai")
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, preserve_tool_ids=svc.model_arch == "nemochonk")
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
+            force = forced_call(req.get("tool_choice"), tools, svc.template.call_style)   # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
@@ -7429,7 +7477,7 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, preserve_tool_ids=svc.model_arch == "nemochonk")
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
@@ -7439,12 +7487,12 @@ def make_handler(svc: Service):
                 return self._json(200, {"object": "prefill", "skipped": True, "reason": "disabled"})
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, preserve_tool_ids=svc.model_arch == "nemochonk")
             self._no_local_images(messages)
             callable_tools, _deferred = anthropic_tools(req)   # #4663: the deferred tools are callable, though unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = callable_tools = None
-            force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            force = forced_call(req.get("tool_choice"), tools, svc.template.call_style)   # "any" / {"type": "tool", "name": N}
             max_new = output_limit(req.get("max_tokens") or 0)         # 0/-1: the rest of the context
             if warm:
                 max_new = 1                                   # 20 Oct: a warm reads the prompt and stops after one token
@@ -7789,7 +7837,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def clean_shared_defaults(d) -> dict:
+def clean_shared_defaults(d, arch=None) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -7801,8 +7849,8 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
+            if value not in ("none", "low", "medium", "high", "max"):
+                raise ValueError("reasoning_effort: none, low, medium, high or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -7810,9 +7858,14 @@ def clean_shared_defaults(d) -> dict:
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            lo, hi = (0, 262144) if arch == "nemochonk" else (1, 64)
+            if not number or not math.isfinite(value) or value != int(value) or not lo <= value <= hi:
+                raise ValueError(f"top_k: an integer {lo}..{hi}")
             value = int(value)
+        elif key == "min_p" and arch == "nemochonk":
+            if not number or not 0 <= value <= 1:
+                raise ValueError("min_p: 0..1")
+            value = float(value)
         elif key in ("seed", "max_tokens"):
             if not number or not math.isfinite(value) or value != int(value) or value <= 0:   # S-03: inf has no int()
                 raise ValueError(f"{key}: a positive integer")
@@ -7940,8 +7993,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            lo, hi = (0, 262144) if cfg.get("arch") == "nemochonk" else (1, 64)
+            if not number or not math.isfinite(value) or value != int(value) or not lo <= value <= hi:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: expected an integer {lo}..{hi}")
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -7956,8 +8010,9 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not number or value != int(value) or value < 0:
-                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+            lo = -1 if cfg.get("arch") == "nemochonk" else 0
+            if not number or not math.isfinite(value) or value != int(value) or value < lo:
+                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected an integer >= {lo}")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
@@ -8062,7 +8117,8 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
+                      "nemochonk": "nemochonk-nano-95b-a7b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -8075,6 +8131,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # NemoChonk Nano 95B-A7B: the card's recommended sampling (temperature 1.0, top-p 1.0, min-p 0.005, top-k off)
+    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005},
+                  "instruct": {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}},
 }
 
 
@@ -8197,7 +8256,18 @@ def main() -> int:
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        # the pre-tokenizer the GGUF declared (tools/strata_tokenizer.py wrote it to tokenizer.json):
+        # "qwen35" for Flash-Next / Qwen3.6, "tekken" / "tekken-num3" for NemoChonk
+        pre, special_ids = "qwen35", None
+        meta_path = tpath / "tokenizer.json"
+        if meta_path.exists():
+            try:
+                tmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+                pre = tmeta.get("pre") or pre
+                special_ids = tmeta.get("special_ids") or None
+            except (ValueError, OSError):
+                pass
+        tok = ST.Tokenizer(tokens, merges, types, pre, special_ids)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.engine == "strata":
         if not cfg:
@@ -8272,15 +8342,22 @@ def main() -> int:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
+    special = {}
+    sids = getattr(tok, "special_ids", None) or {}
+    for key, gguf in (("bos", "bos_token_id"), ("eos", "eos_token_id"), ("unk", "unknown_token_id")):
+        idx = sids.get(key, sids.get("tokenizer.ggml." + gguf))   # short name, or the GGUF key of older packs
+        toks = getattr(tok, "tokens", None)
+        if isinstance(idx, int) and toks and 0 <= idx < len(toks):
+            special[key + "_token"] = toks[idx]
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja", special),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
     svc.answer_room = cfg.get("answer_room") is not False
-    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.reasoning_close_retry = cfg.get("reasoning_close_retry", svc.model_arch == "nemochonk") is True
     svc.prefill_warm = cfg.get("prefill_warm") is not False     # 20 Oct: the web page reads the draft while it is typed (POST /v1/prefill); false turns it off
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -8406,16 +8483,20 @@ def main() -> int:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
-    if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
+    # Nano can keep repeating whole passages for tens of thousands of tokens.
+    # Keep card sampling unchanged; default to a bounded thinking phase. The
+    # config or request can explicitly set zero to opt out.
+    configured_budget = cfg.get("reasoning_budget_tokens", 4096 if svc.model_arch == "nemochonk" else None)
+    if configured_budget is not None:
         try:
-            svc.reasoning_budget_tokens = cfg["reasoning_budget_tokens"]
+            svc.reasoning_budget_tokens = configured_budget
             budget = svc.reasoning_budget({})
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", "recover" if svc.model_arch == "nemochonk" else False)
     if recovery is True:
         recovery = "recover"
     if recovery is not False and recovery not in ("stop", "recover"):
@@ -8437,7 +8518,7 @@ def main() -> int:
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
+            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")), svc.model_arch)
             if svc.shared:
                 print("[strata] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

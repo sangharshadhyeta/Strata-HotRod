@@ -29,6 +29,24 @@ CFG = {"exe": "engine/strata.exe", "args": ["--pack", "data/packs/q2_0", "--kv",
        "cors_origins": ["http://localhost:3000"]}
 
 
+class NemochonkSwitches(unittest.TestCase):
+    """NemoChonk advertises only its actual native capabilities, without altering Qwen settings."""
+
+    def test_only_the_engine_flags_it_reads_are_offered(self):
+        cfg = {"exe": "engine/strata", "args": ["--native", "m.gguf"], "arch": "nemochonk"}
+        offered = {k for k in runconfig.SWITCHES if runconfig.applies(k, cfg)}
+        self.assertLessEqual({"--prefill", "--max-context", "--kv", "--expert-cache"}, offered)
+        for k in ("--spec", "--draft", "--adapt-every", "--rope-scaling", "--mmap-experts"):
+            self.assertNotIn(k, offered)
+        self.assertNotIn("parallel", offered)
+        self.assertIn("--spec", {k for k in runconfig.SWITCHES if runconfig.applies(k, CFG)})
+        self.assertIn("parallel", {k for k in runconfig.SWITCHES if runconfig.applies(k, CFG)})
+        self.assertEqual({v for v, _ in runconfig.options_of("--kv", cfg)}, {"f32", "fp16", "int8", "q4_0", "k8v4"})
+        self.assertNotIn("f32", {v for v, _ in runconfig.options_of("--kv", CFG)})
+        self.assertEqual(runconfig.default_text("--kv", cfg), "f32")
+        self.assertEqual(runconfig.default_text("--kv", CFG), "fp16")
+
+
 class Apply(unittest.TestCase):
     def test_only_the_named_keys_change(self):
         new, changed = runconfig.apply(CFG, {"sampling.top_p": 0.95, "reasoning_budget_tokens": 4096,

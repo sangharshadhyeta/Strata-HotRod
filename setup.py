@@ -69,6 +69,7 @@ HF_REVISIONS = {
     "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "5348543e0147355ac9cbcb031184a3546350988e",  # 2026-09-29
     "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66",                   # 2026-09-30
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
+    "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF": "e91443894077fb5c48c426c242fe05e277bf9137",  # 2026-12-24
 }
 
 
@@ -468,6 +469,17 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
+# NemoChonk-Nano-95B-A7B (GGUF architecture nemochonk): ISTA-DASLab's GSQ-RCO GGUF, its own engine path (src/nemochonk:
+# GDP + sparse indexer attention, 40 layers, 512 experts top-10, MoE latent 768).  One GGUF, no pack, no vision, no
+# MTP draft; the dense weights stay on the GPU and the routed experts live in the mapped file (a GPU slot cache plus
+# the CPU pool).  Sizes and SHA-256: the Hub's LFS pointers at the pinned revision.
+NEMOCHONK_FILES = {
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": (39965122144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf": (37009231456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf": (34051706464, "b069ce9b8cccaf8d7fd03c632e9558d175b5d6b530da5990813cab950755816d"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf": (31086095968, "4ad38de37c7f537aa6ee4d23699a890f2b1fd05d9c91f53325353e8ebc15997a"),
+    "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf": (28141301344, "b989bc6f1353aae89e4678e8c46031fb3d699c4a245674e8d875a4c1f46b7906"),
+}
 OWN_PATH_FAMILIES = {
     "qwen36": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
@@ -489,7 +501,29 @@ OWN_PATH_FAMILIES = {
                # pictures: Unsloth's mmproj (the same projector family as Flash-Next's: qwen3vl_merger) through
                # strata-vision; a parallel slot's session: its KV cache (kv_bytes_per_token) and the recurrent state of
                # the 30 GDN layers (state_gb)
-               "vision": True, "state_gb": 0.07}
+               "vision": True, "state_gb": 0.07},
+    # NemoChonk-Nano-95B-A7B: a hybrid model (gated delta-product + sparse indexer attention, 512 experts top-10,
+    # MoE latent 768).  Its own engine path keeps the dense weights on the GPU and the routed experts in the mapped
+    # GGUF (a per-layer GPU slot cache plus the CPU pool); no images, no MTP draft and one request at a time yet.
+    "nemochonk": {"title": "NemoChonk-Nano-95B-A7B", "by": "ISTA-DASLab's GSQ-RCO builds", "arch": "nemochonk",
+                  "about": "95B mixture of experts (512 experts, top-10, 7B active) with gated delta-product "
+                           "attention and sparse indexer attention; 2.1 to 3.5 bits per weight",
+                  "hf": hf("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"),
+                  "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-{q}.gguf", "tag": "nemochonk-",
+                  "name": "nemochonk-nano-95b-a7b",
+                  "license": "Mistral 5 Ecosystem Open-Weight License: https://huggingface.co/ISTA-DASLab/"
+                             "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+                  # RAM: the experts are read from the mapped file (page cache) when the GPU slots miss
+                  "models": {"IQ3_S": {"about": "3.5-bit (IQ3_S), the largest", "ram_gb": 48},
+                             "IQ3_XXS": {"about": "3.0-bit (IQ3_XXS)", "ram_gb": 44},
+                             "IQ2_S": {"about": "2.7-bit (IQ2_S)", "ram_gb": 40},
+                             "IQ2_XS": {"about": "2.4-bit (IQ2_XS)", "ram_gb": 36},
+                             "IQ2_XXS": {"about": "2.1-bit (IQ2_XXS), the smallest", "ram_gb": 32}},
+                  "sha256": NEMOCHONK_FILES,
+                  # the engine's KV cache per context token: 8 DSA layers x (K 256 + V 256 + indexer 128) floats
+                  "kv_bytes_per_token": 8 * (2 * 256 + 128) * 4,
+                  "state_gb": 0.0,
+                  "vision": False, "parallel": False, "mtp": 0, "kv": True}   # --kv fp16|int8|q4_0|k8v4 supported
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 # EXPERIMENTAL, off by default (setup asks): a control vector shipped with the repository, see its README
@@ -4284,7 +4318,7 @@ def prebuilt_vision(meta: dict, gpu: dict, vision: str) -> str:
     return vision
 
 
-def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
+def build_engine(gpu, vision, yes, llama, toolkit=None, *, nemo=False) -> Path:
     """Compile the engine (and, for images, the encoder) for this GPU; the results go to engine/.  A compiled
     engine whose source files changed since (a `git pull`) is compiled again: only the changed files, a few minutes.
     toolkit 12 (default: 12 for a card older than CUDA 13 supports): the experimental CUDA 12 engine, in
@@ -4292,10 +4326,16 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     if toolkit is None:
         toolkit = 12 if min(int(x) for x in gpu.get("archs", [gpu["arch"]])) < CUDA13_MIN_ARCH else 13
     t12 = int(toolkit) == 12
+    # One installed executable per CUDA toolkit, including Nemo's native dispatcher.
     eng = engine_dir(toolkit)
     eng.mkdir(exist_ok=True)
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    # A Nemo installation must not remove another model's existing image encoder
+    # or lose Nemo support on later ordinary updates of this shared executable.
+    with_nemo = nemo or bool(meta.get("nemochonk"))
+    if nemo and vision == "none" and (eng / VEXE).exists():
+        vision = meta.get("vision") or "gpu"
     want_vision = vision != "none"
     local = meta.get("source") == "local"
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
@@ -4307,8 +4347,13 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     floor = cpu_floor(cpu_info()[1])                     # "" on an AVX2 CPU: the normal engine
     engine_ok = local and (eng / EXE).exists() and meta.get("src") == src and not new_arch and \
         (meta.get("isa_floor") or "") == floor and not stale_binary(eng / EXE)
+    if with_nemo and engine_ok:
+        engine_ok = "nemochonk" in engine_families(eng)
     vision_ok = not want_vision or ((eng / VEXE).exists() and (not local or meta.get("vision_src") == vsrc))
     if engine_ok and vision_ok:
+        if with_nemo and not meta.get("nemochonk"):
+            meta["nemochonk"] = True
+            stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
         ok("engine already built for this PC")
         return eng
     if local:
@@ -4326,12 +4371,21 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
                      f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
                      f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DSTRATA_GGML_DIR={llama}",
                      *host_compiler_defs(True), *engine_defs(archs, toolkit),
-                     *isa_floor_defs(floor, bdir, meta)],
+                     *isa_floor_defs(floor, bdir, meta),
+                     *(["-DSTRATA_NEMOCHONK=ON", "-DSTRATA_NATIVE_EXPERTS=ON"] if with_nemo else [])],
                     vcvars, "build-strata-cuda12.bat" if t12 else "build-strata.bat")
         if stale_binary(bdir / EXE):                      # #2054: the stamp below is written only for a binary of this source
             fail(f"the engine build finished without a new engine ({EXE} is version {binary_engine_version(bdir / EXE)}, "
                  f"this source is {source_version()}): the installed engine and its stamp are left as they were",
                  "the build folder " + str(bdir) + " may be configured for something else: delete it and run this again")
+        # Check that the newly built executable supports every previously
+        # installed family before replacing the shared one.
+        if with_nemo:
+            expected = {"qwen4exp", "nemochonk"}
+            if (eng / EXE).exists():
+                expected |= engine_families(eng)
+            if not expected <= engine_families(bdir):
+                fail("the new shared engine is missing a model family", "keep the installed executable and inspect the build options")
         shutil.copy2(bdir / EXE, eng / EXE)
         if (bdir / KQ_LIB).exists():                      # built with it (Phase 1): it goes next to the engine
             shutil.copy2(bdir / KQ_LIB, eng / KQ_LIB)
@@ -4351,6 +4405,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None) -> Path:
     dirs = [str(d) for d in (bindir, bindir / "x64", bindir.parent / "lib64") if d.is_dir()]
     stamp.write_text(json.dumps({"source": "local", "version": source_version(), "archs": archs,
                                  "vision": vision, **({"toolkit": 12} if t12 else {}),
+                                 **({"nemochonk": True} if with_nemo else {}),
                                  "cuda_dirs": dirs, "src": src, "vision_src": vsrc if want_vision else None,
                                  **({"isa_floor": floor} if floor else {})}, indent=1))
     ok(f"engine compiled: {eng / EXE}")
@@ -5284,7 +5339,10 @@ def start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open_
     """keep: settings given on this start that the model keeps from now on (--host, --api-key, --draft-vocab,
     --vram-reserve-mib)."""
     cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
-    missing = [p for p in [cfg["exe"], *[a for a in cfg["args"] if a.endswith(".gguf")]] if not Path(p).exists()]
+    # A legacy Nano executable can be absent after migrating to the shared engine.
+    # ensure_engine_for below validates/builds and binds the shared executable.
+    paths = ([] if cfg.get("arch") == "nemochonk" else [cfg["exe"]]) + [a for a in cfg["args"] if a.endswith(".gguf")]
+    missing = [p for p in paths if not Path(p).exists()]
     if missing:
         fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run it again with --setup to repair")
     keep = {k: v for k, v in (keep or {}).items() if v is not None}
@@ -5730,6 +5788,34 @@ def ensure_engine_for(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     card gets the engine compiled for all of them, before the start.  A Pascal / Volta card added to a model on the
     CUDA 13 engine moves the model to the experimental CUDA 12 engine (CUDA 13 has no code for it)."""
     tk = config_toolkit(cfg)
+    if cfg.get("arch") == "nemochonk":
+        if len(cards) != 1:
+            fail("NemoChonk currently supports one CUDA GPU", "rerun setup with one --gpu")
+        override = cfg.get("nemo_exe_override")
+        if override:
+            exe = Path(override)
+            if exe.name != EXE or not exe.is_file() or "nemochonk" not in engine_families(exe.parent):
+                fail("the explicitly selected NemoChonk engine is missing or does not support NemoChonk",
+                     "rebuild it and run tools/nemo_rebind.py again; remove nemo_exe_override to use the installed engine")
+            dirs = [str(exe.parent)] + [d for d in (cfg.get("lib_dirs") or []) if d != str(exe.parent)]
+            if cfg.get("exe") != str(exe) or cfg.get("lib_dirs") != dirs:
+                cfg["exe"], cfg["lib_dirs"] = str(exe), dirs
+                write_config(cfg_path, cfg)
+            return cfg
+        eng = engine_dir(tk)
+        if not (eng / EXE).exists() or "nemochonk" not in engine_families(eng) or not engine_runs_on(cards[0], tk):
+            eng = build_engine(cards[0], "none", yes, get_llama_cpp(), toolkit=tk, nemo=True)
+        if "nemochonk" not in engine_families(eng):
+            fail("the shared engine does not support NemoChonk", "run setup with --build")
+        if Path(cfg["exe"]) != eng / EXE:
+            cfg["exe"] = str(eng / EXE)
+            meta_path = eng / "BUILD.json"
+            if meta_path.exists():
+                dirs = json.loads(meta_path.read_text(encoding="utf-8")).get("cuda_dirs") or []
+                cfg["lib_dirs"] = dirs + [d for d in cfg.get("lib_dirs") or [] if d not in dirs]
+            write_config(cfg_path, cfg)
+            ok("NemoChonk now uses the shared Strata engine")
+        return cfg
     if tk == 13 and any(int(g["arch"]) < CUDA13_MIN_ARCH for g in cards):
         return use_cuda12(cards, cfg_path, cfg, yes)
     missing = [g for g in cards if not (engine_runs_on(g) if tk == 13 else engine_runs_on(g, tk))]
@@ -5882,6 +5968,12 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
     BUILD.json, its library folders, the GPU (AMD on Windows: as the engine sees it), the image-encoder choice)."""
     llama = get_llama_cpp()
     ok(f"llama.cpp {LLAMA_CPP_COMMIT[:7]} (gguf-py, ggml, mtmd)")
+    if getattr(a, "family", None) == "nemochonk":
+        if hip or sys.platform != "linux" or os.uname().machine not in ("x86_64", "amd64"):
+            fail("NemoChonk currently needs native Linux x86-64 and CUDA", "choose a supported backend/model")
+        eng = build_engine(gpu, "none", a.yes, llama, toolkit=cuda_tk, nemo=True)
+        meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+        return llama, eng, meta, meta.get("cuda_dirs") or cuda_lib_dirs(cuda_tk), gpu, "none"
     if hip and WIN:                                    # AMD on Windows: the ready-made HIP engine (no compiler)
         eng = None if a.build else get_prebuilt_hip(a.prebuilt, gpu)
         if eng is None:
@@ -5942,6 +6034,10 @@ def own_path_vision(a, fam: dict, gpu: dict, hip: bool) -> str:
     asked = a.vision
     vram = float(gpu.get("vram_gb", 0.0))
     big = vram >= UNSLOTH_IMAGES_MIN_VRAM_GB
+    if fam.get("vision") is False:                     # this family's engine path has no image encoder yet
+        if asked in ("yes", "gpu", "cpu"):
+            warn(f"{fam['title']} has no image support in this engine yet: images off")
+        return "none"
     if asked in ("no", "none"):
         return "none"
     if asked is None:
@@ -5999,6 +6095,8 @@ def own_path_parallel_recommend(fam: dict, model: str, vram_gb: float, ctx: int)
     its price said: measured on
     an RTX 3060 12 GB, 4 requests together run ~1.5x as fast as one, a request alone ~5% slower, because the slots take
     VRAM from the expert cache; up to the count whose sessions leave PARALLEL_SMALL_ROOM_GB of the card."""
+    if fam.get("parallel") is False:                   # this family's engine path runs one request at a time yet
+        return 0
     slot = own_path_parallel_slot_gb(fam, ctx)
     best = max([n for n in (2, 3, 4) if own_path_parallel_fits_all(fam, model, vram_gb, ctx, n)], default=0)
     if best:
@@ -6014,6 +6112,9 @@ def own_path_parallel_recommend(fam: dict, model: str, vram_gb: float, ctx: int)
 def own_path_parallel_note(a_parallel, fam: dict, model: str, vram_gb: float, ctx: int) -> list:
     """What setup says about "parallel" for an own-path family: the recommendation, or how the asked count compares with
     it (kept as asked: recommend, never force)."""
+    if fam.get("parallel") is False:
+        return [f"Several requests at once (opt-in, --parallel N): not supported for {fam['title']} yet; one request "
+                "at a time."]
     rec = own_path_parallel_recommend(fam, model, vram_gb, ctx)
     slot = own_path_parallel_slot_gb(fam, ctx)
     if a_parallel is None or a_parallel <= 1:
@@ -6050,6 +6151,8 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     script.  The engine places the experts itself (every one in VRAM when they fit, else the most-used ones there and
     the rest on the CPU), so there is no pack, profile or RAM budget to choose."""
     fam = OWN_PATH_FAMILIES[family]
+    if family == "nemochonk":
+        a.family = family   # interactive choice requests Nemo support in the shared build
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
@@ -6085,8 +6188,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     else:
         ctxs = [c for c in CONTEXTS if c <= 262144]   # the model's trained length; no rope scaling on this path yet
         say()
-        say("  Context length = how much text the model can see at once. Its cache takes "
-            f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
+        if family == "nemochonk":
+            kv_bpt = {"f32": 20480, "fp16": 10240, "int8": 5440, "q4_0": 3392, "k8v4": 4416}[a.kv or "int8"]
+            say(f"  Context length: KV cache uses {kv_bpt * 32768 / 2**30:.2f} GiB per 32K tokens.")
+        else:
+            say("  Context length = how much text the model can see at once. Its cache takes "
+                f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens, room the experts would use:")
         for i, c in enumerate(ctxs, 1):
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended for your GPU)" if c == rec_ctx else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(rec_ctx) + 1),
@@ -6100,7 +6207,12 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     vram_gb = float(gpu.get("vram_gb", 0.0))
     par = getattr(a, "parallel", None)
     par_said = False
-    if par is None and not a.yes:                      # offered, with its price; Enter keeps one at a time (never forced)
+    if fam.get("parallel") is False:
+        if par is not None and par > 1:
+            warn(f"parallel requests are not supported for {fam['title']} yet: one at a time")
+        par = None
+        par_said = True
+    elif par is None and not a.yes:                    # offered, with its price; Enter keeps one at a time (never forced)
         say()
         for line in own_path_parallel_note(None, fam, model, vram_gb, ctx):
             say("  " + line)
@@ -6109,14 +6221,16 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             n = int(ask("How many requests at once (1 = one at a time)?", [str(i) for i in range(1, PARALLEL_MAX + 1)],
                         "1", a.yes))
             par = n if n > 1 else None
-    if a.rope_scaling or a.rope_scale or a.kv or a.resident_budget_gib is not None or a.low_ram not in (None, "auto"):
+    if a.rope_scaling or a.rope_scale or (a.kv and not fam.get("kv")) or a.resident_budget_gib is not None \
+            or a.low_ram not in (None, "auto"):
         warn(f"--rope-scaling / --kv / --resident-budget-gib / --low-ram are Flash-Next settings: {fam['title']} "
              "does not use them")
     folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
     gguf = folder / fam["file"].format(q=model)
     size = fam["sha256"][gguf.name][0]
     part = gguf.with_name(gguf.name + ".part")
-    left = 0 if gguf.exists() and done(gguf) else (size - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    left = 0 if gguf.exists() and (done(gguf) or a.gguf_dir) else \
+        (size - (part.stat().st_size if part.is_file() else 0)) / 1e9
     if left and free_gb(folder) < left + 1:
         fail(f"not enough free disk space in {folder}: need ~{left + 1:.0f} GB", "use --models-dir on a bigger drive")
 
@@ -6135,15 +6249,15 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     ok(f"engine: {eng / EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
-    if gguf.exists() and done(gguf):
-        ok(f"{gguf.name} already downloaded")
+    if gguf.exists() and (done(gguf) or a.gguf_dir):
+        ok(f"{gguf.name} already there" + ("" if done(gguf) else " (checked below)"))
+    elif a.gguf_dir:
+        fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
     else:
-        if a.gguf_dir:
-            fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
         download(fam["hf"] + gguf.name, gguf)
     verify_sha256(gguf, *fam["sha256"][gguf.name], own=bool(a.gguf_dir))   # (--gguf-dir: the user's file, never deleted)
     ok(f"model file: {gguf}")
-    mmproj = folder / fam["mmproj"]
+    mmproj = folder / fam["mmproj"] if fam.get("mmproj") else None
     if vision != "none":                               # the image encoder: Unsloth's mmproj, pinned, size + SHA-256 checked
         if mmproj.exists() and done(mmproj):
             ok(f"{mmproj.name} already downloaded")
@@ -6164,11 +6278,18 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
 
     step(7, "writing the start script")
     args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto",
-            *([] if a.no_mtp else ["--mtp", str(fam["mtp"])])]          # --no-mtp: no drafts (the file's own block unused)
-    if a.vram_reserve_mib is not None:             # VRAM left free for other programs: the experts take that much less
-        vram = gpu.get("vram_gb", 0.0)
-        if vram > 0:
-            args += ["--expert-vram", f"{max(vram - 3.0 - a.vram_reserve_mib / 1024, 0):.1f}"]
+            *([] if a.no_mtp or not fam.get("mtp") else ["--mtp", str(fam["mtp"])])]   # --no-mtp: no drafts
+    if family == "nemochonk":
+        args += ["--kv", a.kv or "int8", "--expert-cache", "auto"]
+    elif a.kv and fam.get("kv"):
+        args += ["--kv", a.kv]
+    if a.vram_reserve_mib is not None:
+        if family == "nemochonk":
+            args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
+        else:
+            vram = gpu.get("vram_gb", 0.0)
+            if vram > 0:
+                args += ["--expert-vram", f"{max(vram - 3.0 - a.vram_reserve_mib / 1024, 0):.1f}"]
         ok(f"VRAM kept free for other programs: about {a.vram_reserve_mib} MiB (the experts' share is set lower)")
     cfg = {"exe": str(eng / EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
@@ -6277,7 +6398,8 @@ def main() -> int:
     ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES),
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), qwen4 = Qwen4-35B-A3B GSQ-RCO "
-                         "(listed; not installable yet: docs/RCO-setup.md)")
+                         "(listed; not installable yet: docs/RCO-setup.md), nemochonk = NemoChonk-Nano-95B-A7B "
+                         "(docs/NEMOCHONK_NATIVE.md)")
     ap.add_argument("--model", choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"])])))
     ap.add_argument("--context", type=int)
@@ -6288,7 +6410,7 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor (default: the final context over the trained 262144, at least 1 - "
                          "1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "f32", "fp16"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) or k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
@@ -6717,6 +6839,8 @@ def main() -> int:
         allf = fams + list(OWN_PATH_FAMILIES)
         family = allf[int(ask("Which model?", [str(i) for i in range(1, len(allf) + 1)],
                               str(allf.index(rec_fam) + 1), a.yes)) - 1]
+    if a.kv in ("f32", "fp16") and family != "nemochonk":
+        ap.error("--kv f32/fp16 is a NemoChonk setup option; use int8, q4_0 or k8v4 for other families")
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     fam = FAMILIES[family]

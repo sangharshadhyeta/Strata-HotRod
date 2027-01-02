@@ -1543,6 +1543,24 @@ class SamplingKeys(unittest.TestCase):
         for bad in (-1, True, 2.5, "20"):
             self.assertFalse([k for k in self.keys(temperature=0.7, top_k=bad) if k.startswith("top_k=")], bad)
 
+    def test_nemo_full_vocab(self):
+        from serve.server import model_card_sampling, clean_shared_defaults, sampling_defaults_from_config
+        defaults = model_card_sampling("nemochonk", True)
+        self.assertEqual(defaults, {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005})
+        keys = StrataEngine.sampling_keys(defaults, "nemochonk").split()
+        self.assertIn("top_k=0", keys)
+        self.assertIn("min_p=0.005", keys)
+        self.assertIn("top_k=1024", StrataEngine.sampling_keys({"top_k": 1024}, "nemochonk"))
+        self.assertIn("top_k=0", StrataEngine.sampling_keys({"top_k": -1}, "nemochonk"))
+        self.assertIn("penalty_last_n=-1", StrataEngine.sampling_keys(
+            {"repetition_penalty": 1.1, "penalty_last_n": -1}, "nemochonk"))
+        self.assertEqual(clean_shared_defaults({"top_k": 0, "min_p": 0.005}, "nemochonk"),
+                         {"top_k": 0, "min_p": 0.005})
+        self.assertEqual(sampling_defaults_from_config({"arch": "nemochonk", "sampling": defaults}), defaults)
+        self.assertIn("top_k=64", StrataEngine.sampling_keys({"top_k": 0}))
+        with self.assertRaises(ValueError):
+            clean_shared_defaults({"top_k": 0})
+
     def test_tune_keys(self):
         k = self.keys(temperature=0, strata_tune={"pcie_frac": 0.2, "spec_min_p": 0.7})
         self.assertIn("pcie_frac=0.2", k)

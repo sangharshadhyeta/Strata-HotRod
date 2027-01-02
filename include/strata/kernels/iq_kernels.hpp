@@ -22,8 +22,36 @@ size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
 
+/// relu(16*tanh(x/16))^2 then the q8_1 quantization of the same values in one launch; x is updated in place
+/// (n_cols a multiple of 32).  The q8_1 blocks are bitwise quantize_q8_1_rows on the relu2 output.
+void relu2_q8_1_rows(float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
+
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
+/// One launch over several experts' matrices (one column, the same row_dot as iq_mmvq): row r of expert e
+/// (w_ptrs[e], a DEVICE array of n_experts pointers) goes to y[(dst_row ? dst_row[e] : e) * n_out + r] (dst_row a
+/// device array).  The activation row of expert e is x_q8_1 + e * x_row_blocks blocks (0: all share one row).
+void iq_grouped(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y, const int32_t* dst_row,
+                int n_in, int n_out, int n_experts, int x_row_blocks, void* stream);
+
+/// Grouped experts with several activation columns per expert (a prompt chunk): expert y (w_ptrs[y]) is applied
+/// to ncols[y] (1..nc) activation rows, column c at x_q8_1 + acol[y*col_stride + c] * x_row_blocks blocks, and
+/// written to y rows dst[y*col_stride + c].  Each weight row is decoded once and applied to all the expert's
+/// columns; `nc` (1, 2, 3, 4 or 8) is the column width of this launch (the caller buckets experts by ncols).
+void iq_grouped_multi(int ggml_type, const void* const* w_ptrs, const void* x_q8_1, float* y,
+                      const int32_t* ncols, const int32_t* acol, const int32_t* dst, int col_stride, int n_in,
+                      int n_out, int n_experts, int x_row_blocks, int nc, void* stream);
+
+/// Several matrices sharing one input column (the attention input projections): blockIdx.x covers the
+/// concatenated rows of the n_mat matrices described by DEVICE arrays w_ptrs, woff (first concatenated row of
+/// each matrix) and n_out (its output stride), writing matrix m's row lr of column c to y_ptrs[m][c*n_out[m]+lr].
+/// Same row_dot as iq_mmvq, so the results are bitwise those of the per-matrix calls.
+void iq_mmvq_shared_x(int ggml_type, const void* const* w_ptrs, const int32_t* woff, const int32_t* n_out,
+                      float* const* y_ptrs, int n_mat, const void* x_q8_1, int n_in, int total_rows, int ncols,
+                      void* stream);
+/// Whether iq_mmvq_shared_x / iq_grouped_multi have the row-split kernels for this type (the i-quants).
+bool iq_split_supported(int ggml_type) noexcept;
 
 /// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32; fp16 times `*scale` when given (device:
 /// an NVFP4 expert's s_down, read by the kernel itself so the source may be released right after it).

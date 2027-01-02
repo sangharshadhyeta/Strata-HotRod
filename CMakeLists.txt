@@ -9,6 +9,23 @@
 # and is wrong about its own performance, which is the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.45 LANGUAGES CXX)
+# GPU-free conformance target using the same decoder and HotRod's vendored IQ tables.
+option(STRATA_NEMO_REFERENCE_ONLY "Build only the Nano CPU reference CLI" OFF)
+if(STRATA_NEMO_REFERENCE_ONLY)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    message(FATAL_ERROR "Nano reference requires Linux x86-64")
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  add_executable(nemo-reference src/nemochonk/native.cpp src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/expert_layout.cpp)
+  target_compile_features(nemo-reference PRIVATE cxx_std_20)
+  target_compile_definitions(nemo-reference PRIVATE HOTROD_NEMO_STANDALONE=1)
+  target_include_directories(nemo-reference PRIVATE include third_party/ggml)
+  target_compile_options(nemo-reference PRIVATE -ffunction-sections -fdata-sections)
+  set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  target_link_options(nemo-reference PRIVATE -Wl,--gc-sections)
+  target_link_libraries(nemo-reference PRIVATE OpenMP::OpenMP_CXX)
+  return()
+endif()
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -841,6 +858,30 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(strata src/program/generate.cpp)
+  # NemoChonk-Nano-95B-A7B (nemochonk): its own engine path (src/nemochonk).  On by default where it can build
+  # (Linux x86-64, CUDA, STRATA_NATIVE_EXPERTS), like Qwen3.6's path, so a released engine runs the family;
+  # -DSTRATA_NEMOCHONK=OFF leaves it out.
+  set(_nemo_default OFF)
+  if(STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+     AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+    set(_nemo_default ON)
+  endif()
+  option(STRATA_NEMOCHONK "NemoChonk-Nano-95B native engine path (Linux x86-64 CUDA)" ${_nemo_default})
+  if(STRATA_NEMOCHONK)
+    if(NOT STRATA_NATIVE_EXPERTS OR NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+      message(FATAL_ERROR "Nano requires Linux x86-64, CUDA and STRATA_NATIVE_EXPERTS")
+    endif()
+    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    # native.cpp is the CPU reference decoder (`strata nemo`); engine.cu is the native engine path `strata`
+    # switches to for a nemochonk file (dense on the GPU, routed experts on the CPU pool, serve protocol).
+    add_library(strata_nemo STATIC src/nemochonk/native.cpp src/nemochonk/engine.cu src/nemochonk/experts_cpu.cpp)
+    target_include_directories(strata_nemo PRIVATE include ${_strata_gpu_include_directories})
+    target_compile_features(strata_nemo PRIVATE cxx_std_17)
+    target_compile_definitions(strata_nemo PRIVATE HOTROD_NEMO_CUDA=1)
+    target_link_libraries(strata_nemo PRIVATE strata_kernels_cpu strata_kernels OpenMP::OpenMP_CXX ${_strata_gpu_runtime_target})
+    target_link_libraries(strata PRIVATE strata_nemo)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_NEMOCHONK=1)
+  endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 
@@ -1933,6 +1974,9 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
+    if(TARGET strata_nemo)
+      target_link_libraries(strata_nemo PRIVATE strata_mmq)
+    endif()
     if(STRATA_BUILD_TESTS)
       # #136: the fused int8 experts against a double-precision reference and the MMQ path (exit 77 below sm_80)
       add_executable(prefill_fused_moe_test tests/cuda/prefill_fused_moe_test.cpp)

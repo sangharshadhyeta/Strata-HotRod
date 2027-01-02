@@ -103,6 +103,11 @@ def options_of(key: str, cfg: dict | None = None) -> list:
     """The buttons of a switch that has them, as (value, label): the engine's words; for the batch, 2 up to the most this engine
     runs (DeepSeek: DEEPSEEK_SLOTS, the others: PARALLEL_MAX), and the saved count when the file holds one beyond that."""
     s = SWITCHES[key]
+    if (cfg or {}).get("arch") == "nemochonk":
+        if key == "--kv":
+            return [(v, v) for v in ("f32", "fp16", "int8", "q4_0", "k8v4")]
+        if key == "--prefill":
+            return [(v, v) for v in ("auto", "auto:16384", "auto:32768", "1", "2", "4", "8", "16", "32", "64", "128")]
     if "write" in s:
         if s["kind"] == "toggle":
             return [(True, "On"), (False, "Off")]
@@ -121,10 +126,18 @@ def options_of(key: str, cfg: dict | None = None) -> list:
     return out
 
 
-def default_text(key: str) -> str:
+def switch_default(key: str, cfg: dict | None = None):
+    if (cfg or {}).get("arch") == "nemochonk":
+        native = {"--kv": "f32", "--prefill": "auto", "--max-context": 8192.0}
+        if key in native:
+            return native[key]
+    return SWITCHES[key]["default"]
+
+
+def default_text(key: str, cfg: dict | None = None) -> str:
     """What the default is, in words, from the switch's constant."""
     s = SWITCHES[key]
-    d = s["default"]
+    d = switch_default(key, cfg)
     if s["kind"] == "count":
         return "one request at a time" if d == PARALLEL_DEFAULT else str(d)
     if "write" in s:
@@ -140,12 +153,12 @@ def default_text(key: str) -> str:
     return str(d)
 
 
-def default_label(key: str) -> str:
+def default_label(key: str, cfg: dict | None = None) -> str:
     """The default in a word or two, for a dial's detent (the help line keeps default_text in full)."""
     s = SWITCHES[key]
     if "write" in s and s["default"] is None:
         return "engine"
-    return default_text(key)
+    return default_text(key, cfg)
 
 
 def _option(key: str, v, options) -> object:
@@ -244,7 +257,7 @@ def reload_state(cfg: dict) -> dict:
     for k in sorted(keys):
         if k in SPEC:
             v = value_of(cfg, k)
-            out[k] = None if k in SWITCHES and v == SWITCHES[k]["default"] else v
+            out[k] = None if k in SWITCHES and v == switch_default(k, cfg) else v
     return out
 
 
@@ -263,23 +276,29 @@ def view(cfg: dict, path: str | Path) -> dict:
             continue
         opts = options_of(k, cfg)
         v = value_of(cfg, k)
-        if v == s["default"] and v not in [o for o, _ in opts] and s["kind"] != "toggle":
+        default = switch_default(k, cfg)
+        if v == default and v not in [o for o, _ in opts] and s["kind"] != "toggle":
             v = None                                   # the engine's own default, written out (setup writes "auto" or "on")
-        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": s["default"],
-                "default_text": default_text(k), "default_label": default_label(k), "help": f"{s['help']} Default: {default_text(k)}.",
+        item = {"key": k, "kind": s["kind"], "value": v, "restart": s["restart"], "default": default,
+                "default_text": default_text(k, cfg), "default_label": default_label(k, cfg), "help": f"{s['help']} Default: {default_text(k, cfg)}.",
                 "options": [[o, label] for o, label in opts]}
         item["group"] = s.get("group", "")
         if s.get("ranks"):
             item["rank_max"] = engine_switches.ROUTER_PICKS - 1
         if "title" in s:
             item["title"] = s["title"]
-            item["default_value"] = s["default"]
+            item["default_value"] = default
         if s["kind"] == "number":
-            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "off_value": s.get("off_value", 0), "default_value": s["default"],
+            item.update({"min": s["min"], "min_open": s["min_open"], "off": s["off"], "off_value": s.get("off_value", 0), "default_value": default,
                          "whole": bool(s.get("whole"))})
         switches.append(item)
     return {"file": Path(path).name, "keys": out, "switches": switches,
             "note": "Saved to the run config. Reload restarts the engine with it; a row marked full needs Strata to start again."}
+
+
+# The About page's engine switches are the Qwen engine's (serve/engine_switches.py); the NemoChonk engine path
+# (arch "nemochonk", src/nemochonk/engine.cu) only advertises switches it implements.
+NEMOCHONK_ENGINE_KEYS = {"--prefill", "--max-context", "--kv", "--expert-cache"}
 
 
 def applies(key: str, cfg: dict) -> bool:
@@ -288,6 +307,9 @@ def applies(key: str, cfg: dict) -> bool:
     other = SWITCHES[key].get("not_arch")
     if other is not None and (cfg or {}).get("arch") == other:
         return False
+    if (cfg or {}).get("arch") == "nemochonk":
+        if key == "parallel" or ("write" in SWITCHES[key] and key not in NEMOCHONK_ENGINE_KEYS):
+            return False
     return arch is None or (cfg or {}).get("arch") == arch
 
 
@@ -308,6 +330,8 @@ def check(key: str, v, cfg: dict):
     if key in SWITCHES:
         s = SWITCHES[key]
         if not applies(key, cfg):
+            if (cfg or {}).get("arch") == "nemochonk":
+                raise ValueError(f"{key} is not supported by NemoChonk")
             raise ValueError(f"{key} is for the {s['arch']} engine only")
         if s["kind"] == "text" and s.get("ranks"):    # the router's ranks, low-high
             parts = str(v).split("-")

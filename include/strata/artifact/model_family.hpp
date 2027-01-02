@@ -16,11 +16,13 @@ enum class ModelFamily {
     Unknown = 0,
     Qwen4Exp,    ///< Qwen3.8-Flash-Next and its fine-tunes / pruned variants (Swift 1.5, the Coder)
     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
+    NemoChonk,   ///< Nano: opt-in reference decoder, separate geometry and entry point.
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "qwen4exp") return ModelFamily::Qwen4Exp;
     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
+    if (arch == "nemochonk") return ModelFamily::NemoChonk;
     return ModelFamily::Unknown;
 }
 
@@ -31,6 +33,8 @@ inline const char* model_family_arch(ModelFamily f) {
         return "qwen4exp";
     case ModelFamily::Qwen35Moe:
         return "qwen35moe";
+    case ModelFamily::NemoChonk:
+        return "nemochonk";
     default:
         return "";
     }
@@ -43,6 +47,8 @@ inline const char* model_family_title(ModelFamily f) {
         return "Qwen3.8-Flash-Next";
     case ModelFamily::Qwen35Moe:
         return "Qwen3.6-35B-A3B";
+    case ModelFamily::NemoChonk:
+        return "NemoChonk Nano";
     default:
         return "an unknown model";
     }
@@ -56,6 +62,9 @@ inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp
 /// The refusal for a recognised family the engine does not run (empty when it runs it).
 inline std::string model_family_not_supported(ModelFamily f) {
     if (model_family_runs(f)) return {};
+    if (f == ModelFamily::NemoChonk)
+        return "NemoChonk runs on its own engine path (build with STRATA_NEMOCHONK and start strata --native "
+               "MODEL.gguf); the Flash-Next path does not run it";
     if (f == ModelFamily::Unknown) return "this is not a model family Strata knows";
     return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
            "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
