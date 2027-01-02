@@ -320,6 +320,9 @@ uint64_t qsa_kv_host_need(int64_t cells);
 /// Pins those chunks in every streamed state, all or nothing.  Call before anything reads or writes the cells.
 /// false: the driver refused a chunk (the copies are as they were).
 bool qsa_kv_host_pin(int64_t cells);
+/// A file-backed K/V copy (STRATA_KV_HOST_FILE): moves up to `budget` bytes of these states' first `cells` cells into pinned
+/// RAM, which the GPU reads directly; the rest stays in the file.  Returns the bytes moved.
+uint64_t qsa_kv_host_warm(const QsaState* states, int n_states, int64_t cells, uint64_t budget);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

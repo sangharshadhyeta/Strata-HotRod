@@ -6901,10 +6901,19 @@ int main(int argc, char** argv) {
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
             // THE HOST K/V GROW (KV streaming): the same family and the same off switches (--no-kv-grow, STRATA_KV_GROW=0),
-            // with its own STRATA_KV_HOST_GROW=0 because the VRAM switch means VRAM (off with streaming). A batch engine
-            // carves its slots' copies whole, as before.
+            // with its own STRATA_KV_HOST_GROW=0 because the VRAM switch means VRAM (off with streaming).  With --batch
+            // every slot's copies grow too: all copies are pinned together, to the cells the longest request can reach
+            // (a slot's request pins its reply's room at its start: the batch windows never grow).
             const char* hv = std::getenv("STRATA_KV_HOST_GROW");
-            strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0') && o.batch == 0);
+#ifndef _WIN32
+            // On unless STRATA_KV_HOST_FILE=0 (the settings switch): the K/V file goes in the model's own folder, on the model
+            // drive; any other value is taken as the folder itself
+            if (const char* kf = std::getenv("STRATA_KV_HOST_FILE"); (kf == nullptr || *kf == '\0' || std::string(kf) == "1") && !o.native_preset.empty()) {
+                const std::string dir = std::filesystem::path(o.native_preset).parent_path().string();
+                setenv("STRATA_KV_HOST_FILE", dir.empty() ? "." : dir.c_str(), 1);
+            }
+#endif
+            strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0'));
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
@@ -9949,6 +9958,30 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
+    };
+    // ---- THE K/V FILE'S PART IN RAM (STRATA_KV_HOST_FILE).  The copy is a file on the drive; the cells the chat being served
+    // has reached move into pinned RAM as far as free RAM above the memory floor goes (STRATA_KV_HOST_RAM_MIB: at most that
+    // much in all, 0: none).  It grows with the context and stays.
+    uint64_t kvw_bytes = 0;
+    auto kvw_warm = [&](const strata::core::SessionState& s, int64_t cells) {
+        static const long long cap_mib = [] { const char* v = std::getenv("STRATA_KV_HOST_RAM_MIB"); return v != nullptr && *v != '\0' ? std::atoll(v) : -1LL; }();
+        if (cap_mib == 0 || !strata::core::qsa_kv_host_grow() || s.qsa_states == nullptr || cells <= strata::core::qsa_kv_resident()) return;
+        const auto mem = strata::core::sample_host_memory();
+        if (!mem) return;
+        const uint64_t keep = ((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20)
+                              + std::max<uint64_t>(strata::prefill::Prefill::ram_margin_bytes(), 256ull << 20);
+        uint64_t budget = mem->available > keep ? mem->available - keep : 0;
+        if (cap_mib > 0) {
+            const uint64_t cap = (uint64_t) cap_mib << 20;
+            budget = std::min<uint64_t>(budget, cap > kvw_bytes ? cap - kvw_bytes : 0);
+        }
+        const auto t0 = Clock::now();
+        const uint64_t got = strata::core::qsa_kv_host_warm(s.qsa_states, g.n_qsa_layers(), cells, budget);
+        if (got == 0) return;
+        kvw_bytes += got;
+        std::fprintf(stderr, "strata generate: K/V file: %.2f GiB more moved to pinned RAM for %lld cells in %.0f ms (%.2f GiB in RAM)\n",
+                     (double) got / 1073741824.0, (long long) cells,
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (double) kvw_bytes / 1073741824.0);
     };
     // ---- THE HOST K/V GROW (KV streaming; layer.cpp's qsa_kv_host_*).  The pinned RAM copy of every streamed QSA state (the
     // main layers, the drafter's ring, the loop's extra slots alike) covers the cells the requests have reached, and grows
@@ -16444,10 +16477,13 @@ int main(int argc, char** argv) {
             // the host copy (KV streaming): this prompt's cells are pinned before the prompt path writes them
             // a RAM shortfall refuses this request only (the engine and its state stay as they are): the failure is before
             // the prompt path touches the K/V, and the copies pinned so far stay pinned
-            if (!kvh_ensure(n + 256, kv_quiesce)) {
+            // (--batch: a request that goes on in a slot decodes in the batch windows, which do not grow the copy -
+            // its whole reply's room is pinned here)
+            if (!kvh_ensure(admit_slot >= 0 ? std::min<int64_t>(o.max_context, n + std::max<int64_t>(256, (int64_t) admit_max_new + 64)) : n + 256, kv_quiesce)) {
                 std::printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
                 continue;
             }
+            kvw_warm(admit_slot >= 0 ? *bslot_ss[0][(size_t) admit_slot] : ss, std::min<int64_t>(o.max_context, n + 256));
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {
@@ -18413,6 +18449,11 @@ int main(int argc, char** argv) {
                 if (jobs.size() >= 2) {
                     const auto tw = Clock::now();
                     std::string we;
+                    // the slots' host copies (KV streaming) are pinned as far as the longest prompt read into them
+                    int64_t warm_cells = 0;
+                    for (const auto& pre : pres) warm_cells = std::max(warm_cells, (int64_t) pre.size());
+                    const bool warm_room = kvh_ensure(warm_cells + 256, adapt_quiesce);
+                    if (!warm_room) we = "co-prefill: the K/V host copy cannot grow";
                     // a request that continues the held conversation (every chat prompt shares its template's start with it) needs the main drafter's K/V of the cells
                     // it reuses: the warm runs the drafter's prompt pass on other prompts, so that K/V goes aside first and comes back after (the same save the slot image takes)
                     strata::core::ConversationKv main_draft_img;
@@ -18428,7 +18469,7 @@ int main(int argc, char** argv) {
                         }
                         if (!main_draft_saved) we = "co-prefill: the main drafter's K/V could not be set aside";
                     }
-                    bool read_ok = (!(use_mtp && slot_draft_keep && resume > 0) || main_draft_saved) && lend(total, we, 0);
+                    bool read_ok = warm_room && (!(use_mtp && slot_draft_keep && resume > 0) || main_draft_saved) && lend(total, we, 0);
                     if (read_ok) {
                         for (const int b : warm_slots) {
                             bs[(size_t) b] = BSlot{};   // the slot's old conversation goes: its session is rewritten
