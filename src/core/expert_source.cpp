@@ -1621,6 +1621,61 @@ bool FileExpertSource::open_gguf(std::string& err) {
     return true;
 }
 
+bool FileExpertSource::open_pairs(const std::string& path, int64_t n_expert, const std::vector<PairLayer>& layers, std::string& err) {
+    close();
+#if defined(_WIN32)
+    (void) path; (void) n_expert; (void) layers;
+    err = "FileExpertSource: two-tensor experts are not mapped on Windows yet";
+    return false;
+#else
+    const int64_t n_layers = (int64_t) layers.size();
+    if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+        if (fd >= 0) ::close(fd);
+        err = "FileExpertSource: cannot open " + path;
+        return false;
+    }
+    void* view = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED) { ::close(fd); err = "FileExpertSource: cannot map " + path; return false; }
+    Map m;
+    m.fd = fd;
+    m.bytes = (uint64_t) st.st_size;
+    m.base = (const uint8_t*) view;
+    maps_.push_back(m);
+    paths_.push_back(path);
+    n_layers_ = n_layers;
+    n_expert_ = n_expert;
+    layer_offsets_.clear();
+    layer_blob_bytes_.clear();
+    role_ptr_.assign((size_t) (3 * n_layers), nullptr);
+    role_bytes_.assign((size_t) (3 * n_layers), 0);
+    role_file_.assign((size_t) (3 * n_layers), 0);
+    uint64_t at = 0;
+    for (int64_t l = 0; l < n_layers; ++l) {
+        const PairLayer& p = layers[(size_t) l];
+        if (p.up_at + p.up_bytes * (uint64_t) n_expert > m.bytes || p.down_at + p.down_bytes * (uint64_t) n_expert > m.bytes) {
+            err = "FileExpertSource: an expert span runs past the end of " + path;
+            close();
+            return false;
+        }
+        role_ptr_[(size_t) (3 * l)] = m.base + p.up_at;          // no third tensor: zero bytes
+        role_ptr_[(size_t) (3 * l + 1)] = m.base + p.up_at;
+        role_bytes_[(size_t) (3 * l + 1)] = p.up_bytes;
+        role_ptr_[(size_t) (3 * l + 2)] = m.base + p.down_at;
+        role_bytes_[(size_t) (3 * l + 2)] = p.down_bytes;
+        layer_offsets_.push_back(at);
+        layer_blob_bytes_.push_back(p.up_bytes + p.down_bytes);
+        at += (p.up_bytes + p.down_bytes) * (uint64_t) n_expert;
+        stage_blob_ = std::max<uint64_t>(stage_blob_, p.up_bytes + p.down_bytes);
+    }
+    base_ = m.base;
+    warm_stamp_.reset(new std::atomic<uint32_t>[(size_t) (n_layers * n_expert)]());
+    return true;
+#endif
+}
+
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     if (!direct_.empty()) {   // #286: from the drive; a failed read falls back to the mapping below

@@ -891,6 +891,10 @@ public:
     /// it is asked for: the SSD tier, read in place through the OS file cache, with no 30-77 GB experts.bin copy.
     /// With experts.bin present nothing changes.
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// A model whose expert is two tensors (NemoChonk): per layer, where expert 0's rows start in `path` and the bytes per
+    /// expert of each. The blob is [up rows | down rows]; the RAM tier works on it as on Qwen's three-tensor blob.
+    struct PairLayer { uint64_t up_at, up_bytes, down_at, down_bytes; };
+    bool open_pairs(const std::string& path, int64_t n_experts_per_layer, const std::vector<PairLayer>& layers, std::string& err);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
     /// Whether the experts are read from the GGUF shards in place (no experts.bin).

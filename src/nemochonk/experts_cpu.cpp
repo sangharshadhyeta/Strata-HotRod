@@ -80,7 +80,7 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                 acts[j] = aq + (size_t)qrow[i] * aq_stride;
                 outs[j] = ff + (size_t)i * nff;
             }
-            KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, acts, g.n, outs, 0, nff);
+            KC::iq256_rows(e.up_type, e.up_at(ex), e.up_row, lat, acts, g.n, outs, 0, nff);
             for (int j = 0; j < g.n; ++j) {
                 const int i = order[g.start + j];
                 for (int r = 0; r < nff; ++r) {
@@ -92,7 +92,7 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                 acts[j] = fq + (size_t)i * fq_stride;
                 outs[j] = parts + (size_t)i * lat;
             }
-            KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, acts, g.n, outs, 0, lat);
+            KC::iq256_rows(e.down_type, e.down_at(ex), e.down_row, nff, acts, g.n, outs, 0, lat);
         });
         return;
     }
@@ -107,7 +107,7 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                 acts[j] = aq + (size_t)qrow[i] * aq_stride;
                 outs[j] = ff + (size_t)i * nff;
             }
-            KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, acts, g.n, outs, r0, r1);
+            KC::iq256_rows(e.up_type, e.up_at(ex), e.up_row, lat, acts, g.n, outs, r0, r1);
             for (int j = 0; j < g.n; ++j)
                 for (int r = r0; r < r1; ++r) {
                     const float v = outs[j][r] > 0.f ? outs[j][r] : 0.f;
@@ -129,7 +129,7 @@ static void run_grouped(const CpuExperts& e, const float* latent, const int32_t*
                 acts[j] = fq + (size_t)i * fq_stride;
                 outs[j] = parts + (size_t)i * lat;
             }
-            KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, acts, g.n, outs, r0, r1);
+            KC::iq256_rows(e.down_type, e.down_at(ex), e.down_row, nff, acts, g.n, outs, r0, r1);
         });
 }
 
@@ -163,7 +163,7 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
             const int ex = ids[i];
             const void* act = aq;
             float* out = ff + (size_t)i * nff;
-            KC::iq256_rows(e.up_type, e.up + (size_t)ex * e.up_stride, e.up_row, lat, &act, 1, &out, r0, r1);
+            KC::iq256_rows(e.up_type, e.up_at(ex), e.up_row, lat, &act, 1, &out, r0, r1);
             for (int r = r0; r < r1; ++r) {
                 const float v = out[r] > 0.f ? out[r] : 0.f;
                 const float c = 16.f * std::tanh(v * 0.0625f);
@@ -183,7 +183,7 @@ void run_cpu_experts_list(const CpuExperts& e, const float* latent, const int32_
             const void* act = fq + (size_t)i * fq_stride;
             float* dst = parts + (size_t)i * lat;
             float* outp = dst;
-            KC::iq256_rows(e.down_type, e.down + (size_t)ex * e.down_stride, e.down_row, nff, &act, 1, &outp, r0, r1);
+            KC::iq256_rows(e.down_type, e.down_at(ex), e.down_row, nff, &act, 1, &outp, r0, r1);
         });
 }
 

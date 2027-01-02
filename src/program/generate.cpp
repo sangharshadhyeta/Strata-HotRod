@@ -1,3 +1,4 @@
+#include "strata/core/expert_choose.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/logit_bias.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
@@ -972,10 +973,10 @@ struct Options {
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 1;   // SPEC 20 9m: a round every window (was 4) now that the look-ahead leaves the drive free
-    float adapt_decay = 0.7f;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
+    float adapt_decay = strata::core::kExpertMemory;  ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     /// an expert is swapped into the VRAM tier only when its decayed routing count beats the one it replaces by more than
     /// this (--adapt-min-gain; both the blocking and the asynchronous tier)
-    float adapt_min_gain = 1.5f;
+    float adapt_min_gain = strata::core::kExpertMinGain;
     /// --adapt-async 1 (--serve with the resident RAM mode; opt-in): the adaptive tier's rounds advance between verify
     /// windows on a helper thread instead of one window waiting for a whole round (see the tier in the --serve block).
     /// Not bit-exact run to run.  0 = the blocking tier.
@@ -13025,18 +13026,12 @@ int main(int argc, char** argv) {
                     }
                     else vict.emplace_back(u[e] * (kbias != nullptr ? kbias[e] : 1.0f), e);
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + cand[i].second)]) swaps.back().la = true;
-                }
+                const size_t before = swaps.size();
+                strata::core::pair_expert_swaps(cand, vict, o.adapt_min_gain, (int32_t) l, swaps);
+                for (size_t i = before; i < swaps.size(); ++i)
+                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + swaps[i].in)]) swaps[i].la = true;
             }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+            strata::core::order_expert_swaps(swaps);
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             // STRATA_CROSS_SWAP=1: slots move BETWEEN layers, toward the layers that miss more of what cannot be skipped.  Only where the protocol is the simple one (no overlap, one GPU, no helpers, no loan
             // in progress); the victim is evicted from its layer's table first and the copy lands before the new expert is marked resident, exactly as a same-layer swap.  The budget is computed: the
@@ -13729,17 +13724,9 @@ int main(int argc, char** argv) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
+                strata::core::pair_expert_swaps(cand, vict, o.adapt_min_gain, (int32_t) l, all);
             }
-            std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
+            strata::core::order_expert_swaps(all);
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
@@ -22026,19 +22013,13 @@ int main(int argc, char** argv) {
                     }
                     else vict.emplace_back(u[e], e);
                 }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + 1.5f) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + cand[i].second)]) swaps.back().la = true;
-                }
+                const size_t before = swaps.size();
+                strata::core::pair_expert_swaps(cand, vict, 1.5f, (int32_t) l, swaps);
+                for (size_t i = before; i < swaps.size(); ++i)
+                    if (!la_flag.empty() && la_flag[(size_t) (l * g.n_expert + swaps[i].in)]) swaps[i].la = true;
             }
             if (vclaim_src != nullptr) vclaim_src->la_claim_clear();   // the round has read the claims; the next dispatches write new ones
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+            strata::core::order_expert_swaps(swaps);
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             if (vclaim_src != nullptr) {
                 // the claims were all read above: the next round's come only from the guesses made since this one

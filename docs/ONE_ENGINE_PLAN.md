@@ -29,8 +29,8 @@ From the code's structure and names; not yet compared line by line.
 
 ## Steps
 
-0. Slowdown: building the NemoChonk engine into `strata` slows Qwen writing (68 -> 46 tok/s; 71 with
-   `STRATA_NEMOCHONK=OFF`). Find the cause, so it does not carry over into the shared code.
+0. Slowdown: one run of the NemoChonk-on build wrote at 46 tok/s; three later legs, the same build among them
+   (72), were at full speed. Treat as not reproduced; watch the 149K test at every step.
 1. NemoChonk's experts onto the main engine's tiers.
 2. Its K/V onto the main engine's streaming.
 3. Its prompt reading onto layer-major.
@@ -38,3 +38,16 @@ From the code's structure and names; not yet compared line by line.
 5. Delete the separate engine.
 
 Then check each feature on NemoChonk one by one.
+
+## The other direction: what Qwen could take from NemoChonk's engine
+
+Added 2 Jan. Candidates only: a name search shows what exists, not whether Qwen already does the same
+thing another way. Read the Qwen code first; adopt only what measures faster on the 149K test.
+
+| NemoChonk technique | Seen in the Qwen engine by name search | To check |
+|---|---|---|
+| One launch for all resident experts of a layer (`iq_grouped`) | no caller outside `iq_kernels.cu` | how Qwen's MoE kernels batch experts |
+| Attention input projections merged into one launch (`iq_mmvq_shared_x`) | no caller outside `iq_kernels.cu` | whether QSA's projections share quant types |
+| Per-layer slot counts weighted by profile hits per byte | related words only | how Qwen splits VRAM across layers |
+| Routing on the GPU inside per-layer CUDA graphs | yes, related code | probably already there |
+| Rebalancing resident experts between tokens | yes, related code | probably already there |

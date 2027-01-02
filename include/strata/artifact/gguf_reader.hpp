@@ -383,6 +383,8 @@ public:
         return it == meta_.end() ? nullptr : &it->second;
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    /// Where a pointer into the mapping is in the file.
+    uint64_t file_offset(const uint8_t* p) const { return (uint64_t) (p - base_); }
 
 private:
     void open() {

@@ -8,6 +8,11 @@
 #include "strata/nemochonk/engine.hpp"
 
 #include "strata/artifact/dequant.hpp"
+#include "strata/core/expert_cache.hpp"
+#include "strata/core/expert_choose.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/kernels/native_router.hpp"
+#include <sys/mman.h>
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -1514,6 +1519,16 @@ struct ExpMat {
     size_t row_bytes = 0, stride = 0;
 };
 
+// the look-ahead learner's label: the router's logits, with the experts the layer really routed (sigmoid + bias) above the rest
+__global__ void k_la_label(const float* logits, const int32_t* ids, float* out, int ne, int k) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= ne) return;
+    float v = logits[e];
+    for (int j = 0; j < k; ++j)
+        if (ids[j] == e) v += 100.0f;
+    out[e] = v;
+}
+
 struct Layer {
     int attn = 0;  // 0 = GDP, 1 = DSA
     int ffn = 0;   // 0 = none, 1 = dense, 2 = MoE
@@ -2288,6 +2303,145 @@ struct Engine {
         int capacity() const { return (int)ready.size(); }
     };
     std::vector<SlotLayer> slots;
+    strata::core::ExpertCache expert_arena;   // the main engine's VRAM store: every layer's slots, back to back
+    std::vector<float> slot_usage;   // per (layer, expert): router picks, faded each round (the shared slot rule)
+    // the main engine's RAM tier: the experts not in VRAM that are used most, kept in RAM (indexed by MoE layer)
+    std::unique_ptr<strata::core::FileExpertSource> ram_tier;
+    std::vector<int> moe_index;                 // layer -> MoE layer number, -1
+    std::vector<float> tier_usage;              // slot_usage in the tier's indexing
+    bool usage_faded = false;                   // the slot round faded slot_usage this forward
+    std::vector<char> tier_busy;                // experts the tier must not give up (a copy to VRAM is reading them)
+    std::vector<uint8_t> tier_blob;
+    std::string tier_profile;
+
+    // STRATA_NEMO_LA=1: the engine's look-ahead learner (native_router.cu), here predicting two MoE layers ahead from a layer's
+    // input; what it names and neither VRAM nor the RAM tier holds is asked from the drive (MADV_WILLNEED) before the layer comes
+    bool la_on = false;
+    float *d_la_label = nullptr, *p_la_pred = nullptr;   // p_la_pred: [MoE layers * NE] the predicted logits, by source layer
+    int *d_la_res = nullptr, *p_la_res = nullptr;        // [MoE layers * NE] >= 0: on the GPU
+    std::vector<uint8_t> la_named;                       // [MoE layers * NE] named by the last prediction for that layer
+    std::vector<char> la_fresh;                          // p_la_pred of that source layer was written in this pass
+    uint64_t stat_la_need = 0, stat_la_got = 0, stat_la_asked = 0;
+
+    void init_look_ahead() {
+        const char* v = std::getenv("STRATA_NEMO_LA");
+        const int nm = (int)moe_layers.size();
+        if (!v || std::string(v) != "1" || nm < 3) return;
+        moe_index.assign(m->layers.size(), -1);
+        for (int i = 0; i < nm; ++i) moe_index[(size_t)moe_layers[(size_t)i]] = i;
+        std::string msg;
+        strata::kernels::route_cfg_set_experts(NE, TOPK);
+        if (!strata::kernels::route_pred_alloc(nm, NE, TOPK) || !strata::kernels::la_learn_alloc(nm, H, TOPK, false, msg)) {
+            std::fprintf(stderr, "nemochonk: no look-ahead learner: %s\n", msg.c_str());
+            return;
+        }
+        const int nd = strata::kernels::la_learn_num_dists();
+        std::vector<int> vl(nm), vp(nm, 0), tgt((size_t)nm * nd, -1), ok((size_t)nm * nd, 0);
+        for (int i = 0; i < nm; ++i) {
+            vl[(size_t)i] = i;
+            for (const int dist : {1, 2}) {
+                const int di = strata::kernels::la_learn_dist_index(dist);
+                if (di < 0 || i + dist >= nm) continue;
+                tgt[(size_t)i * nd + di] = i + dist;
+                ok[(size_t)i * nd + di] = 1;
+            }
+        }
+        strata::kernels::la_learn_set_pairs(vl.data(), vp.data(), tgt.data(), ok.data(), nm);
+        const size_t n = (size_t)nm * NE;
+        d_la_label = dalloc_t<float>(NE);
+        d_la_res = dalloc_t<int>(n);
+        CK(cudaHostAlloc((void**)&p_la_res, n * 4, cudaHostAllocDefault));
+        CK(cudaHostAlloc((void**)&p_la_pred, n * 4, cudaHostAllocDefault));
+        la_named.assign(n, 0);
+        la_fresh.assign((size_t)nm, 0);
+        la_on = true;
+        std::fprintf(stderr, "nemochonk: look-ahead learner on (%d MoE layers, reads two layers ahead)\n", nm);
+    }
+
+    // in the decode graph, after layer li's router: both distances forwarded (the first saves the input), the label taken
+    void la_in_graph(int li) {
+        const int nm = (int)moe_layers.size(), v = moe_index[(size_t)li];
+        if (v < 0) return;
+        for (const int dist : {1, 2}) {
+            if (v + dist >= nm) continue;
+            float* route = strata::kernels::route_pred_logits_at(dist - 1);
+            mm(m->layers[(size_t)moe_layers[(size_t)(v + dist)]].gate_inp, d_rx, 1, route);
+            strata::kernels::la_learn_forward_at(v, dist, d_rx, 1, stream, route);
+            if (dist == 2) CK(cudaMemcpyAsync(p_la_pred + (size_t)v * NE, route, (size_t)NE * 4, cudaMemcpyDeviceToHost, stream));
+        }
+        k_la_label<<<(NE + 255) / 256, 256, 0, stream>>>(d_router, p_route_ids, d_la_label, NE, TOPK);
+        strata::kernels::la_learn_label(v, d_la_label, 1, stream);
+    }
+
+    void la_window_begin() {
+        if (!la_on) return;
+        const int nm = (int)moe_layers.size();
+        for (int v = 0; v < nm; ++v)
+            for (int e = 0; e < NE; ++e) p_la_res[(size_t)v * NE + e] = slot_for(moe_layers[(size_t)v], e) >= 0 ? 1 : -1;
+        CK(cudaMemcpyAsync(d_la_res, p_la_res, (size_t)nm * NE * 4, cudaMemcpyHostToDevice, stream));
+        std::fill(la_fresh.begin(), la_fresh.end(), 0);
+        strata::kernels::la_learn_pre_launch(stream);
+    }
+
+    void la_window_end() {
+        if (!la_on) return;
+        strata::kernels::la_learn_window_end(stream);
+        strata::kernels::la_learn_post_launch(stream, d_la_res, 1);
+    }
+
+    // layer li has routed: count what the prediction had named, then act on the one for the layer after the next
+    void la_routed(int li, const int32_t* routed) {
+        if (!la_on) return;
+        const int nm = (int)moe_layers.size(), v = moe_index[(size_t)li];
+        for (int j = 0; j < TOPK; ++j) {
+            const int e = routed[j];
+            if (e < 0 || e >= NE || slot_for(li, e) >= 0 || (ram_tier && ram_tier->has_resident(v, e))) continue;
+            ++stat_la_need;
+            stat_la_got += la_named[(size_t)v * NE + e];
+        }
+        // the prediction made at layer v - 1 (finished on the stream before this router ran) is for layer v + 1
+        const int t = v + 1;
+        if (v < 1 || t >= nm) return;
+        const int tl = moe_layers[(size_t)t];
+        const Layer& L = m->layers[(size_t)tl];
+        const float* z = p_la_pred + (size_t)(v - 1) * NE;
+        std::pair<float, int> best[NE];
+        for (int e = 0; e < NE; ++e)
+            best[e] = {1.0f / (1.0f + std::exp(-z[e])) + (L.bias_host.empty() ? 0.0f : L.bias_host[(size_t)e]), e};
+        std::partial_sort(best, best + TOPK, best + NE, [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+        std::memset(la_named.data() + (size_t)t * NE, 0, NE);
+        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        auto ask = [&](const uint8_t* at, size_t bytes) {
+            const uintptr_t a = (uintptr_t)at & ~(page - 1);
+            madvise((void*)a, (uintptr_t)at + bytes - a, MADV_WILLNEED);
+        };
+        for (int j = 0; j < TOPK; ++j) {
+            const int e = best[j].second;
+            la_named[(size_t)t * NE + e] = 1;
+            if (slot_for(tl, e) >= 0 || (ram_tier && ram_tier->has_resident(t, e))) continue;
+            ask(L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride);
+            ask(L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride);
+            ++stat_la_asked;
+        }
+    }
+
+    // after a request: how often the tier held what the CPU needed, and the picks kept for the next start
+    void tier_report() {
+        if (la_on) {
+            std::fprintf(stderr, "nemochonk: look-ahead had named %llu of %llu experts that missed VRAM and RAM (%.1f%%), %llu asked early\n",
+                         (unsigned long long)stat_la_got, (unsigned long long)stat_la_need,
+                         stat_la_need ? 100.0 * (double)stat_la_got / (double)stat_la_need : 0.0, (unsigned long long)stat_la_asked);
+            stat_la_got = stat_la_need = stat_la_asked = 0;
+        }
+        if (!ram_tier) return;
+        const uint64_t n = stat_tier_hit + stat_tier_miss;
+        std::fprintf(stderr, "nemochonk: RAM tier held %llu of %llu CPU experts (%.1f%%), %llu taken in\n",
+                     (unsigned long long)stat_tier_hit, (unsigned long long)n, n ? 100.0 * (double)stat_tier_hit / (double)n : 0.0,
+                     (unsigned long long)stat_tier_placed);
+        stat_tier_hit = stat_tier_miss = stat_tier_placed = 0;
+        if (!tier_profile.empty()) save_profile(tier_profile);
+    }
+    uint64_t stat_tier_hit = 0, stat_tier_miss = 0, stat_tier_placed = 0;
     int n_slots = 0; // uniform-equivalent budget, NOT the per-layer address bound
     size_t expert_cache_bytes() const {
         size_t bytes = 0;
@@ -2451,6 +2605,8 @@ struct Engine {
     struct AdmitReq {
         int li, e, s;
         bool evict = false;   // the slot held another expert: wait for the prior tokens' graphs before overwriting
+        const uint8_t* up = nullptr;     // where its weights are read from (the RAM tier's copy, else the mapped file)
+        const uint8_t* down = nullptr;
     };
     struct AdmitDone {
         int li, e, s;
@@ -2911,6 +3067,15 @@ struct Engine {
                              100.0 * uniform_hits / total, 100.0 * weighted_hits / total);
             }
         }
+        std::vector<int64_t> arena_slots;
+        std::vector<int32_t> first_slot(NL, 0);
+        for (int i = 0; i < NL; ++i) {
+            first_slot[i] = (int32_t)arena_slots.size();
+            arena_slots.insert(arena_slots.end(), (size_t)layer_slots[i], (int64_t)slots[i].stride);
+        }
+        std::string arena_err;
+        if (!expert_arena.open_sized(arena_slots, NL, NE, arena_err))
+            throw std::runtime_error("nemochonk: expert cache: " + arena_err);
         for (int i = 0; i < NL; ++i) {
             const int cap = layer_slots[i];
             if (!cap) continue;
@@ -2921,9 +3086,7 @@ struct Engine {
             sl.misses.assign(NE, 0);
             sl.heat.assign(NE, 0);
             sl.recent_hits.assign(NE, 0);
-            uint8_t* p = nullptr;
-            CK(cudaMalloc(&p, (size_t)cap * sl.stride));
-            sl.base = p;
+            sl.base = expert_arena.device_slot(first_slot[i]);   // align256 strides: slot s is at base + s * stride
         }
     }
 
@@ -2934,12 +3097,61 @@ struct Engine {
     void protect_routes(int li, const int32_t* ids, int n) {
         SlotLayer& sl = slots[li];
         if (!sl.base) return;
+        // STRATA_NEMO_ROUTE_LOG=FILE: every routed set (token, layer, expert ids), for replaying slot rules offline
+        static std::FILE* route_log = [] { const char* f = std::getenv("STRATA_NEMO_ROUTE_LOG"); return f && *f ? std::fopen(f, "a") : nullptr; }();
+        if (route_log) {
+            std::fprintf(route_log, "%d %d %d", token_no, li, n);
+            for (int k = 0; k < n; ++k) std::fprintf(route_log, " %d", ids[k]);
+            std::fputc('\n', route_log);
+            std::fflush(route_log);
+        }
         for (int k = 0; k < n; ++k) {
             if (ids[k] < 0 || ids[k] >= NE)
                 throw std::runtime_error("nemochonk: router expert id out of range");
             const int slot = sl.slot_of[(size_t)ids[k]];
             if (slot >= 0 && sl.ready[(size_t)slot]) sl.last_use[(size_t)slot] = token_no;
+            if (slot_usage.empty()) slot_usage.assign(slots.size() * (size_t)NE, 0.0f);
+            slot_usage[(size_t)li * NE + ids[k]] += 1.0f;
         }
+    }
+
+    // One round of the slot rule Qwen uses (strata/core/expert_choose.hpp), between forwards.
+    void rebalance_shared() {
+        struct Pick { float gain; int32_t layer, in, out; };
+        std::vector<Pick> picks;
+        std::vector<std::pair<float, int32_t>> cand, vict;
+        if (slot_usage.empty()) return;
+        for (const int li : moe_layers) {
+            SlotLayer& sl = slots[li];
+            if (!sl.base || sl.next < sl.capacity()) continue;
+            cand.clear();
+            vict.clear();
+            const float* u = slot_usage.data() + (size_t)li * NE;
+            for (int e = 0; e < NE; ++e) {
+                const int at = sl.slot_of[(size_t)e];
+                if (at < 0) { if (u[e] >= strata::core::kExpertMinUse) cand.emplace_back(u[e], e); }
+                else if (sl.ready[(size_t)at]) vict.emplace_back(u[e], e);   // a copy in flight keeps its slot
+            }
+            strata::core::pair_expert_swaps(cand, vict, strata::core::kExpertMinGain, li, picks);
+        }
+        strata::core::order_expert_swaps(picks);
+        int budget;
+        {
+            std::lock_guard<std::mutex> lock(admit_mu);
+            budget = strata::core::kExpertMaxSwaps - (int)(admit_q.size() + admit_done.size()) - (admit_busy ? 1 : 0);
+        }
+        for (const Pick& w : picks) {
+            if (budget-- <= 0) break;
+            SlotLayer& sl = slots[w.layer];
+            const int at = sl.slot_of[(size_t)w.out];
+            sl.slot_of[(size_t)w.out] = -1;
+            sl.recent_hits[(size_t)w.out] = 0;
+            CK(cudaMemcpyAsync(d_up_tab[w.layer] + w.out, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+            CK(cudaMemcpyAsync(d_dn_tab[w.layer] + w.out, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
+            enqueue_slot(w.layer, w.in, at, true);
+        }
+        for (float& v : slot_usage) v *= strata::core::kExpertMemory;
+        usage_faded = true;
     }
 
     int slot_for(int li, int e) {
@@ -3016,7 +3228,10 @@ struct Engine {
         sl.last_use[(size_t)ns] = token_no;
         {
             std::lock_guard<std::mutex> lk(admit_mu);
-            admit_q.push_back(AdmitReq{li, e, ns, evict});
+            const Layer& L = m->layers[(size_t)li];
+            const uint8_t* held = ram_tier ? ram_tier->resident_blob(moe_index[(size_t)li], e) : nullptr;
+            admit_q.push_back(AdmitReq{li, e, ns, evict, held ? held : L.up_exps.h + (size_t)e * L.up_exps.stride,
+                                       held ? held + L.up_exps.stride : L.down_exps.h + (size_t)e * L.down_exps.stride});
         }
         admit_cv.notify_one();
     }
@@ -3028,7 +3243,12 @@ struct Engine {
     // asynchronous and pending routes run on CPU. Preserve a bounded copy budget.
     void rebalance_adaptive() {
         if (!adaptive_cache || freeze_slots || previous_route_width <= 0) return;
-        if (previous_route_width == 1 && token_no % 4 != 0) return;
+        // STRATA_NEMO_SLOT_RULE=lombalo: this engine's own rule below instead of the shared one
+        static const bool own_rule = [] { const char* v = std::getenv("STRATA_NEMO_SLOT_RULE"); return v && std::string(v) == "lombalo"; }();
+        if (!own_rule) { rebalance_shared(); return; }
+        // STRATA_NEMO_SWAP_EVERY=N: while writing, rebalance every Nth token (default 4)
+        static const int every = [] { const char* v = std::getenv("STRATA_NEMO_SWAP_EVERY"); return v && std::atoi(v) > 0 ? std::atoi(v) : 4; }();
+        if (previous_route_width == 1 && token_no % every != 0) return;
         const int max_swaps = previous_route_width == 1 ? 1 : 2;
         int budget = previous_route_width == 1 ? 4 : 12;
         {
@@ -3120,9 +3340,9 @@ struct Engine {
                 stage_ev[b] = nullptr;
             }
             uint8_t* st = p_stage + (size_t)b * p_stage_stride;
-            std::memcpy(st, L.up_exps.h + (size_t)r.e * ub, ub);
+            std::memcpy(st, r.up, ub);
             std::memset(st + ub, 0, ub_a - ub);
-            std::memcpy(st + ub_a, L.down_exps.h + (size_t)r.e * db, db);
+            std::memcpy(st + ub_a, r.down, db);
             std::memset(st + ub_a + db, 0, sl.stride - ub_a - db);
             uint8_t* dst = sl.base + (size_t)r.s * sl.stride;
             // an evicted slot may still be read by the prior tokens' graphs: start the copy after them
@@ -3705,6 +3925,7 @@ struct Engine {
         k_route_topk<<<1, 256, 0, stream>>>(d_router, d_bias[li], NE, d_up_tab[li], d_dn_tab[li], m->expert_scale,
                                             6.103515625e-5f, d_wts, d_up_ptrs, d_dn_ptrs, p_route_ids, p_flag,
                                             d_latent, p_latent, (K::Q8_1Block*)d_q8lat, LAT);
+        if (la_on) la_in_graph(li);
         moe_gpu(L, true);
     }
 
@@ -3757,6 +3978,127 @@ struct Engine {
     }
 
     // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> p_parts (raw, unweighted, pinned).
+    // where each routed expert's weights are: the RAM tier's copy when it holds one, else the mapped file
+    void tier_pointers(CpuExperts& ce, const Layer& L, const int32_t* ids, int count) {
+        if (!ram_tier) return;
+        const int li = (int)(&L - m->layers.data()), at = moe_index[(size_t)li];
+        if (at < 0) return;
+        static const uint8_t* up[NE];
+        static const uint8_t* down[NE];
+        for (int k = 0; k < count; ++k) {
+            const int e = ids[k];
+            if (e < 0 || e >= NE) continue;
+            const uint8_t* held = ram_tier->resident_blob(at, e);
+            up[e] = held ? held : L.up_exps.h + (size_t)e * L.up_exps.stride;
+            down[e] = held ? held + L.up_exps.stride : L.down_exps.h + (size_t)e * L.down_exps.stride;
+            ++(held ? stat_tier_hit : stat_tier_miss);
+        }
+        ce.up_of = up;
+        ce.down_of = down;
+    }
+
+    // give expert `e` a place in the RAM tier when it is used more than the coldest one its layer holds there
+    void tier_place(int li, int e) {
+        const int at = moe_index[(size_t)li];
+        if (at < 0 || ram_tier->has_resident(at, e)) return;
+        const Layer& L = m->layers[(size_t)li];
+        tier_blob.resize(L.up_exps.stride + L.down_exps.stride);
+        std::memcpy(tier_blob.data(), L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride);
+        std::memcpy(tier_blob.data() + L.up_exps.stride, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride);
+        stat_tier_placed += ram_tier->take_resident_place(at, e, tier_usage, tier_busy, tier_blob.data());
+    }
+
+    // between forwards, after the slot round: the tier follows what moved and what the router picks
+    void tier_follow() {
+        if (!ram_tier || slot_usage.empty()) return;
+        // under the engine's own slot rule nothing else fades the counts the tier chooses by
+        if (!usage_faded)
+            for (float& v : slot_usage) v *= strata::core::kExpertMemory;
+        usage_faded = false;
+        std::vector<std::pair<float, std::pair<int, int>>> want;
+        for (const int li : moe_layers) {
+            const int at = moe_index[(size_t)li];
+            const SlotLayer& sl = slots[li];
+            for (int e = 0; e < NE; ++e) {
+                const size_t i = (size_t)at * NE + e;
+                const float u = slot_usage[(size_t)li * NE + e];   // picked lately: a candidate
+                tier_usage[i] = (float)counts[(size_t)li * NE + e];   // picked how often: who keeps a place
+                const int slot = sl.slot_of[(size_t)e];
+                tier_busy[i] = slot >= 0 && !sl.ready[(size_t)slot];
+                if (slot >= 0 && sl.ready[(size_t)slot]) {   // in VRAM: its RAM place is free for another
+                    if (ram_tier->has_resident(at, e)) ram_tier->release_resident_place(at, e);
+                } else if (u >= 1.0f && !tier_busy[i] && !ram_tier->has_resident(at, e)) {
+                    want.push_back({tier_usage[i], {li, e}});
+                }
+            }
+        }
+        // the most used first, at most a round's swaps: each is a copy of the expert
+        const size_t take = std::min(want.size(), (size_t)strata::core::kExpertMaxSwaps / 8);
+        std::partial_sort(want.begin(), want.begin() + (ptrdiff_t)take, want.end(),
+                          [](auto& a, auto& b) { return a.first > b.first; });
+        for (size_t k = 0; k < take; ++k) tier_place(want[k].second.first, want[k].second.second);
+    }
+
+    // STRATA_NEMO_RAM_TIER_GIB=N|auto (off when unset): the RAM tier's size
+    void init_ram_tier() {
+        const char* v = std::getenv("STRATA_NEMO_RAM_TIER_GIB");
+        if (!v || !*v || std::string(v) == "0") return;
+        const strata::GgufFile& gf = m->file->shard(0);
+        const std::string path = gf.path();
+        std::vector<strata::core::FileExpertSource::PairLayer> spans;
+        moe_index.assign(m->layers.size(), -1);
+        uint64_t experts = 0;
+        for (const int li : moe_layers) {
+            const Layer& L = m->layers[(size_t)li];
+            moe_index[(size_t)li] = (int)spans.size();
+            const uint64_t up_at = gf.file_offset(L.up_exps.h), down_at = gf.file_offset(L.down_exps.h);
+            const uint64_t size = std::filesystem::file_size(path);
+            if (up_at >= size || down_at >= size) {   // the experts are in another shard
+                std::fprintf(stderr, "nemochonk: no RAM tier: it needs the experts in one file\n");
+                return;
+            }
+            spans.push_back({up_at, L.up_exps.stride, down_at, L.down_exps.stride});
+            experts += (L.up_exps.stride + L.down_exps.stride) * (uint64_t)NE;
+        }
+        auto tier = std::make_unique<strata::core::FileExpertSource>();
+        std::string err, note;
+        if (!tier->open_pairs(path, NE, spans, err)) throw std::runtime_error("nemochonk: " + err);
+        uint64_t budget = 0;
+        if (std::string(v) == "auto") {
+            const uint64_t file = std::filesystem::file_size(path);
+            // what stays in the file cache: everything that is not an expert
+            budget = strata::core::host_ram_room_bytes(file > experts ? file - experts : 0, &note);
+        } else {
+            budget = (uint64_t)(std::atof(v) * 1073741824.0);
+        }
+        if (budget == 0) return;
+        // the tier fills from a ranked list: every layer's experts in turn to start with; tier_follow reshapes it
+        // STRATA_NEMO_RAM_TIER_PROFILE=FILE: the picks of earlier runs (the engine's profile format); written back per request
+        if (const char* f = std::getenv("STRATA_NEMO_RAM_TIER_PROFILE")) tier_profile = f;
+        std::vector<uint32_t> past;
+        std::string perr;
+        if (!tier_profile.empty() && std::filesystem::is_regular_file(tier_profile)) {
+            if (!read_profile(tier_profile, past, perr)) std::fprintf(stderr, "nemochonk: %s\n", perr.c_str());
+        }
+        if (past.size() == counts.size()) counts = past;   // go on counting from there
+        std::vector<std::pair<int32_t, int32_t>> rank;
+        for (int32_t e = 0; e < NE; ++e)
+            for (int32_t at = 0; at < (int32_t)spans.size(); ++at) rank.push_back({at, e});
+        std::stable_sort(rank.begin(), rank.end(), [&](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
+            return counts[(size_t)moe_layers[(size_t)a.first] * NE + a.second] > counts[(size_t)moe_layers[(size_t)b.first] * NE + b.second];
+        });
+        std::fprintf(stderr, "nemochonk: RAM tier filled by %s\n", past.size() == counts.size() ? "the saved picks" : "layer order (no saved picks)");
+        if (!tier->pin_cache_complement(expert_arena, err, false, {}, -1, 0, budget, &rank)) {
+            std::fprintf(stderr, "nemochonk: no RAM tier: %s\n", err.c_str());
+            return;
+        }
+        std::fprintf(stderr, "nemochonk: RAM tier %.2f GiB of %.2f GiB of experts %s\n",
+                     budget / 1073741824.0, experts / 1073741824.0, note.c_str());
+        tier_usage.assign(spans.size() * (size_t)NE, 0.0f);
+        tier_busy.assign(spans.size() * (size_t)NE, 0);
+        ram_tier = std::move(tier);
+    }
+
     void experts_cpu(const Layer& L, int T, const int32_t* ids, int n) {
         const auto c0 = Clock::now();
         CpuExperts ce;
@@ -3771,7 +4113,23 @@ struct Engine {
         ce.latent = LAT;
         ce.ff = FF;
         ce.topk = n;
+        tier_pointers(ce, L, ids, T * n);
+        // STRATA_NEMO_COPY_STATS=1: CPU expert time while a slot copy is in progress, and while none is
+        static const bool copy_stats = std::getenv("STRATA_NEMO_COPY_STATS") != nullptr;
+        auto copying = [&] { std::lock_guard<std::mutex> lk(admit_mu); return admit_busy || !admit_q.empty(); };
+        const bool before = copy_stats && copying();
+        const auto p0 = Clock::now();
         run_cpu_experts(ce, p_latent, ids, p_parts, T, T > 1 ? prefill_threads : threads, h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
+        if (copy_stats && T == 1 && n > 0) {
+            static double ms[2]; static uint64_t experts[2], calls[2], seen;
+            const int k = before || copying() ? 1 : 0;
+            ms[k] += ms_since(p0); experts[k] += (uint64_t)n; ++calls[k];
+            if (++seen % 5000 == 0)
+                std::fprintf(stderr, "copy-stats: no copy: %.3f ms/expert, %.1f experts/call, %.3f ms/call, %llu calls | copying: %.3f ms/expert, %.1f experts/call, %.3f ms/call, %llu calls | memcpy+queue %.2f ms/copy, %llu copies\n",
+                             ms[0] / std::max<uint64_t>(1, experts[0]), (double)experts[0] / std::max<uint64_t>(1, calls[0]), ms[0] / std::max<uint64_t>(1, calls[0]), (unsigned long long)calls[0],
+                             ms[1] / std::max<uint64_t>(1, experts[1]), (double)experts[1] / std::max<uint64_t>(1, calls[1]), ms[1] / std::max<uint64_t>(1, calls[1]), (unsigned long long)calls[1],
+                             stat_admit_ms.load() / std::max<uint64_t>(1, stat_admits.load()), (unsigned long long)stat_admits.load());
+        }
         stat_cpu_ms += ms_since(c0);
     }
 
@@ -3924,6 +4282,7 @@ struct Engine {
                 ce.down_stride = L.down_exps.stride;
                 ce.latent = LAT;
                 ce.ff = FF;
+                tier_pointers(ce, L, ids.data(), ncpu_tot);
                 run_cpu_experts_list(ce, p_latent, tok_list.data(), ids.data(), p_parts, ncpu_tot, prefill_threads,
                                      h_aq.data(), h_fq.data(), h_ff.data(), (use_hotrod_pool ? cpu_pool.get() : nullptr));
                 prompt_cpu_ms = ms_since(c0);
@@ -4163,6 +4522,7 @@ struct Engine {
             const auto d0 = Clock::now();
             drain_admissions();
             rebalance_adaptive();
+            tier_follow();
             previous_route_width = T;
             stat_drain_ms += ms_since(d0);
         }
@@ -4191,6 +4551,7 @@ struct Engine {
             CK(cudaMemcpyAsync(d_counts, p_counts, 4, cudaMemcpyHostToDevice, stream));
             auto& seg = long_ctx ? g_seg_long : g_seg;
             const int nseg = (int)moe_layers.size();
+            la_window_begin();
             for (int k = 0; k <= nseg; ++k) {
                 const bool moe = k < nseg;
                 if (moe) *(volatile int32_t*)p_flag = 0;
@@ -4205,6 +4566,7 @@ struct Engine {
                 int32_t routed[TOPK];
                 for (int j = 0; j < TOPK; ++j) routed[j] = ((volatile int32_t*)p_route_ids)[j];
                 protect_routes(li, routed, TOPK);
+                la_routed(li, routed);
                 int cpu_k[TOPK], ncpu = 0;
                 for (int j = 0; j < TOPK; ++j) {
                     const int e = routed[j];
@@ -4946,6 +5308,7 @@ struct Serve {
                      (E.stat_cpu_ms - tg_cpu0) / std::max(1, generated),
                      (E.stat_sync_ms - tg_wait0) / std::max(1, generated),
                      sample_wait_ms / std::max(1, generated), hits + misses ? 100. * hits / (hits + misses) : 0.);
+            E.tier_report();
         std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu %llu %llu", generated, ids.size(), prompt_ms, decode_ms,
                       finish.c_str(), reuse, (unsigned long long)hits, (unsigned long long)(hits + misses));
         E.write_residency(true);
@@ -5237,6 +5600,8 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
         }
         E.init_slots(expert_slots, reserve_mib, expert_vram_gib, profile_counts, cache_layout != "uniform");
+        E.init_ram_tier();
+        E.init_look_ahead();
         if (!profile_counts.empty()) {
             E.warm_profile(profile_counts);
             E.finish_admissions();

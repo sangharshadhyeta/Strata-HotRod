@@ -17,6 +17,11 @@ struct CpuExperts {
     int down_type = -1;
     size_t down_row = 0, down_stride = 0;
     int latent = 768, ff = 4096, topk = 10;
+    // per expert id (a RAM tier holds some of them elsewhere); null: up/down + id * stride
+    const uint8_t* const* up_of = nullptr;
+    const uint8_t* const* down_of = nullptr;
+    const uint8_t* up_at(int ex) const { return up_of ? up_of[ex] : up + (size_t) ex * up_stride; }
+    const uint8_t* down_at(int ex) const { return down_of ? down_of[ex] : down + (size_t) ex * down_stride; }
 };
 
 /// The routed experts of one MoE layer for T tokens (persistent HotRod pool or OpenMP fallback):
