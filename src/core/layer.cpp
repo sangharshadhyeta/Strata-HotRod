@@ -41,6 +41,7 @@
 #include <cstring>
 #include <limits>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -585,7 +586,22 @@ struct HostPool {
     int64_t blocks = 0;                    // blocks the pinned chunks cover
     std::vector<uint64_t> off, per_block;  // each array of the carve: its offset in the range, bytes per block
     std::vector<char> pinned;              // per chunk
+    bool file = false;                     // backed by a file (STRATA_KV_HOST_FILE): nothing is pinned
+    int fd = -1;                           // that file, kept open to free the ranges moved to RAM
+    std::vector<char> ram;                 // per chunk: moved from the file into pinned RAM (qsa_kv_host_warm)
 };
+/// The folder the K/V host copy is kept in as a file (STRATA_KV_HOST_FILE), or null.  Only where the GPU reads and writes
+/// unpinned memory itself: the streaming kernels touch the copy directly, and a file mapping cannot be pinned.
+const char* kv_host_file_dir() {
+    const char* d = std::getenv("STRATA_KV_HOST_FILE");
+    if (d == nullptr || *d == '\0' || std::string(d) == "0") return nullptr;
+    int pageable = 0;
+    if (cudaDeviceGetAttribute(&pageable, cudaDevAttrPageableMemoryAccess, 0) != cudaSuccess || !pageable) {
+        std::fprintf(stderr, "strata: KV streaming: the K/V copy stays in RAM: this GPU cannot read unpinned memory\n");
+        return nullptr;
+    }
+    return d;
+}
 std::vector<std::unique_ptr<HostPool>> g_host_pools;
 
 int64_t host_blocks(const HostPool& p, int64_t cells) {
@@ -622,6 +638,42 @@ bool host_pin(HostPool& p, uint64_t c) {
     g_kv_host_bytes += p.chunk;
     return true;
 }
+
+/// Moves chunk `c` of a file-backed copy into pinned RAM, at the same address and with the same bytes: the GPU copies from
+/// pinned memory directly, where it reaches a file's pages one fault at a time.  The file's range is freed.  On any refusal
+/// the chunk stays in the file and nothing changes.  The GPU must be idle.
+bool host_to_ram(HostPool& p, uint64_t c) {
+#ifdef _WIN32
+    (void) p; (void) c;
+    return false;
+#else
+    uint8_t* at = p.base + c * p.chunk;
+    const size_t n = (size_t) p.chunk;
+    const off_t off = (off_t) (c * p.chunk);
+    void* keep = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (keep == MAP_FAILED) return false;
+    std::memcpy(keep, at, n);
+    auto back = [&] {   // the file's mapping again, with the bytes
+        if (mmap(at, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, p.fd, off) == MAP_FAILED) {
+            std::fprintf(stderr, "strata: KV streaming: cannot map the K/V file back\n");
+            std::abort();
+        }
+        std::memcpy(at, keep, n);
+    };
+    bool ok = mmap(at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
+    if (ok) {
+        std::memcpy(at, keep, n);
+        ok = host_pin(p, c);   // (host_pin marks the chunk pinned, which a file copy's chunks already are)
+        if (!ok) back();
+    }
+    munmap(keep, n);
+    if (ok) {
+        p.ram[(size_t) c] = 1;
+        (void) fallocate(p.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, (off_t) n);   // its cached and dirty pages go
+    }
+    return ok;
+#endif
+}
 /// Reserves the carve of one streamed state (`per`: bytes per block of each array, in the carve's order) and pins its
 /// first chunk.  nullptr when the grow is off or the driver will not pin the chunk at its own address: the caller
 /// then takes today's full copy (kv_host_alloc).  `off` receives each array's offset.
@@ -643,9 +695,29 @@ HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_
         used = align_up16(used + (uint64_t) pages * b);
     }
     const uint64_t reserved = (used + chunk - 1) / chunk * chunk;
-    void* m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void* m = MAP_FAILED;
+    bool in_file = false;
+    int file_fd = -1;
+    if (const char* dir = kv_host_file_dir()) {
+        // a file of the folder, unlinked at once (it goes with the process); only the pages written take room on the drive
+        std::string path = std::string(dir) + "/strata-kv-XXXXXX";
+        const int fd = mkstemp(path.data());
+        if (fd >= 0) {
+            unlink(path.c_str());
+            // the room is taken now: a drive that filled up later would end the process on a write to the mapping
+            if (posix_fallocate(fd, 0, (off_t) reserved) == 0) m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m != MAP_FAILED) file_fd = fd; else close(fd);
+        }
+        in_file = m != MAP_FAILED;
+        if (!in_file) std::fprintf(stderr, "strata: KV streaming: no K/V file in %s: the copy stays in RAM\n", dir);
+    }
+    if (m == MAP_FAILED)
+        m = mmap(nullptr, (size_t) reserved, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) return nullptr;
     auto p = std::make_unique<HostPool>();
+    p->file = in_file;
+    p->fd = file_fd;
+    p->ram.assign((size_t) (reserved / chunk), 0);
     p->base = (uint8_t*) m;
     p->reserved = reserved;
     p->chunk = chunk;
@@ -654,7 +726,14 @@ HostPool* host_pool_open(const std::vector<uint64_t>& per, int64_t pages, int64_
     p->per_block = per;
     p->off = off;
     p->pinned.assign((size_t) (reserved / chunk), 0);
-    if (!host_pin(*p, 0)) {
+    if (in_file) {
+        std::fill(p->pinned.begin(), p->pinned.end(), (char) 1);   // nothing is left to pin, ever
+        p->blocks = pages;
+        static bool told = false;
+        if (!told) std::fprintf(stderr, "strata: KV streaming: the host K/V copy is a file in %s, not pinned RAM\n",
+                                std::getenv("STRATA_KV_HOST_FILE"));
+        told = true;
+    } else if (!host_pin(*p, 0)) {
         munmap(m, (size_t) reserved);
         if (!said) {
             std::fprintf(stderr, "strata: KV streaming: the host copy is pinned whole at start (the driver does not pin a "
@@ -857,6 +936,48 @@ bool qsa_kv_host_pin(int64_t cells) {
     }
     for (const auto& up : g_host_pools) up->blocks = std::max(up->blocks, host_blocks(*up, cells));
     return true;
+}
+uint64_t qsa_kv_host_warm(const QsaState* states, int n_states, int64_t cells, uint64_t budget) {
+    // each layer's copy, lowest cells first, a chunk of every layer in turn, so a budget that runs out leaves them even
+    struct Want { HostPool* p; std::vector<uint64_t> chunks; };
+    std::vector<Want> wants;
+    for (int i = 0; i < n_states; ++i) {
+        const QsaState& st = states[i];
+        if (st.kv_mode != 1) continue;
+        const void* any = st.host.k_q != nullptr ? (const void*) st.host.k_q : st.host.k_q4 != nullptr ? (const void*) st.host.k_q4
+                          : st.host.v_q4 != nullptr ? (const void*) st.host.v_q4 : (const void*) st.host.k_pool;
+        const uint8_t* q = static_cast<const uint8_t*>(any);
+        for (const auto& up : g_host_pools) {
+            HostPool& p = *up;
+            if (!p.file || q == nullptr || q < p.base || q >= p.base + p.reserved) continue;
+            std::vector<char> want(p.ram.size(), 0);
+            const int64_t blocks = host_blocks(p, cells);
+            for (size_t a = 0; a < p.off.size(); ++a) {
+                const uint64_t lo = p.off[a], hi = p.off[a] + (uint64_t) blocks * p.per_block[a];
+                if (hi <= lo) continue;
+                for (uint64_t c = lo / p.chunk; c <= (hi - 1) / p.chunk; ++c) want[(size_t) c] = 1;
+            }
+            Want w{&p, {}};
+            for (size_t c = 0; c < want.size(); ++c)
+                if (want[c] && !p.ram[c]) w.chunks.push_back(c);
+            if (!w.chunks.empty()) wants.push_back(std::move(w));
+        }
+    }
+    uint64_t moved = 0;
+    bool synced = false;
+    for (size_t k = 0;; ++k) {
+        bool more = false;
+        for (Want& w : wants) {
+            if (k >= w.chunks.size()) continue;
+            more = true;
+            if (moved + w.p->chunk > budget) return moved;
+            if (!synced && cudaDeviceSynchronize() != cudaSuccess) return moved;
+            synced = true;
+            if (!host_to_ram(*w.p, w.chunks[k])) return moved;
+            moved += w.p->chunk;
+        }
+        if (!more) return moved;
+    }
 }
 /// The bytes from `p` to the end of its pinned chunk: a copy from (or to) a host K/V pointer must not run past this,
 /// because each chunk is its own registration and a single copy that spans two of them is refused (invalid argument).

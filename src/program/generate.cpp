@@ -7004,6 +7004,14 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             // every slot's copies grow too: all copies are pinned together, to the cells the longest request can reach
             // (a slot's request pins its reply's room at its start: the batch windows never grow).
             const char* hv = std::getenv("STRATA_KV_HOST_GROW");
+#ifndef _WIN32
+            // On unless STRATA_KV_HOST_FILE=0 (the settings switch): the K/V file goes in the model's own folder, on the model
+            // drive; any other value is taken as the folder itself
+            if (const char* kf = std::getenv("STRATA_KV_HOST_FILE"); (kf == nullptr || *kf == '\0' || std::string(kf) == "1") && !o.native_preset.empty()) {
+                const std::string dir = std::filesystem::path(o.native_preset).parent_path().string();
+                setenv("STRATA_KV_HOST_FILE", dir.empty() ? "." : dir.c_str(), 1);
+            }
+#endif
             strata::core::qsa_set_kv_host_grow(asked && !(hv != nullptr && hv[0] == '0'));
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
@@ -10223,6 +10231,30 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             std::fprintf(stderr, "strata: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                          cudaGetErrorString(cudaGetLastError()));
         return ok;
+    };
+    // ---- THE K/V FILE'S PART IN RAM (STRATA_KV_HOST_FILE).  The copy is a file on the drive; the cells the chat being served
+    // has reached move into pinned RAM as far as free RAM above the memory floor goes (STRATA_KV_HOST_RAM_MIB: at most that
+    // much in all, 0: none).  It grows with the context and stays.
+    uint64_t kvw_bytes = 0;
+    auto kvw_warm = [&](const strata::core::SessionState& s, int64_t cells) {
+        static const long long cap_mib = [] { const char* v = std::getenv("STRATA_KV_HOST_RAM_MIB"); return v != nullptr && *v != '\0' ? std::atoll(v) : -1LL; }();
+        if (cap_mib == 0 || !strata::core::qsa_kv_host_grow() || s.qsa_states == nullptr || cells <= strata::core::qsa_kv_resident()) return;
+        const auto mem = strata::core::sample_host_memory();
+        if (!mem) return;
+        const uint64_t keep = ((uint64_t) std::max<int64_t>(0, o.conversation_cache_min_free_mib) << 20)
+                              + std::max<uint64_t>(strata::prefill::Prefill::ram_margin_bytes(), 256ull << 20);
+        uint64_t budget = mem->available > keep ? mem->available - keep : 0;
+        if (cap_mib > 0) {
+            const uint64_t cap = (uint64_t) cap_mib << 20;
+            budget = std::min<uint64_t>(budget, cap > kvw_bytes ? cap - kvw_bytes : 0);
+        }
+        const auto t0 = Clock::now();
+        const uint64_t got = strata::core::qsa_kv_host_warm(s.qsa_states, g.n_qsa_layers(), cells, budget);
+        if (got == 0) return;
+        kvw_bytes += got;
+        std::fprintf(stderr, "strata generate: K/V file: %.2f GiB more moved to pinned RAM for %lld cells in %.0f ms (%.2f GiB in RAM)\n",
+                     (double) got / 1073741824.0, (long long) cells,
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (double) kvw_bytes / 1073741824.0);
     };
     // ---- THE HOST K/V GROW (KV streaming; layer.cpp's qsa_kv_host_*).  The pinned RAM copy of every streamed QSA state (the
     // main layers, the drafter's ring, the loop's extra slots alike) covers the cells the requests have reached, and grows
@@ -17191,6 +17223,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 io.printf("ERR the K/V host copy cannot grow to this prompt: no RAM is free (the request is refused)\n");
                 continue;
             }
+            kvw_warm(admit_slot >= 0 ? *bslot_ss[0][(size_t) admit_slot] : ss, std::min<int64_t>(o.max_context, n + 256));
             if (kvg.on) {   // the elastic K/V: this prompt's cells (it gives back what it does not need below)
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
                 if (!kvg_ensure(n + 256, kv_quiesce)) {

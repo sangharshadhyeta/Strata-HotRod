@@ -36,6 +36,12 @@ ROWS = [
     ("--prefill", "Prompt chunk", "words", "off", "How the prompt is read in chunks; auto picks the size.",
      words("auto", "auto:16384", "auto:32768")),
     # NVIDIA sm_86 (RTX 30 series, A-series): these five are set by the engine on that card (default None: chosen by the machine)
+    ("STRATA_KV_HOST_RAM_MIB", "K/V on the SSD: part kept in RAM (MiB)", "number", None,
+     "Most of the chat's K/V copy kept in pinned RAM, which is faster; the rest stays in the file. Unset: as free RAM "
+     "allows. 0: all in the file.", num(0.0, True)),
+    ("STRATA_KV_HOST_FILE", "K/V on the SSD", "toggle", True,
+     "Keeps the full K/V copy in a file in the model's folder instead of locked RAM; RAM if the drive lacks room. Off: RAM.",
+     env_on_off()),
     ("STRATA_SM86_PERF", "sm_86 speed switches", "toggle", None,
      "On NVIDIA sm_86 cards (RTX 30 series, A-series) the five speed switches below are on by default; a switch you set yourself "
      "is kept. 0 turns all five off. Other cards: nothing is set.",
