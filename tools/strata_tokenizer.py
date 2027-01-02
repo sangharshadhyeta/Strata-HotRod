@@ -115,9 +115,8 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        if pre not in PRE_PATTERNS:
-            raise ValueError("unknown pre-tokenizer %r (known: %s)" % (pre, ", ".join(sorted(PRE_PATTERNS))))
-        self._re = regex.compile(PRE_PATTERNS[pre][0])
+        # every other name (qwen4 among them) keeps the Qwen pattern, as before the Tekken table
+        self._re = regex.compile(PRE_PATTERNS.get(pre, PRE_PATTERNS["qwen35"])[0])
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
