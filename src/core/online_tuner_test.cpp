@@ -233,6 +233,33 @@ static void a_bad_candidate_costs_one_block() {
     CHECK(t.knob(0).cur == 1, "must stay at the default");
 }
 
+// stay_settled: nothing is tested after settling, an unfinished save goes on testing, and a knob switched off is left alone
+static void stays_settled() {
+    strata::core::TunerConfig c;
+    c.block = 8;
+    c.warmup = 0;
+    c.settled_gap = 64;
+    c.stay_settled = true;
+    strata::core::OnlineTuner t(c);
+    t.add_knob("a", {1, 2, 3}, 1);
+    t.add_knob("unused", {1, 2, 3}, 1);
+    t.set_on(1, false);
+    for (int i = 0; i < 20000 && !t.settled(); ++i) {
+        CHECK(t.value(1) == 2.0, "a knob switched off moved to %g", t.value(1));
+        t.window(10.0, 1);
+    }
+    CHECK(t.settled(), "did not settle");
+    const long long n = (long long) t.tests();
+    for (int i = 0; i < 20000; ++i) t.window(10.0, 1);
+    CHECK((long long) t.tests() == n, "tested after settling: %lld then %lld", n, (long long) t.tests());
+    strata::core::OnlineTuner u(c);
+    u.add_knob("a", {1, 2, 3}, 1);
+    u.load("knob a 2\nsettled 0\n");
+    CHECK(!u.settled(), "an unfinished save was taken as settled");
+    u.load("knob a 2\nsettled 1\n");
+    CHECK(u.settled(), "a finished save was not settled");
+}
+
 int main() {
     one_good_knob();
     nothing_to_find();
@@ -242,6 +269,7 @@ int main() {
     state_round_trip();
     burst_settles_fast();
     a_bad_candidate_costs_one_block();
+    stays_settled();
     if (g_fail != 0) {
         std::fprintf(stderr, "online_tuner_test: %d check(s) failed\n", g_fail);
         return 1;

@@ -68,6 +68,7 @@ struct TunerConfig {
     int min_pf_pairs = 3;         ///< paired prefill scores a touches_prefill candidate needs
     int max_pairs_pf = 24;        ///< pairs a test may be extended to while it waits for prefill scores (prompts arrive when they arrive)
     int pf_min_tokens = 256;      ///< a block's prompt tokens below this give no prefill score (too short to measure)
+    bool stay_settled = false;    ///< once settled no further test runs, and a saved "settled 0" goes on testing after load()
 };
 
 class OnlineTuner {
@@ -88,6 +89,8 @@ public:
     }
 
     int knob_count() const { return (int) knobs_.size(); }
+    /// Whether knob `i` means anything right now: one that does not (a setting of a rule that is not in use) is not tested.
+    void set_on(int i, bool on) { knobs_[(size_t) i].on = on && knobs_[(size_t) i].levels.size() > 1; }
     const TunerKnob& knob(int i) const { return knobs_[(size_t) i]; }
     bool settled() const { return settled_; }
     int64_t windows() const { return total_; }
@@ -151,11 +154,14 @@ public:
         std::istringstream in(text);
         std::string line;
         int set = 0;
+        bool unfinished = false;
         while (std::getline(in, line)) {
             std::istringstream ls(line);
             std::string tag, name;
             double v = 0.0;
-            if (!(ls >> tag >> name) || tag != "knob" || !(ls >> v)) continue;
+            if (!(ls >> tag >> name)) continue;
+            if (tag == "settled") unfinished = name == "0";
+            if (tag != "knob" || !(ls >> v)) continue;
             for (TunerKnob& k : knobs_) {
                 if (k.name != name || !k.on) continue;
                 int best = k.def;
@@ -168,7 +174,7 @@ public:
         }
         int tuned = 0;
         for (const TunerKnob& k : knobs_) tuned += k.on ? 1 : 0;
-        if (set > 0 && set >= tuned) {
+        if (set > 0 && set >= tuned && !(c_.stay_settled && unfinished)) {
             settled_ = true;
             next_test_at_ = total_ + c_.settled_gap / 4;   // a loaded state is re-checked sooner than a settled one
             guard_pending_ = moved_knobs() >= 2;           // two or more knobs away from their defaults: the first check is the guard
@@ -311,7 +317,7 @@ private:
     void on_block(double score, double pf = std::nan("")) {
         if (!test_.active) {
             // idle: decide whether to start a test
-            if (settled_ && !burst_ && total_ < next_test_at_) return;
+            if (settled_ && !burst_ && (c_.stay_settled || total_ < next_test_at_)) return;
             if (active_knobs() == 0) return;
             if (guard_pending_) {                           // after a cycle that adopted something: is the sum of the choices any good?
                 guard_pending_ = false;

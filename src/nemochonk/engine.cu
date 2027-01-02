@@ -3133,6 +3133,7 @@ struct Engine {
         if (!v || std::string(v) != "1" || !adaptive_cache) return;
         strata::core::TunerConfig c;
         c.block = 128;   // a changed rule needs tokens before the slots show it
+        c.stay_settled = true;   // it tests until nothing wins, then leaves the rule alone
         tuner = std::make_unique<strata::core::OnlineTuner>(c);
         tuner->add_knob("slot_rule_own", {0, 1}, rule_own ? 1 : 0);
         tuner->add_knob("swap_every", {1, 2, 4, 8}, 2);
@@ -3154,6 +3155,10 @@ struct Engine {
         rule_own = tuner->value(0) != 0;
         rule_every = (int)tuner->value(1);
         rule_memory = (float)tuner->value(2);
+        // only the settings of the rule in use are worth a test
+        const bool own = tuner->knob(0).levels[(size_t)tuner->knob(0).cur] != 0;
+        tuner->set_on(1, own);
+        tuner->set_on(2, !own);
     }
 
     // one written token and the time it took
