@@ -858,10 +858,13 @@ class StrataEngine:
     _pp_latest = None    # (tokens read, the engine's ms since the prompt started): the furthest report of this request
     _pp_anchor = None    # the report the last sample ended at
     _pp_value = None     # the last sample's tok/s
+    _pp_wall = None      # when the furthest report arrived (monotonic s)
+    _pp_gap = None       # the longest wait between two reports of this request (s)
     _pp_total = 0        # the prompt length of the read being measured
 
     def _pp_reset(self):
         self._pp_latest = self._pp_anchor = self._pp_value = None
+        self._pp_wall = self._pp_gap = None
         self._pp_total = 0
 
     def _pp_rate(self, done, ms, total=0):
@@ -877,6 +880,10 @@ class StrataEngine:
             return
         if total and done >= total - 16 and self._pp_latest is not None:
             return
+        now = time.monotonic()
+        if self._pp_latest is not None and self._pp_wall is not None:   # the longest wait between two reports of this read
+            self._pp_gap = max(self._pp_gap or 0.0, now - self._pp_wall)
+        self._pp_wall = now
         self._pp_latest = (done, ms)
 
     def pp_sample(self):
@@ -888,6 +895,9 @@ class StrataEngine:
             self._pp_anchor = latest
         elif latest[0] > anchor[0] and latest[1] > anchor[1]:
             self._pp_value, self._pp_anchor = 1000.0 * (latest[0] - anchor[0]) / (latest[1] - anchor[1]), latest
+        # a read that has gone quiet for PP_SLACK x its longest wait so far has stopped: shown as a stop, not as the last speed
+        if self._pp_gap and self._pp_wall is not None and time.monotonic() - self._pp_wall > PP_SLACK * self._pp_gap:
+            return 0.0
         return self._pp_value
 
     @property
@@ -4499,6 +4509,8 @@ class Service:
             return 0.0
         now = time.time()
         newest = rate[-1] if rate else None
+        if newest and now - newest[0] > RATE_WINDOW_S:        # no token for a whole window: it is stopped, not slow
+            return 0.0
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
             return max(0.0, (newest[1] - oldest[1]) / (newest[0] - oldest[0]))

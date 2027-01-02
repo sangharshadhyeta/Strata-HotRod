@@ -16,7 +16,9 @@ namespace strata::program {
 ///   layer_split / piped: the read goes through a layer split's stages / the pipelined groups
 ///   chunks_per_piece: for a layer split with no slot decoding, the pieces' length in chunks (0: one run)
 /// A layer split reads its stages as a pipeline over one run's chunks, so a piece costs a pipeline fill; with slots
-/// decoding the pieces are single chunks anyway.  With no slot decoding a piece is `chunks_per_piece` chunks: long
+/// decoding the pieces are single chunks.  On one GPU a piece beside decoding slots is `beside_chunks` chunks (2: the
+/// fewest the layer-major path takes, so a routed expert streams once for both; 1 under --batch-quantum-ms, whose bound
+/// on a slot's wait is one chunk's read).  With no slot decoding a piece is `chunks_per_piece` chunks: long
 /// enough to keep the pipeline full, short enough that a BYIELD is taken within a few chunks (it used to wait for the
 /// whole prompt, and the long prompt then held its slot: "ERR BGEN: no such free slot" for the request that should
 /// have taken over).
@@ -25,11 +27,10 @@ namespace strata::program {
 /// chunk in a run) never applied: 272 tok/s against 336 without --batch.  No slot decoding means none can start in the
 /// middle of the read (an admission is a command, taken at a piece's end), so the read goes in pieces of several chunks.
 inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool beside_slots, int64_t chunk,
-                                int64_t chunks_per_piece) {
+                                int64_t chunks_per_piece, int64_t beside_chunks = 2) {
     if (!batch || piped) return 0;
     chunk = std::max<int64_t>(chunk, 1);
-    (void) layer_split;   // (the same rule on a single GPU and on a layer split; the caller picks chunks_per_piece for each)
-    if (beside_slots) return chunk;
+    if (beside_slots) return layer_split ? chunk : chunk * std::max<int64_t>(beside_chunks, 1);
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
@@ -100,6 +101,14 @@ inline ReadMode batch_read_mode(const std::vector<double>& slot_work_ms, double 
     for (size_t m = 0; m < w.size(); ++m) idx_dec = std::max(idx_dec, (double) (m + 1) / std::max(w[m], 1.0));
     const double idx_read = 1.0 / std::max(read_ms, 1.0);
     return idx_dec > idx_read ? ReadMode::kDecodeFirst : ReadMode::kReadFirst;
+}
+
+/// Tokens a decoding slot is guessed to have left, for the order above.  The guess is the length of that slot's last reply that ended on
+/// its own (0: none yet, 256).  A reply already longer than the guess is a long one: it has at least as much again to write, not 16.
+inline double batch_tokens_left(double last_reply, double produced, double cap) {
+    const double guess = last_reply > 0.0 ? last_reply : 256.0;
+    const double left = produced < guess ? guess - produced : produced;
+    return std::min(std::max(left, 16.0), std::max(cap, 1.0));
 }
 
 /// Prompts arriving back to back: a piecewise read that starts within kPipedLeadInWindowMs + budget_ms of the
