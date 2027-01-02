@@ -104,6 +104,9 @@ ROWS = [
     ("STRATA_QDH_POOL_RAM_MIB", "Donor RAM store (MiB)", "number", None,
      "RAM the donor's experts may use; the rest of them are read from the SSD. The model's own experts stay all in RAM. "
      "Unset: the donor settings file's value.", num(1.0, True)),
+    ("STRATA_KV_HOST_RAM_MIB", "K/V on the SSD: part kept in RAM (MiB)", "number", None,
+     "Most of the chat's K/V copy kept in pinned RAM, which is faster; the rest stays in the file. Unset: as free RAM "
+     "allows. 0: all in the file.", num(0.0, True)),
     ("STRATA_KV_HOST_FILE", "K/V on the SSD", "toggle", True,
      "Keeps the full K/V copy in a file in the model's folder instead of locked RAM; RAM if the drive lacks room. Off: RAM.", env_on_off()),
     ("STRATA_QDH_MIN_FWD_FIT", "Donor layer cutoff: forward fit", "number", 0.15,
