@@ -104,6 +104,7 @@
 #include "strata/program/vram_reserve_rules.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/prefill/chunk_learn.hpp"
+#include "strata/program/loan_learn.hpp"
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/draft_kv_plan.hpp"
@@ -5520,6 +5521,11 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         return 1;
     }
     void* const main_cs = (void*) main_stream;
+    // STRATA_SOLO_CONCURRENT=1 (opt-in, experimental): on one GPU a prompt is read on a thread of its own while this one keeps the batch
+    // slots decoding.  The prompt path then has its own stream, synced on both sides of every run.
+    static const bool solo_conc = [] { const char* v = std::getenv("STRATA_SOLO_CONCURRENT"); return v != nullptr && std::atoi(v) != 0; }();
+    cudaStream_t solo_stream = nullptr;
+    if (solo_conc && cudaStreamCreateWithFlags(&solo_stream, cudaStreamNonBlocking) != cudaSuccess) solo_stream = nullptr;
 
     // ---- **THE HALF-LEVEL DUMP HAS TO BE ARMED BEFORE `session_capture`, AND THE LADDER MUST NOT BE.**  The
     // half copies are issued from inside `block_layer_pre`/`block_layer_post`, so they are only ever enqueued
@@ -11192,7 +11198,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                  lookahead.max_tokens(), lookahead.depth());
                 }
             }
-            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
+            if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, solo_stream != nullptr ? (void*) solo_stream : main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             return 0;
@@ -15026,7 +15032,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
         // the read policy's measures (smoothed): window ms per decoded row with no read / with a read beside; prompt tokens per ms in pieces beside decoding slots; the answer length (tokens) of the slots'
         // requests that ended on their own (how much a decoding slot has left); reads the policy sent whole (every 4th goes interleaved again to refresh the 'beside' measures)
-        double dec_alone_ms_row = 0, dec_beside_ms_row = 0, pf_beside_tok_ms = 0, len_ewma = 0;
+        double dec_alone_ms_row = 0, dec_beside_ms_row = 0, pf_beside_tok_ms = 0;
+        std::vector<double> last_len;   // per slot: tokens of its last reply that ended on its own
         int64_t gate_skipped = 0;
         // the decode efficiency is compared at the SAME number of rows in the window (a window with one slot decoding costs far more per row than one with three): ms per row by rows (1..8),
         // with no read / with a read beside, and how many windows the 'beside' mean holds
@@ -15036,6 +15043,13 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         int ramp_left = 0, ramp_idx = 0, ramp_n[4] = {};
         double ramp_ms[4] = {}, ramp_wait[4] = {}, ramp_pool[4] = {}, ramp_adapt[4] = {}, ramp_wait_prev = 0, ramp_pool_prev = 0, ramp_adapt_prev = 0;
         int64_t ramp_rows[4] = {};
+        strata::program::LoanLearn loan_learn;   // STRATA_BATCH_LOAN_PCT=auto: settled per prompt size, kept in <pack>/loan-learn.txt
+        const std::string loan_path = o.pack.empty() ? std::string() : o.pack + "/loan-learn.txt";
+        const std::string loan_key = chunk_learn_key(o, chunk_learn_fp_part());   // the machine, model and shape
+        if (!loan_path.empty()) { std::ifstream f(loan_path); loan_learn.load(f, loan_key); }
+        int loan_level = -1;                     // the level the read in hand borrowed at (-1: not a learning read)
+        int64_t loan_tokens = 0, loan_rows = 0;  // that read's tokens as picked; all rows the slots wrote (never reset)
+        double loan_read_alone = 0;              // the learner's own measure: tokens per ms of a long read with no slot writing
         double pf_tok_per_ms = 0;   // the prompt path's speed with no slot decoding beside it (smoothed over the reads that took 200 ms or more): the quantum's conversion to tokens
         int64_t pipe_rows = 0;   // the pipelined groups' rows, never reset (bt_rows restarts when the slots go idle)
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
@@ -15046,6 +15060,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
         // since the last timing line, its rounds, the experts it swapped in and the ms a window waited for it
         int64_t ba_window = 0, bt_adapt_rounds = 0, bt_adapt_swaps = 0;
         double bt_adapt_wait = 0;
+        bool solo_reading = false;     // the prompt is being read on its own thread (STRATA_SOLO_CONCURRENT)
         bool in_prompt_read = false;   // batch_step runs between a prompt's chunks: the adaptive tier stands still then
         int64_t bt_a_rounds0 = 0, bt_a_swapped0 = 0;   // the asynchronous tier's counters when the timed windows began
         Clock::time_point bt_start = Clock::now();
@@ -15445,6 +15460,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             int win_rows = 0;
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
+                loan_rows += keep[active[a]];
                 win_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
             }
@@ -15519,7 +15535,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         io.printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
-                        if (eos) len_ewma = len_ewma > 0 ? 0.8 * len_ewma + 0.2 * (double) sl.produced : (double) sl.produced;
+                        if (eos) { last_len.resize(bs.size(), 0.0); last_len[(size_t) b] = (double) sl.produced; }
                         if (sl.gate)
                             std::fprintf(stderr, "strata loop detector: slot %d reply done: %lld samples, peak mean %.4f, %s at the end\n", b,
                                          (long long) sl.gate->samples(), sl.gate->peak(), sl.hot ? "looping" : "not looping");
@@ -15703,7 +15719,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         io.printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
-                        if (eos) len_ewma = len_ewma > 0 ? 0.8 * len_ewma + 0.2 * (double) sl.produced : (double) sl.produced;
+                        if (eos) { last_len.resize(bs.size(), 0.0); last_len[(size_t) (gi * GS + t)] = (double) sl.produced; }
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
@@ -18270,6 +18286,38 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
+                        // STRATA_BATCH_LOAN_PCT (opt-in, 0: off): while a slot is writing, a read borrows at most that percent of the cache, so the
+                        // writer keeps its experts during the read (the chunk is halved until the loan fits; refill gives it all back after the
+                        // read, as always).  A read with no slot writing borrows as before.
+                        // =auto learns the size instead (loan_learn.hpp), from long reads (more than two chunks) beside a writer.
+                        static const bool loan_auto = [] { const char* v = std::getenv("STRATA_BATCH_LOAN_PCT"); return v != nullptr && std::string(v) == "auto"; }();
+                        static const int64_t loan_pct = [] { const char* v = std::getenv("STRATA_BATCH_LOAN_PCT"); return v != nullptr ? std::clamp<int64_t>(std::atoll(v), 0, 100) : 0; }();
+                        if (loan_auto && batch_on() && &p == &pf_parts.front() && tokens > 2 * o.prefill_chunk) {
+                            loan_level = loan_learn.pick(tokens);
+                            loan_tokens = tokens;
+                            for (int k = 0; k < loan_level && want_p > 256; ++k) {
+                                const int64_t half = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                const int64_t need_half = part_slots(p, half);
+                                if (need_half <= 0) break;
+                                want_p = half;
+                                need_p = need_half;
+                            }
+                            std::fprintf(stderr, "strata batch: a slot is writing: this read borrows %lld slots at chunk %lld (level %d)\n",
+                                         (long long) need_p, (long long) want_p, loan_level);
+                        }
+                        const int64_t beside_cap = loan_pct > 0 && batch_on() ? (int64_t) p.cache->slots() * loan_pct / 100 : 0;
+                        if (beside_cap > 0 && need_p > beside_cap) {
+                            const int64_t before = want_p, need_before = need_p;
+                            while (need_p > beside_cap && want_p > 256) {
+                                const int64_t half = std::max<int64_t>(256, want_p / 2 / 256 * 256);
+                                const int64_t need_half = part_slots(p, half);
+                                if (need_half <= 0) break;
+                                want_p = half;
+                                need_p = need_half;
+                            }
+                            std::fprintf(stderr, "strata batch: a slot is writing: this read borrows %lld slots at chunk %lld (alone: %lld at %lld)\n",
+                                         (long long) need_p, (long long) want_p, (long long) need_before, (long long) before);
+                        }
                         if (want_p != want)
                             std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: its "
                                          "buffers do not fit the slots that can be lent (#2090)\n", (long long) want,
@@ -18288,6 +18336,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                             extra_p = std::max<int64_t>(0, std::min<int64_t>(
                                 cache_slots_for(*p.cache, strata::prefill::Prefill::layer_major_state_bytes(tokens)),
                                 p.cache->slots() - std::max<int64_t>(128, kv_floor) - need_p));
+                        if (beside_cap > 0) extra_p = std::min(extra_p, std::max<int64_t>(0, beside_cap - need_p));   // the tail too
+                        if (loan_level > 0) extra_p = 0;   // a smaller loan keeps the layer-major state in pinned RAM
                         first = (int32_t) (p.cache->slots() - need_p - extra_p);
                         if (kv_dbg)
                             std::fprintf(stderr, "strata kv-grow debug: loan for %lld tokens: chunk %lld (%lld slots), layer-major tail "
@@ -18393,6 +18443,22 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
             bool prefill_swap_seeded = false;   // the usage was seeded layer by layer during the read: the end-of-read seeding is skipped
             int64_t prefill_swap_n = 0;          // swaps made during the read
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
+            // can THIS read go on its own thread beside the slots (STRATA_SOLO_CONCURRENT)?  One GPU, text only, and none of what keeps the
+            // two-GPU concurrent read off (concurrent_read_off)
+            const bool solo_here = [&] {
+                if (solo_stream == nullptr || o.batch <= 0 || !stages.empty() || !req_imgs.empty()) return false;
+                auto env_on = [](const char* k) { const char* x = std::getenv(k); return x != nullptr && std::atoi(x) != 0; };
+                strata::program::ConcurrentReadSetup s;
+                s.prefill_help = env_on("STRATA_PREFILL_HELP");
+                s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
+                s.fs_slots = env_on("STRATA_FS_SLOTS");
+                s.pcie_dma = o.pcie_mode == "dma";
+                s.helper_caches = prefill_src != srcp;
+                for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
+                s.staged_source = srcp == &src && src.stages_blobs();
+                s.other_source = srcp != &src && srcp != &arena_src;
+                return strata::program::concurrent_read_off(s) == nullptr;
+            }();
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -18441,6 +18507,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 sp.set_prompt_total((int64_t) ids.size());   // the whole prompt: STRATA_PROMPT_DIRECT_MIN_TOKENS tests it, not a segment
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                    if (solo_stream != nullptr && !solo_reading) cudaStreamSynchronize(main_stream);
                     // a layer-major run reports each layer pass (its chunks report only at the run's tail): the same PP line
                     // as the chunk reports, so the server's prompt progress moves with the GPU
                     strata::prefill::Prefill::set_on_layer_pass([&](int64_t done, int64_t layer) {
@@ -18452,7 +18519,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                         io.flush();
                         // THE PREFILL SWAP: this layer's pass over every chunk is done and the read does not come back to it.  The prompt tail's counts of the layer (final now) seed its usage, as the end-of-read
                         // seeding does for all layers, and the swap rounds run as they do in decode (adapt, apply_pending) over the layers passed so far.
-                        if (prefill_swap_rounds > 0 && !(o.batch > 0 && batch_on()) && stages.empty() && !multi_gpu && !peer.valid() && !remote_opt && !o.adapt_async &&
+                        if (prefill_swap_rounds > 0 && !solo_reading && !(o.batch > 0 && batch_on()) && stages.empty() && !multi_gpu && !peer.valid() && !remote_opt && !o.adapt_async &&
                             !drive.d.usage.empty() && o.adapt_swaps > 0 && o.adapt_every > 0 && !all_experts_resident && layer >= 0 && layer < g.n_layers) {
                             const std::vector<float>& tc = sp.tail_counts();
                             const int64_t tt = sp.tail_tokens();
@@ -18502,6 +18569,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     if (df2_taps) sp.set_prompt_taps(df2.block_input_layers(), df2.prompt_base(), n, df2.prompt_taps());
 #endif
                     const bool ok = sp.run(ids.data() + q, r - q, q, e);
+                    if (solo_stream != nullptr) cudaStreamSynchronize(solo_stream);
 #if defined(STRATA_HAVE_DFLASH2)
                     if (df2_taps) {
                         int64_t wl = 0, wh = 0;   // the rows this read wrote (before the sink is cleared)
@@ -18866,7 +18934,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 auto piece_now = [&]() -> int64_t {
                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
                                  : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), interleave && batch_on(), C,
-                                                                     yield_chunks);
+                                                                     yield_chunks, o.batch_quantum_ms > 0 ? 1 : 2);
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
@@ -18909,6 +18977,50 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                                              "%.0f ms first\n", (long long) (pipe_rows - rows0),
                                      std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
                     }
+                }
+                if (solo_here && batch_on() && !pr_on) {
+                    cudaStreamSynchronize(main_stream);
+                    std::atomic<bool> done{false};
+                    bool read_ok = true;
+                    std::string read_err;
+                    const int64_t rows0 = loan_rows;
+                    const auto t0 = Clock::now();
+                    in_prompt_read = solo_reading = true;
+                    std::thread reader = strata::core::spawn_in_engine(strata::core::t_engine, [&] {
+                        try {
+                            read_ok = run(a0, b0);
+                            if (!read_ok) read_err = e;
+                        } catch (const std::exception& x) {
+                            read_ok = false;
+                            read_err = std::string("the prompt read failed: ") + x.what();
+                        }
+                        done.store(true, std::memory_order_release);
+                    });
+                    bool step_ok = true;
+                    while (!done.load(std::memory_order_acquire)) {
+                        {   // a BSTOP that came meanwhile ends its slot at its next window
+                            std::lock_guard<std::mutex> lk(in_mu);
+                            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                if (it->rfind("BSTOP ", 0) == 0) {
+                                    const int b = std::atoi(it->c_str() + 6);
+                                    if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                    it = in_lines.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                        if (step_ok && batch_on()) step_ok = batch_step();
+                        else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    reader.join();
+                    in_prompt_read = solo_reading = false;
+                    ++il_parts;   // the slots ran inside this read: it is no measure of a read alone
+                    std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots wrote %lld rows meanwhile\n",
+                                 (long long) (b0 - a0), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) (loan_rows - rows0));
+                    if (!step_ok) { batch_fatal = true; e = "a batch window failed"; return false; }
+                    if (!read_ok) e = read_err;
+                    return read_ok;
                 }
                 int64_t piece = piece_now();
                 if (piece <= 0) return run(a0, b0);
@@ -19283,7 +19395,7 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 }
             }
             // THE READ POLICY (batch_read_mode): with slots decoding, does this read interleave with them, or do the two take turns, and which goes first?
-            if (o.batch > 0 && stages.empty() && batch_on() && n > at && o.batch_gate_pct > 0 && dec_alone_ms_row > 0.0) {
+            if (o.batch > 0 && stages.empty() && !solo_here && batch_on() && n > at && o.batch_gate_pct > 0 && dec_alone_ms_row > 0.0) {
                 int n_act = 0;
                 for (const BSlot& bsl : bs) if (bsl.active) ++n_act;
                 // unknown (no window or piece measured beside a read yet) counts as NOT efficient: the first reads go in Smith's order, and every 4th goes interleaved (below) and measures it
@@ -19297,27 +19409,37 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 const double pf_eff = pf_tok_per_ms > 0.0 && pf_beside_tok_ms > 0.0 ? pf_beside_tok_ms / pf_tok_per_ms : 0.0;
                 const double read_ms = (double) (n - at) / (pf_tok_per_ms > 0.0 ? pf_tok_per_ms : 0.3);
                 const double ms_tok_slot = dec_alone_ms_row * (double) n_act;   // each slot gets rows / n_act tokens per window
-                const double est_total = len_ewma > 0 ? len_ewma : 256.0;
-                std::vector<double> work;
-                for (const BSlot& bsl : bs)
-                    if (bsl.active) {
-                        const double cap = (double) std::max<int64_t>(bsl.max_new - bsl.produced, 1);
-                        work.push_back(std::min(std::max(est_total - (double) bsl.produced, 16.0), cap) * ms_tok_slot);
-                    }
+                double left_max = 0;   // the longest slot's guessed tokens left (for the line below)
+                auto slot_work = [&]() {   // each decoding slot's guessed time left
+                    std::vector<double> w;
+                    left_max = 0;
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        if (bs[b].active) {
+                            const double cap = (double) std::max<int64_t>(bs[b].max_new - bs[b].produced, 1);
+                            const double left = strata::program::batch_tokens_left(b < last_len.size() ? last_len[b] : 0.0, (double) bs[b].produced, cap);
+                            left_max = std::max(left_max, left);
+                            w.push_back(left * ms_tok_slot);
+                        }
+                    return w;
+                };
+                const std::vector<double> work = slot_work();
                 strata::program::ReadMode m = strata::program::batch_read_mode(work, read_ms, dec_eff, pf_eff, o.batch_gate_pct);
                 if (m != strata::program::ReadMode::kInterleave && (gate_skipped++ % 4) == 3) m = strata::program::ReadMode::kInterleave;   // refresh the 'beside' measures now and then
                 read_mode_now = m;
-                std::fprintf(stderr, "strata batch: read policy: %s (decode %.0f%%, read %.0f%% of the alone speed, gate %d%%; read ~%.0f s alone, %d slots with ~%.0f tokens each left)\n",
+                std::fprintf(stderr, "strata batch: read policy: %s (decode %.0f%%, read %.0f%% of the alone speed, gate %d%%; read ~%.0f s alone, %d slots, the longest with ~%.0f tokens left)\n",
                              m == strata::program::ReadMode::kInterleave ? "interleave" : m == strata::program::ReadMode::kDecodeFirst ? "the slots first" : "the read first",
-                             100.0 * dec_eff, 100.0 * pf_eff, o.batch_gate_pct, read_ms / 1000.0, n_act, est_total);
+                             100.0 * dec_eff, 100.0 * pf_eff, o.batch_gate_pct, read_ms / 1000.0, n_act, left_max);
                 if (m == strata::program::ReadMode::kDecodeFirst) {   // the slots run on, whole windows, until they are done or the read has waited defer_pct of its own time
                     const double cap_ms = (double) o.batch_defer_pct / 100.0 * read_ms;
                     const auto td = Clock::now();
-                    while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < cap_ms) {
+                    // asked again after every window: a slot that writes past the guess becomes a long one and the read goes
+                    while (batch_on() && std::chrono::duration<double, std::milli>(Clock::now() - td).count() < cap_ms &&
+                           strata::program::batch_read_mode(slot_work(), read_ms, dec_eff, pf_eff, o.batch_gate_pct) == strata::program::ReadMode::kDecodeFirst) {
                         if (!batch_step()) { io.printf("ERR a batch window failed\n"); io.flush(); return 1; }
                     }
                     std::fprintf(stderr, "strata batch: the slots ran %.1f s before the read%s\n", std::chrono::duration<double, std::milli>(Clock::now() - td).count() / 1000.0,
-                                 batch_on() ? " (the cap: the read goes now, the slots wait)" : " (they are done)");
+                                 !batch_on() ? " (they are done)" : std::chrono::duration<double, std::milli>(Clock::now() - td).count() >= cap_ms
+                                 ? " (the cap: the read goes now, the slots wait)" : " (a slot has more left than the read takes: the read goes now)");
                     pp_t0 += Clock::now() - td;   // (nor is the wait before the read, when the slots go first)
                     if (batch_on()) read_mode_now = strata::program::ReadMode::kReadFirst;
                 }
@@ -19342,6 +19464,8 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
                 const int64_t il_parts_before = il_parts;   // (a slot's decode inside this read is not the read's time: no sample then)
+                const int64_t loan_rows0 = loan_rows;
+                const bool loan_solo0 = !batch_on();
                 const auto tsp = Clock::now();
                 chunk_learn.rd_wait = chunk_learn.rd_gpu = 0;
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
@@ -19362,6 +19486,29 @@ int qwen_main(int argc, char** argv, strata::core::IoChannel& io) {
                     live_ok = harm_live_ok;
                     checks = std::move(harm_checks);
                 }
+                if (loan_level >= 0 && sp_ok && !win && il_parts > il_parts_before && loan_rows > loan_rows0 && batch_on()) {   // the writer ran beside this read
+                    const double wall = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
+                    const double score = strata::program::loan_score(read_to - at, loan_read_alone, loan_rows - loan_rows0, dec_alone_ms_row, wall);
+                    if (loan_learn.note(loan_tokens, loan_level, score) && !loan_path.empty()) {
+                        std::string others;   // other machines' and models' lines are kept as they are
+                        { std::ifstream f(loan_path); for (std::string l; std::getline(f, l);) if (l.compare(0, loan_key.size() + 1, loan_key + '\t') != 0) others += l + '\n'; }
+                        std::ofstream f(loan_path, std::ios::trunc);
+                        f << others;
+                        loan_learn.save(f, loan_key);
+                    }
+                    const auto& lc = loan_learn.classes[strata::program::LoanLearn::size_class(loan_tokens)];
+                    std::fprintf(stderr, "strata batch: read %lld tokens and wrote %lld rows in %.0f ms: score %.2f at level %d%s %d\n",
+                                 (long long) (read_to - at), (long long) (loan_rows - loan_rows0), wall, score, loan_level,
+                                 lc.settled ? ", settled on level" : ", best so far level", lc.best());
+                }
+                if (sp_ok && !win && loan_solo0 && il_parts == il_parts_before && read_to - at >= 2048) {   // a long read alone
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();
+                    if (ms >= 200.0) {
+                        const double v = (double) (read_to - at) / ms;
+                        loan_read_alone = loan_read_alone > 0 ? 0.7 * loan_read_alone + 0.3 * v : v;
+                    }
+                }
+                loan_level = -1;
                 // a sample is a read that ran alone, in the chunks the learner set: no slot decoded inside it, and no layer split's pipe planned its chunks
                 if (sp_ok && !win && chunk_learn.on && !chunk_learn.settled && read_to > at && il_parts == il_parts_before &&
                     (sp.stage_count() == 1 || strata::prefill::Prefill::pipe_setting() <= 0.0)) {   // hotrod: a batched read is a sample for the chunk learner

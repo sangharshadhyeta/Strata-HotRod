@@ -25,7 +25,8 @@ int main() {
     CHECK(batch_read_piece(true, false, false, false, 2048, 8) == 8 * 2048);   // a single GPU, no slot decoding: several chunks (layer-major applies)
     CHECK(batch_read_piece(true, false, false, false, 2048, 4) == 4 * 2048);
     CHECK(batch_read_piece(true, false, false, false, 2048, 0) == 0);
-    CHECK(batch_read_piece(true, false, false, true, 2048, 8) == 2048);
+    CHECK(batch_read_piece(true, false, false, true, 2048, 8) == 2 * 2048);   // beside decoding slots: two chunks (layer-major)
+    CHECK(batch_read_piece(true, false, false, true, 2048, 8, 1) == 2048);    // --batch-quantum-ms: one
     // layer split with slots decoding: a chunk per piece as before
     CHECK(batch_read_piece(true, false, true, true, 2048, 8) == 2048);
     // layer split, nobody decoding: pieces of 8 chunks - the BYIELD of a shorter request can be taken (it was one run)
@@ -34,7 +35,7 @@ int main() {
     // STRATA_BATCH_YIELD_CHUNKS=0 keeps the old single run
     CHECK(batch_read_piece(true, false, true, false, 2048, 0) == 0);
     // a degenerate chunk never gives a zero piece
-    CHECK(batch_read_piece(true, false, false, true, 0, 8) == 1);   // beside decoding slots: one chunk (never 0)
+    CHECK(batch_read_piece(true, false, false, true, 0, 8) == 2);   // beside decoding slots: two chunks (never 0)
     CHECK(batch_read_piece(true, false, false, false, 0, 8) == 8);  // no slot decoding: 8 chunks of at least 1 token
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
@@ -87,6 +88,12 @@ int main() {
     CHECK(!piped_read_lead_in(true, false, 0.0, 400.0));
     // the read policy: efficient interleaving stays; otherwise Smith's order
     const std::vector<double> three_shorts = {55000.0, 55000.0, 55000.0};   // 3 slots with ~55 s of decoding left, the read 41 s alone
+    using strata::program::batch_tokens_left;
+    CHECK(batch_tokens_left(0, 0, 8000) == 256);          // no reply yet
+    CHECK(batch_tokens_left(500, 100, 8000) == 400);      // short of the last reply
+    CHECK(batch_tokens_left(500, 495, 8000) == 16);       // nearly there
+    CHECK(batch_tokens_left(58, 2000, 12000) == 2000);    // past it: a long one, as much again
+    CHECK(batch_tokens_left(58, 2000, 100) == 100);       // never past the request's limit
     CHECK(batch_read_mode(three_shorts, 41000.0, 0.9, 0.9, 50) == ReadMode::kInterleave);       // both efficient
     CHECK(batch_read_mode(three_shorts, 41000.0, 0.6, 0.67, 50) == ReadMode::kInterleave);      // 0.6 and 0.67 pass a 50% gate (the speeds the user called good)
     CHECK(batch_read_mode(three_shorts, 41000.0, 0.6, 0.57, 75) == ReadMode::kDecodeFirst);     // the measured 21 Nov numbers fail a 75% gate: 3/55000 > 1/41000, decode first
