@@ -10,9 +10,11 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_choose.hpp"
+#include "strata/core/online_tuner.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/native_router.hpp"
 #include <sys/mman.h>
+#include <sstream>
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -3116,6 +3118,64 @@ struct Engine {
     }
 
     // One round of the slot rule Qwen uses (strata/core/expert_choose.hpp), between forwards.
+    // the slot rule in use: STRATA_NEMO_SLOT_RULE=lombalo / STRATA_NEMO_SWAP_EVERY=N set the start, the tuner may change it
+    bool rule_own = [] { const char* v = std::getenv("STRATA_NEMO_SLOT_RULE"); return v && std::string(v) == "lombalo"; }();
+    int rule_every = [] { const char* v = std::getenv("STRATA_NEMO_SWAP_EVERY"); return v && std::atoi(v) > 0 ? std::atoi(v) : 4; }();
+    float rule_memory = strata::core::kExpertMemory;
+
+    // STRATA_NEMO_TUNE=1: the engine's online tuner (online_tuner.hpp) compares the rules on the tokens it is writing and keeps
+    // what is measurably faster; STRATA_NEMO_TUNE_STATE=FILE carries it over to the next start
+    std::unique_ptr<strata::core::OnlineTuner> tuner;
+    std::string tuner_path;
+
+    void init_tuner() {
+        const char* v = std::getenv("STRATA_NEMO_TUNE");
+        if (!v || std::string(v) != "1" || !adaptive_cache) return;
+        strata::core::TunerConfig c;
+        c.block = 128;   // a changed rule needs tokens before the slots show it
+        tuner = std::make_unique<strata::core::OnlineTuner>(c);
+        tuner->add_knob("slot_rule_own", {0, 1}, rule_own ? 1 : 0);
+        tuner->add_knob("swap_every", {1, 2, 4, 8}, 2);
+        tuner->add_knob("memory", {0.7, 0.9, 0.97, 0.99}, 1);
+        if (const char* f = std::getenv("STRATA_NEMO_TUNE_STATE")) tuner_path = f;
+        if (!tuner_path.empty()) {
+            std::ifstream in(tuner_path);
+            if (in) {
+                std::stringstream text;
+                text << in.rdbuf();
+                tuner->load(text.str());
+            }
+        }
+        tuner_apply();
+        std::fprintf(stderr, "nemochonk: tuner on: slot rule, swap interval and memory are compared while writing\n");
+    }
+
+    void tuner_apply() {
+        rule_own = tuner->value(0) != 0;
+        rule_every = (int)tuner->value(1);
+        rule_memory = (float)tuner->value(2);
+    }
+
+    // one written token and the time it took
+    void tuner_token(double ms) {
+        if (!tuner) return;
+        tuner->window(ms, 1);
+        tuner_apply();
+        for (const std::string& e : tuner->take_events()) {
+            std::fprintf(stderr, "nemochonk: tuner: %s\n", e.c_str());
+            if (!tuner_path.empty()) std::ofstream(tuner_path, std::ios::trunc) << tuner->save();
+        }
+    }
+
+    void tuner_report() {
+        if (!tuner) return;
+        std::fprintf(stderr, "nemochonk: tuner: %lld tests, %lld adopted; in use: %s, swap every %d, memory %.2f\n",
+                     (long long)tuner->tests(), (long long)tuner->adoptions(),
+                     tuner->knob(0).levels[(size_t)tuner->knob(0).cur] != 0 ? "lombalo's rule" : "the shared rule",
+                     (int)tuner->knob(1).levels[(size_t)tuner->knob(1).cur], tuner->knob(2).levels[(size_t)tuner->knob(2).cur]);
+        if (!tuner_path.empty()) std::ofstream(tuner_path, std::ios::trunc) << tuner->save();
+    }
+
     void rebalance_shared() {
         struct Pick { float gain; int32_t layer, in, out; };
         std::vector<Pick> picks;
@@ -3150,7 +3210,7 @@ struct Engine {
             CK(cudaMemcpyAsync(d_dn_tab[w.layer] + w.out, p_null, sizeof(void*), cudaMemcpyHostToDevice, stream));
             enqueue_slot(w.layer, w.in, at, true);
         }
-        for (float& v : slot_usage) v *= strata::core::kExpertMemory;
+        for (float& v : slot_usage) v *= rule_memory;
         usage_faded = true;
     }
 
@@ -3244,11 +3304,11 @@ struct Engine {
     void rebalance_adaptive() {
         if (!adaptive_cache || freeze_slots || previous_route_width <= 0) return;
         // STRATA_NEMO_SLOT_RULE=lombalo: this engine's own rule below instead of the shared one
-        static const bool own_rule = [] { const char* v = std::getenv("STRATA_NEMO_SLOT_RULE"); return v && std::string(v) == "lombalo"; }();
-        if (!own_rule) { rebalance_shared(); return; }
+        if (!rule_own) { rebalance_shared(); return; }
+        if (!ram_tier)   // nothing else fades the shared rule's counts while this rule runs, and the tuner may switch back
+            for (float& v : slot_usage) v *= rule_memory;
         // STRATA_NEMO_SWAP_EVERY=N: while writing, rebalance every Nth token (default 4)
-        static const int every = [] { const char* v = std::getenv("STRATA_NEMO_SWAP_EVERY"); return v && std::atoi(v) > 0 ? std::atoi(v) : 4; }();
-        if (previous_route_width == 1 && token_no % every != 0) return;
+        if (previous_route_width == 1 && token_no % rule_every != 0) return;
         const int max_swaps = previous_route_width == 1 ? 1 : 2;
         int budget = previous_route_width == 1 ? 4 : 12;
         {
@@ -5266,11 +5326,14 @@ struct Serve {
         const ScopedNemoAffinity decode_affinity(E.use_hotrod_pool ? E.decode_host_core : -1);
         const auto d0 = Clock::now();
         const uint64_t hits0 = E.stat_hit, misses0 = E.stat_miss;
+        auto token_at = Clock::now();
         while (!cancelled) {
             if (stop.load()) {
                 finish = "cancel";
                 break;
             }
+            if (generated > 1) E.tuner_token(ms_since(token_at));   // the first token of a request is not the steady state
+            token_at = Clock::now();
             const auto sample_start = Clock::now();
             const int tok = E.pick(smp, generated, penalty_prompt ? E.live : reply);
             sample_wait_ms += ms_since(sample_start);
@@ -5309,6 +5372,7 @@ struct Serve {
                      (E.stat_sync_ms - tg_wait0) / std::max(1, generated),
                      sample_wait_ms / std::max(1, generated), hits + misses ? 100. * hits / (hits + misses) : 0.);
             E.tier_report();
+            E.tuner_report();
         std::snprintf(buf, sizeof buf, "DONE %d %zu %.0f %.0f %s 0 0 %zu %llu %llu", generated, ids.size(), prompt_ms, decode_ms,
                       finish.c_str(), reuse, (unsigned long long)hits, (unsigned long long)(hits + misses));
         E.write_residency(true);
@@ -5602,6 +5666,7 @@ int strata::nemochonk::run(int argc, char** argv) {
         E.init_slots(expert_slots, reserve_mib, expert_vram_gib, profile_counts, cache_layout != "uniform");
         E.init_ram_tier();
         E.init_look_ahead();
+        E.init_tuner();
         if (!profile_counts.empty()) {
             E.warm_profile(profile_counts);
             E.finish_admissions();
