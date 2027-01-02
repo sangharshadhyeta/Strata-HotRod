@@ -2308,7 +2308,8 @@ struct Engine {
     strata::core::ExpertCache expert_arena;   // the main engine's VRAM store: every layer's slots, back to back
     std::vector<float> slot_usage;   // per (layer, expert): router picks, faded each round (the shared slot rule)
     // the main engine's RAM tier: the experts not in VRAM that are used most, kept in RAM (indexed by MoE layer)
-    std::unique_ptr<strata::core::FileExpertSource> ram_tier;
+    std::unique_ptr<strata::core::FileExpertSource> expert_source;   // the main engine's: every expert's bytes
+    bool tier_on = false;                     // it also holds a RAM tier (STRATA_NEMO_RAM_TIER_GIB)
     std::vector<int> moe_index;                 // layer -> MoE layer number, -1
     std::vector<float> tier_usage;              // slot_usage in the tier's indexing
     bool usage_faded = false;                   // the slot round faded slot_usage this forward
@@ -2397,7 +2398,7 @@ struct Engine {
         const int nm = (int)moe_layers.size(), v = moe_index[(size_t)li];
         for (int j = 0; j < TOPK; ++j) {
             const int e = routed[j];
-            if (e < 0 || e >= NE || slot_for(li, e) >= 0 || (ram_tier && ram_tier->has_resident(v, e))) continue;
+            if (e < 0 || e >= NE || slot_for(li, e) >= 0 || (tier_on && expert_source->has_resident(v, e))) continue;
             ++stat_la_need;
             stat_la_got += la_named[(size_t)v * NE + e];
         }
@@ -2420,7 +2421,7 @@ struct Engine {
         for (int j = 0; j < TOPK; ++j) {
             const int e = best[j].second;
             la_named[(size_t)t * NE + e] = 1;
-            if (slot_for(tl, e) >= 0 || (ram_tier && ram_tier->has_resident(t, e))) continue;
+            if (slot_for(tl, e) >= 0 || (tier_on && expert_source->has_resident(t, e))) continue;
             ask(L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride);
             ask(L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride);
             ++stat_la_asked;
@@ -2435,7 +2436,7 @@ struct Engine {
                          stat_la_need ? 100.0 * (double)stat_la_got / (double)stat_la_need : 0.0, (unsigned long long)stat_la_asked);
             stat_la_got = stat_la_need = stat_la_asked = 0;
         }
-        if (!ram_tier) return;
+        if (!tier_on) return;
         const uint64_t n = stat_tier_hit + stat_tier_miss;
         std::fprintf(stderr, "nemochonk: RAM tier held %llu of %llu CPU experts (%.1f%%), %llu taken in\n",
                      (unsigned long long)stat_tier_hit, (unsigned long long)n, n ? 100.0 * (double)stat_tier_hit / (double)n : 0.0,
@@ -3166,10 +3167,19 @@ struct Engine {
         if (!tuner) return;
         tuner->window(ms, 1);
         tuner_apply();
-        for (const std::string& e : tuner->take_events()) {
-            std::fprintf(stderr, "nemochonk: tuner: %s\n", e.c_str());
-            if (!tuner_path.empty()) std::ofstream(tuner_path, std::ios::trunc) << tuner->save();
-        }
+        for (const std::string& e : tuner->take_events()) std::fprintf(stderr, "nemochonk: tuner: %s\n", e.c_str());
+        tuner_keep();
+    }
+
+    // written whenever it changes (a test finished, a value was adopted, it settled): a stop loses at most the test in progress
+    std::string tuner_saved;
+    void tuner_keep() {
+        if (!tuner || tuner_path.empty()) return;
+        std::string text = tuner->save();
+        if (text == tuner_saved) return;
+        const std::string part = tuner_path + ".tmp";
+        std::ofstream(part, std::ios::trunc) << text;
+        if (std::rename(part.c_str(), tuner_path.c_str()) == 0) tuner_saved = std::move(text);
     }
 
     void tuner_report() {
@@ -3178,7 +3188,7 @@ struct Engine {
                      (long long)tuner->tests(), (long long)tuner->adoptions(),
                      tuner->knob(0).levels[(size_t)tuner->knob(0).cur] != 0 ? "lombalo's rule" : "the shared rule",
                      (int)tuner->knob(1).levels[(size_t)tuner->knob(1).cur], tuner->knob(2).levels[(size_t)tuner->knob(2).cur]);
-        if (!tuner_path.empty()) std::ofstream(tuner_path, std::ios::trunc) << tuner->save();
+        tuner_keep();
     }
 
     void rebalance_shared() {
@@ -3294,9 +3304,11 @@ struct Engine {
         {
             std::lock_guard<std::mutex> lk(admit_mu);
             const Layer& L = m->layers[(size_t)li];
-            const uint8_t* held = ram_tier ? ram_tier->resident_blob(moe_index[(size_t)li], e) : nullptr;
-            admit_q.push_back(AdmitReq{li, e, ns, evict, held ? held : L.up_exps.h + (size_t)e * L.up_exps.stride,
-                                       held ? held + L.up_exps.stride : L.down_exps.h + (size_t)e * L.down_exps.stride});
+            (void)L;
+            const uint8_t* up = nullptr;
+            const uint8_t* down = nullptr;
+            expert_at(li, e, up, down);
+            admit_q.push_back(AdmitReq{li, e, ns, evict, up, down});
         }
         admit_cv.notify_one();
     }
@@ -3310,7 +3322,7 @@ struct Engine {
         if (!adaptive_cache || freeze_slots || previous_route_width <= 0) return;
         // STRATA_NEMO_SLOT_RULE=lombalo: this engine's own rule below instead of the shared one
         if (!rule_own) { rebalance_shared(); return; }
-        if (!ram_tier)   // nothing else fades the shared rule's counts while this rule runs, and the tuner may switch back
+        if (!tier_on)   // nothing else fades the shared rule's counts while this rule runs, and the tuner may switch back
             for (float& v : slot_usage) v *= rule_memory;
         // STRATA_NEMO_SWAP_EVERY=N: while writing, rebalance every Nth token (default 4)
         if (previous_route_width == 1 && token_no % rule_every != 0) return;
@@ -4044,8 +4056,28 @@ struct Engine {
 
     // The routed experts on the CPU pool: `n` experts per token, ids[t*n + k] -> p_parts (raw, unweighted, pinned).
     // where each routed expert's weights are: the RAM tier's copy when it holds one, else the mapped file
+    // where expert `e` of layer `li` is to be read from: the source's RAM copy, else its view of the file
+    void expert_at(int li, int e, const uint8_t*& up, const uint8_t*& down) const {
+        const Layer& L = m->layers[(size_t)li];
+        up = L.up_exps.h + (size_t)e * L.up_exps.stride;
+        down = L.down_exps.h + (size_t)e * L.down_exps.stride;
+        const int at = expert_source ? moe_index[(size_t)li] : -1;
+        if (at < 0) return;   // experts split over files: the model's own mapping
+        if (const uint8_t* held = expert_source->resident_blob(at, e)) {
+            up = held;
+            down = held + L.up_exps.stride;
+            return;
+        }
+        strata::core::BlobPart part[3];
+        const int n = expert_source->blob_parts(at, e, part);
+        for (int i = 0; i < n; ++i) {
+            if (part[i].at == 0 && part[i].n == L.up_exps.stride) up = part[i].p;
+            else if (part[i].at == L.up_exps.stride && part[i].n == L.down_exps.stride) down = part[i].p;
+        }
+    }
+
     void tier_pointers(CpuExperts& ce, const Layer& L, const int32_t* ids, int count) {
-        if (!ram_tier) return;
+        if (!expert_source) return;
         const int li = (int)(&L - m->layers.data()), at = moe_index[(size_t)li];
         if (at < 0) return;
         static const uint8_t* up[NE];
@@ -4053,10 +4085,8 @@ struct Engine {
         for (int k = 0; k < count; ++k) {
             const int e = ids[k];
             if (e < 0 || e >= NE) continue;
-            const uint8_t* held = ram_tier->resident_blob(at, e);
-            up[e] = held ? held : L.up_exps.h + (size_t)e * L.up_exps.stride;
-            down[e] = held ? held + L.up_exps.stride : L.down_exps.h + (size_t)e * L.down_exps.stride;
-            ++(held ? stat_tier_hit : stat_tier_miss);
+            if (tier_on) ++(expert_source->has_resident(at, e) ? stat_tier_hit : stat_tier_miss);
+            expert_at(li, e, up[e], down[e]);
         }
         ce.up_of = up;
         ce.down_of = down;
@@ -4065,17 +4095,17 @@ struct Engine {
     // give expert `e` a place in the RAM tier when it is used more than the coldest one its layer holds there
     void tier_place(int li, int e) {
         const int at = moe_index[(size_t)li];
-        if (at < 0 || ram_tier->has_resident(at, e)) return;
+        if (at < 0 || expert_source->has_resident(at, e)) return;
         const Layer& L = m->layers[(size_t)li];
         tier_blob.resize(L.up_exps.stride + L.down_exps.stride);
         std::memcpy(tier_blob.data(), L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride);
         std::memcpy(tier_blob.data() + L.up_exps.stride, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride);
-        stat_tier_placed += ram_tier->take_resident_place(at, e, tier_usage, tier_busy, tier_blob.data());
+        stat_tier_placed += expert_source->take_resident_place(at, e, tier_usage, tier_busy, tier_blob.data());
     }
 
     // between forwards, after the slot round: the tier follows what moved and what the router picks
     void tier_follow() {
-        if (!ram_tier || slot_usage.empty()) return;
+        if (!tier_on || slot_usage.empty()) return;
         // under the engine's own slot rule nothing else fades the counts the tier chooses by
         if (!usage_faded)
             for (float& v : slot_usage) v *= strata::core::kExpertMemory;
@@ -4091,8 +4121,8 @@ struct Engine {
                 const int slot = sl.slot_of[(size_t)e];
                 tier_busy[i] = slot >= 0 && !sl.ready[(size_t)slot];
                 if (slot >= 0 && sl.ready[(size_t)slot]) {   // in VRAM: its RAM place is free for another
-                    if (ram_tier->has_resident(at, e)) ram_tier->release_resident_place(at, e);
-                } else if (u >= 1.0f && !tier_busy[i] && !ram_tier->has_resident(at, e)) {
+                    if (expert_source->has_resident(at, e)) expert_source->release_resident_place(at, e);
+                } else if (u >= 1.0f && !tier_busy[i] && !expert_source->has_resident(at, e)) {
                     want.push_back({tier_usage[i], {li, e}});
                 }
             }
@@ -4104,30 +4134,50 @@ struct Engine {
         for (size_t k = 0; k < take; ++k) tier_place(want[k].second.first, want[k].second.second);
     }
 
-    // STRATA_NEMO_RAM_TIER_GIB=N|auto (off when unset): the RAM tier's size
-    void init_ram_tier() {
-        const char* v = std::getenv("STRATA_NEMO_RAM_TIER_GIB");
-        if (!v || !*v || std::string(v) == "0") return;
+    // the main engine's expert source over the model file; moe_index numbers the MoE layers for it
+    void init_expert_source() {
         const strata::GgufFile& gf = m->file->shard(0);
         const std::string path = gf.path();
         std::vector<strata::core::FileExpertSource::PairLayer> spans;
         moe_index.assign(m->layers.size(), -1);
-        uint64_t experts = 0;
+        const uint64_t size = std::filesystem::file_size(path);
         for (const int li : moe_layers) {
             const Layer& L = m->layers[(size_t)li];
             moe_index[(size_t)li] = (int)spans.size();
             const uint64_t up_at = gf.file_offset(L.up_exps.h), down_at = gf.file_offset(L.down_exps.h);
-            const uint64_t size = std::filesystem::file_size(path);
             if (up_at >= size || down_at >= size) {   // the experts are in another shard
-                std::fprintf(stderr, "nemochonk: no RAM tier: it needs the experts in one file\n");
+                std::fprintf(stderr, "nemochonk: experts are split over files: read from the model's mapping, no RAM tier\n");
                 return;
             }
             spans.push_back({up_at, L.up_exps.stride, down_at, L.down_exps.stride});
-            experts += (L.up_exps.stride + L.down_exps.stride) * (uint64_t)NE;
         }
-        auto tier = std::make_unique<strata::core::FileExpertSource>();
+        auto source = std::make_unique<strata::core::FileExpertSource>();
+        std::string err;
+        if (!source->open_pairs(path, NE, spans, err)) throw std::runtime_error("nemochonk: " + err);
+        expert_source = std::move(source);
+        // the source must hand out the same bytes as the model's own mapping: each MoE layer's first and last expert
+        for (const int li : moe_layers)
+            for (const int e : {0, NE - 1}) {
+                const Layer& L = m->layers[(size_t)li];
+                const uint8_t* up = nullptr;
+                const uint8_t* down = nullptr;
+                expert_at(li, e, up, down);
+                if (std::memcmp(up, L.up_exps.h + (size_t)e * L.up_exps.stride, L.up_exps.stride) ||
+                    std::memcmp(down, L.down_exps.h + (size_t)e * L.down_exps.stride, L.down_exps.stride))
+                    throw std::runtime_error("nemochonk: the expert source disagrees with the model file");
+            }
+    }
+
+    // STRATA_NEMO_RAM_TIER_GIB=N|auto (off when unset): the RAM tier's size
+    void init_ram_tier() {
+        const char* v = std::getenv("STRATA_NEMO_RAM_TIER_GIB");
+        if (!expert_source || !v || !*v || std::string(v) == "0") return;
+        const std::string path = m->file->shard(0).path();
+        uint64_t experts = 0;
+        for (const int li : moe_layers)
+            experts += (m->layers[(size_t)li].up_exps.stride + m->layers[(size_t)li].down_exps.stride) * (uint64_t)NE;
+        const size_t n_spans = moe_layers.size();
         std::string err, note;
-        if (!tier->open_pairs(path, NE, spans, err)) throw std::runtime_error("nemochonk: " + err);
         uint64_t budget = 0;
         if (std::string(v) == "auto") {
             const uint64_t file = std::filesystem::file_size(path);
@@ -4148,20 +4198,20 @@ struct Engine {
         if (past.size() == counts.size()) counts = past;   // go on counting from there
         std::vector<std::pair<int32_t, int32_t>> rank;
         for (int32_t e = 0; e < NE; ++e)
-            for (int32_t at = 0; at < (int32_t)spans.size(); ++at) rank.push_back({at, e});
+            for (int32_t at = 0; at < (int32_t)n_spans; ++at) rank.push_back({at, e});
         std::stable_sort(rank.begin(), rank.end(), [&](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
             return counts[(size_t)moe_layers[(size_t)a.first] * NE + a.second] > counts[(size_t)moe_layers[(size_t)b.first] * NE + b.second];
         });
         std::fprintf(stderr, "nemochonk: RAM tier filled by %s\n", past.size() == counts.size() ? "the saved picks" : "layer order (no saved picks)");
-        if (!tier->pin_cache_complement(expert_arena, err, false, {}, -1, 0, budget, &rank)) {
+        if (!expert_source->pin_cache_complement(expert_arena, err, false, {}, -1, 0, budget, &rank)) {
             std::fprintf(stderr, "nemochonk: no RAM tier: %s\n", err.c_str());
             return;
         }
         std::fprintf(stderr, "nemochonk: RAM tier %.2f GiB of %.2f GiB of experts %s\n",
                      budget / 1073741824.0, experts / 1073741824.0, note.c_str());
-        tier_usage.assign(spans.size() * (size_t)NE, 0.0f);
-        tier_busy.assign(spans.size() * (size_t)NE, 0);
-        ram_tier = std::move(tier);
+        tier_usage.assign(n_spans * (size_t)NE, 0.0f);
+        tier_busy.assign(n_spans * (size_t)NE, 0);
+        tier_on = true;
     }
 
     void experts_cpu(const Layer& L, int T, const int32_t* ids, int n) {
@@ -5669,6 +5719,7 @@ int strata::nemochonk::run(int argc, char** argv) {
             }
         }
         E.init_slots(expert_slots, reserve_mib, expert_vram_gib, profile_counts, cache_layout != "uniform");
+        E.init_expert_source();
         E.init_ram_tier();
         E.init_look_ahead();
         E.init_tuner();

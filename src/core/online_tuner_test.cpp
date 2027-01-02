@@ -234,6 +234,27 @@ static void a_bad_candidate_costs_one_block() {
 }
 
 // stay_settled: nothing is tested after settling, an unfinished save goes on testing, and a knob switched off is left alone
+static void resumes_where_it_stopped() {
+    strata::core::TunerConfig c;
+    c.block = 8;
+    c.warmup = 0;
+    c.stay_settled = true;
+    auto make = [&](strata::core::OnlineTuner& t) { t.add_knob("a", {1, 2, 3}, 1); t.add_knob("b", {1, 2, 3}, 1); };
+    strata::core::OnlineTuner whole(c);
+    make(whole);
+    for (int i = 0; i < 20000 && !whole.settled(); ++i) whole.window(10.0, 1);
+    strata::core::OnlineTuner first(c);
+    make(first);
+    while (first.tests() < 3 || first.testing()) first.window(10.0, 1);   // stopped with two tests finished or more
+    strata::core::OnlineTuner second(c);
+    make(second);
+    second.load(first.save());
+    for (int i = 0; i < 20000 && !second.settled(); ++i) second.window(10.0, 1);
+    CHECK(second.settled(), "the resumed tuner did not settle");
+    CHECK(first.tests() + second.tests() == whole.tests(), "resumed run: %lld + %lld tests, one run %lld",
+          (long long) first.tests(), (long long) second.tests(), (long long) whole.tests());
+}
+
 static void stays_settled() {
     strata::core::TunerConfig c;
     c.block = 8;
@@ -270,6 +291,7 @@ int main() {
     burst_settles_fast();
     a_bad_candidate_costs_one_block();
     stays_settled();
+    resumes_where_it_stopped();
     if (g_fail != 0) {
         std::fprintf(stderr, "online_tuner_test: %d check(s) failed\n", g_fail);
         return 1;

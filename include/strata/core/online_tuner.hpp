@@ -145,6 +145,9 @@ public:
         std::ostringstream o;
         for (const TunerKnob& k : knobs_) o << "knob " << k.name << " " << k.levels[(size_t) k.cur] << "\n";
         o << "settled " << (settled_ ? 1 : 0) << "\n";
+        // how far the round has got: what was rejected since each knob's last move, and where it goes on
+        for (const TunerKnob& k : knobs_) o << "tried " << k.name << " " << k.tried << " " << k.prefer << "\n";
+        o << "round " << cursor_ << " " << walked_ << " " << (cycle_adopted_ ? 1 : 0) << " " << (guard_pending_ ? 1 : 0) << "\n";
         return o.str();
     }
 
@@ -161,6 +164,24 @@ public:
             double v = 0.0;
             if (!(ls >> tag >> name)) continue;
             if (tag == "settled") unfinished = name == "0";
+            if (tag == "tried") {
+                int tried = 0, prefer = 0;
+                if (ls >> tried >> prefer)
+                    for (TunerKnob& k : knobs_)
+                        if (k.name == name) { k.tried = tried & 3; k.prefer = prefer > 0 ? 1 : prefer < 0 ? -1 : 0; }
+                continue;
+            }
+            if (tag == "round") {
+                int walked = 0, adopted = 0, guard = 0;
+                const int at = std::atoi(name.c_str());
+                if ((ls >> walked >> adopted >> guard) && at >= 0 && at < (int) knobs_.size()) {
+                    cursor_ = at;
+                    walked_ = std::max(0, walked);
+                    cycle_adopted_ = adopted != 0;
+                    guard_pending_ = guard != 0;
+                }
+                continue;
+            }
             if (tag != "knob" || !(ls >> v)) continue;
             for (TunerKnob& k : knobs_) {
                 if (k.name != name || !k.on) continue;

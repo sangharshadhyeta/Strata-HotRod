@@ -51,3 +51,31 @@ thing another way. Read the Qwen code first; adopt only what measures faster on 
 | Per-layer slot counts weighted by profile hits per byte | related words only | how Qwen splits VRAM across layers |
 | Routing on the GPU inside per-layer CUDA graphs | yes, related code | probably already there |
 | Rebalancing resident experts between tokens | yes, related code | probably already there |
+
+## Left for later
+
+Kept up to date: everything set aside while working on a step, until it is done or dropped.
+
+### From step 1 (NemoChonk on the main engine's tiers)
+- Usage record: NemoChonk keeps its own reader and writer. The file format and ranked list are the same; its table holds
+  pick counts (used to warm up at start), the main engine's writer holds rank positions. Settle when the engines merge.
+- Copying experts to the GPU: NemoChonk keeps its own admission thread and staging ring; the main engine's copy path
+  lives inside `generate.cpp`. Goes with step 5.
+- RAM tier and learner are switched on by environment variables only (`STRATA_NEMO_*`): no flags, no About-page settings.
+- Learner: its learned weights are not saved across restarts; only the two-layers-ahead prediction is used.
+
+### Measured or noticed, not built
+- Keep evicted experts in RAM (copy back from the GPU): the replay suggests 8-17% less SSD reading on lombalo's rule.
+- One slot rule for both models: NemoChonk uses lombalo's, Qwen the shared one. Why following usage closely costs
+  NemoChonk more in the engine than in the replay is not explained.
+- With the learner on, the GPU hit rate was lower (58.5% against 65.6%) though writing was faster: not explained.
+- Self-calculated fade for the follow rule (replay only); the tuner chooses among fixed levels instead.
+- A settled tuner no longer notices a change of workload (delete its state file to make it test again).
+- RAM tier speed measured only with a usage record built from the same test chats; new workloads not measured.
+- NemoChonk's prompt reading speed not compared with Qwen's.
+- Stand-ins on NemoChonk: none (step 4).
+
+### Step 2 notes (first reading, 3 Jan)
+- NemoChonk's DSA layers pick 2048 single positions through the indexer (`k_idx_topk`); the main engine's streaming
+  (`kv_stream.hpp`) moves pages of 4 cells in QSA's layout. The resolve/copy kernels need the page shape and row
+  bytes as parameters, or a NemoChonk layout beside QSA's. The GDP layers keep a fixed-size state: nothing to stream.
